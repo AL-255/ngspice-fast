@@ -21,11 +21,17 @@
  *       - 8-wide AVX-512 voltage limiting (fetlim/limvds/pnjlim), convTest, trunc
  *       - Two-level stationary-voltage BSIM4 block cache with Taylor charge sync
  *
+ *   NGSPICE_OPT_APPLE / NGSPICE_OPT_ARM64 (0 or 1, default 1 iff __aarch64__ && __ARM_NEON, else 0):
+ *       Portable ARM64 NEON / AArch64 optimizations (Apple Silicon, NVIDIA N1X/GB10, etc.):
+ *       - 4-wide (2x float64x2_t) 3-phase NEON BSIM4v5/v6 evaluator
+ *       - NEON NIconvTest, NEON KLU SpTRSV, cntvct_el0 timer
+ *
  * Control via ./configure:
  *   --enable-opt-general / --disable-opt-general
  *   --enable-opt-zen4    / --disable-opt-zen4
+ *   --enable-opt-apple   / --disable-opt-apple
  * or override at compile time via CFLAGS:
- *   CFLAGS="-DNGSPICE_OPT_GENERAL=1 -DNGSPICE_OPT_ZEN4=0"
+ *   CFLAGS="-DNGSPICE_OPT_GENERAL=1 -DNGSPICE_OPT_APPLE=1"
  */
 #ifndef NGSPICE_OPT_CONFIG_H
 #define NGSPICE_OPT_CONFIG_H
@@ -53,5 +59,32 @@
 #  undef NGSPICE_OPT_ZEN4
 #  define NGSPICE_OPT_ZEN4 0
 #endif
+
+#ifndef NGSPICE_OPT_APPLE
+#  ifdef NGSPICE_OPT_ARM64
+#    define NGSPICE_OPT_APPLE NGSPICE_OPT_ARM64
+#  elif defined(CONFIG_OPT_APPLE)
+#    define NGSPICE_OPT_APPLE CONFIG_OPT_APPLE
+#  elif defined(__aarch64__) && defined(__ARM_NEON)
+#    define NGSPICE_OPT_APPLE 1
+#  else
+#    define NGSPICE_OPT_APPLE 0
+#  endif
+#endif
+
+/* Safety: ARM64 NEON kernels require AArch64 NEON support */
+#if NGSPICE_OPT_APPLE && !(defined(__aarch64__) && defined(__ARM_NEON))
+#  undef NGSPICE_OPT_APPLE
+#  define NGSPICE_OPT_APPLE 0
+#endif
+
+#ifndef NGSPICE_OPT_ARM64
+#  define NGSPICE_OPT_ARM64 NGSPICE_OPT_APPLE
+#elif NGSPICE_OPT_ARM64 && !NGSPICE_OPT_APPLE
+#  undef NGSPICE_OPT_ARM64
+#  define NGSPICE_OPT_ARM64 0
+#endif
+
+#define NGSPICE_OPT_BSIM4_SIMD (NGSPICE_OPT_ZEN4 || NGSPICE_OPT_APPLE)
 
 #endif /* NGSPICE_OPT_CONFIG_H */

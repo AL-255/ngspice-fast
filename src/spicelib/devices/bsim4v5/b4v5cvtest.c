@@ -175,7 +175,7 @@ CKTcircuit *ckt)
     int InstCount = model->BSIM4v5InstCount;
     int max_t = omp_get_max_threads();
 #endif
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_OPT_BSIM4_SIMD
     {
         int avx_rc = BSIM4v5convTestAvx(inModel, ckt);
         if (avx_rc >= 0) {

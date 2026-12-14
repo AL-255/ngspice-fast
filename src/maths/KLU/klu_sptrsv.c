@@ -10,8 +10,25 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__linux__)
+#if NGSPICE_OPT_APPLE && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+#if defined(__linux__) || defined(__APPLE__)
 #include <sched.h>
+#endif
+
+#if defined(__x86_64__)
+#define KLU_SPTRSV_SPIN_PAUSE(cnt) do { \
+    __builtin_ia32_pause () ; \
+    if ((++(cnt) & 2047u) == 0u) sched_yield () ; \
+} while (0)
+#elif defined(__aarch64__)
+#define KLU_SPTRSV_SPIN_PAUSE(cnt) do { \
+    __asm__ __volatile__ ("yield" ::: "memory") ; \
+    if ((++(cnt) & 2047u) == 0u) sched_yield () ; \
+} while (0)
+#else
+#define KLU_SPTRSV_SPIN_PAUSE(cnt) do { (void) ++(cnt) ; } while (0)
 #endif
 
 #define KLU_SPTRSV_WIDE_ROWS 256
@@ -30,6 +47,8 @@ static inline void klu_solve_spin_lock (void)
     {
 #if defined(__x86_64__)
         __builtin_ia32_pause () ;
+#elif defined(__aarch64__)
+        __asm__ __volatile__ ("yield" ::: "memory") ;
 #endif
     }
 }
@@ -988,6 +1007,35 @@ static inline double klu_csr_dot8 (const double * restrict val,
                                    const double * restrict X,
                                    Int p_start, Int p_end)
 {
+#if NGSPICE_OPT_APPLE && defined(__aarch64__)
+    float64x2_t v0 = vdupq_n_f64 (0.0) ;
+    float64x2_t v1 = vdupq_n_f64 (0.0) ;
+    Int p = p_start ;
+    for ( ; p + 7 < p_end ; p += 8)
+    {
+        float64x2_t x0 = { X [cj [p]],     X [cj [p + 1]] } ;
+        float64x2_t x1 = { X [cj [p + 2]], X [cj [p + 3]] } ;
+        v0 = vfmaq_f64 (v0, vld1q_f64 (val + p),     x0) ;
+        v1 = vfmaq_f64 (v1, vld1q_f64 (val + p + 2), x1) ;
+        float64x2_t x2 = { X [cj [p + 4]], X [cj [p + 5]] } ;
+        float64x2_t x3 = { X [cj [p + 6]], X [cj [p + 7]] } ;
+        v0 = vfmaq_f64 (v0, vld1q_f64 (val + p + 4), x2) ;
+        v1 = vfmaq_f64 (v1, vld1q_f64 (val + p + 6), x3) ;
+    }
+    for ( ; p + 3 < p_end ; p += 4)
+    {
+        float64x2_t x0 = { X [cj [p]],     X [cj [p + 1]] } ;
+        float64x2_t x1 = { X [cj [p + 2]], X [cj [p + 3]] } ;
+        v0 = vfmaq_f64 (v0, vld1q_f64 (val + p),     x0) ;
+        v1 = vfmaq_f64 (v1, vld1q_f64 (val + p + 2), x1) ;
+    }
+    double sum = vaddvq_f64 (v0) + vaddvq_f64 (v1) ;
+    for ( ; p < p_end ; p++)
+    {
+        sum += val [p] * X [cj [p]] ;
+    }
+    return sum ;
+#else
     double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0 ;
     Int p = p_start ;
     for ( ; p + 7 < p_end ; p += 8)
@@ -1014,6 +1062,7 @@ static inline double klu_csr_dot8 (const double * restrict val,
         sum += val [p] * X [cj [p]] ;
     }
     return sum ;
+#endif
 }
 
 /* Intra-block parallel SpTRSV: wide #pragma omp for + narrow pipelined epoch wavefront */
@@ -1085,12 +1134,7 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
                             uint32_t sp_cnt = 0 ;
                             do
                             {
-#if defined(__x86_64__)
-                                __builtin_ia32_pause () ;
-#endif
-#if defined(__linux__)
-                                if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
-#endif
+                                KLU_SPTRSV_SPIN_PAUSE (sp_cnt) ;
                             }
                             while (__atomic_load_n (&row_done [c], __ATOMIC_ACQUIRE) != ep_L) ;
                         }
@@ -1189,12 +1233,7 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
                             uint32_t sp_cnt = 0 ;
                             do
                             {
-#if defined(__x86_64__)
-                                __builtin_ia32_pause () ;
-#endif
-#if defined(__linux__)
-                                if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
-#endif
+                                KLU_SPTRSV_SPIN_PAUSE (sp_cnt) ;
                             }
                             while (__atomic_load_n (&row_done [c], __ATOMIC_ACQUIRE) != ep_U) ;
                         }

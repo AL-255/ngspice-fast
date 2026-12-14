@@ -1363,6 +1363,26 @@ else
     AC_MSG_RESULT([AMD Zen 4 / AVX-512 optimizations (NGSPICE_OPT_ZEN4): auto])
 fi
 
+# ARM64 / Apple Silicon NEON specific SIMD optimizations (default: auto-detect ARM64 NEON)
+AC_ARG_ENABLE([opt-apple],
+    [AS_HELP_STRING([--enable-opt-apple],
+        [Enable ARM64 / Apple Silicon NEON SIMD optimizations (yes|no|auto, default: auto)])],
+    [],
+    [enable_opt_apple=auto])
+if test "x$enable_opt_apple" = xyes ; then
+    case "$CFLAGS" in
+        *-mcpu=*|*-march=*) ;;
+        *) CFLAGS="$CFLAGS -mcpu=native" ;;
+    esac
+    AC_DEFINE([CONFIG_OPT_APPLE], [1], [Enable ARM64 / Apple Silicon NEON specific optimizations])
+    AC_MSG_RESULT([ARM64 / Apple Silicon NEON optimizations (NGSPICE_OPT_APPLE) enabled])
+elif test "x$enable_opt_apple" = xno ; then
+    AC_DEFINE([CONFIG_OPT_APPLE], [0], [Disable ARM64 / Apple Silicon NEON specific optimizations])
+    AC_MSG_RESULT([ARM64 / Apple Silicon NEON optimizations (NGSPICE_OPT_APPLE) disabled])
+else
+    AC_MSG_RESULT([ARM64 / Apple Silicon NEON optimizations (NGSPICE_OPT_APPLE): auto])
+fi
+
 # Output Files
 # ------------
 

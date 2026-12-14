@@ -131,6 +131,14 @@ static inline int BSIM4v6polyDepletion(double phi, double ngate,double epsgate, 
 #undef B4_IS_V6
 #define exp(x) b4_s_exp(x)
 #define log(x) b4_s_log(x)
+#elif NGSPICE_OPT_APPLE
+#define B4P(x) BSIM4v6##x
+#define B4_IS_V6 1
+#define B4_APPLE_DEFINE_KERNEL 1
+#include "ngspice/bsim4_apple_glue.h"
+#undef B4_APPLE_DEFINE_KERNEL
+#undef B4P
+#undef B4_IS_V6
 #endif
 
 #ifdef USE_OMP
@@ -219,7 +227,7 @@ BSIM4v6kluPrep(GENmodel *inModel, CKTcircuit *ckt)
         head->BSIM4v6KluAxBase = ax;
         head->BSIM4v6KluNz = nz;
     }
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_OPT_BSIM4_SIMD
     if (head->BSIM4v6AvxJobEpoch != ckt->CKTjobEpoch) {
         BSIM4v6latentUnfreezeAll(head, ckt, km);
         head->BSIM4v6AvxDynValid = 0;
@@ -230,7 +238,7 @@ BSIM4v6kluPrep(GENmodel *inModel, CKTcircuit *ckt)
         BSIM4v6ensureAvxPack(head, ckt);
         BSIM4v6syncAvxDynFromInst(head);
         BSIM4v6latentSync(head, ckt, km);
-#ifdef USE_OMP
+#if NGSPICE_OPT_ZEN4 && defined(USE_OMP)
         if (omp_get_max_threads() > 1 && head->BSIM4v6AvxBuilt && head->BSIM4v6AvxBlockCount > 0) {
             if (ckt->CKTexpFast) {
                 const BSIM4Avx512Block *blks = (const BSIM4Avx512Block *)head->BSIM4v6AvxBlocks;
@@ -399,6 +407,35 @@ BSIM4v6loadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_
         }
         return error;
     }
+#elif NGSPICE_OPT_APPLE
+    if (my_ax == NULL)
+        return (-1);
+    int is_dc_apple = BSIM4v6isAvxEligibleDcOp(ckt);
+    if (head->BSIM4v6AvxBuilt && (BSIM4v6isAvxEligibleTran(ckt) || is_dc_apple)) {
+        const int *fbIdx = head->BSIM4v6AvxFallbackIdx;
+        int nFb = head->BSIM4v6AvxFallbackCount;
+        int force_aos = (nFb > 0) ? 1 : 0;
+        BSIM4v6runApplePack(head, ckt, my_ax, my_rhs, 1, is_dc_apple, force_aos);
+        if (nFb > 0) {
+            if (omp_in_parallel()) {
+                #pragma omp for schedule(static) nowait
+                for (int fi = 0; fi < nFb; fi++) {
+                    int idx = fbIdx[fi];
+                    int local_error = BSIM4v6LoadOMP_core(InstArray[idx], ckt, my_ax, my_rhs, &koffArr[idx]);
+                    if (local_error)
+                        error = local_error;
+                }
+            } else {
+                for (int fi = 0; fi < nFb; fi++) {
+                    int idx = fbIdx[fi];
+                    int local_error = BSIM4v6LoadOMP_core(InstArray[idx], ckt, my_ax, my_rhs, &koffArr[idx]);
+                    if (local_error)
+                        error = local_error;
+                }
+            }
+        }
+        return error;
+    }
 #endif
     if (my_ax == NULL)
         return (-1);
@@ -440,7 +477,7 @@ CKTcircuit *ckt)
     int eff = ngspice_get_circuit_omp_threads(ckt, count, 512);
 
     if (ckt->CKTmode & MODEINITSMSIG) {
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_OPT_BSIM4_SIMD
         model->BSIM4v6AvxDynValid = 0;
 #endif
         if (eff == 1) {
@@ -525,6 +562,77 @@ CKTcircuit *ckt)
                         int local_error = BSIM4v6LoadOMP_core(InstArray[fbIdx[fi]], ckt, NULL, NULL, NULL);
                         if (local_error)
                             error |= local_error;
+                    }
+                }
+            }
+            BSIM4v6LoadRhsMat(inModel, ckt);
+            return error;
+        }
+    }
+    model->BSIM4v6AvxDynValid = 0;
+#elif NGSPICE_OPT_APPLE
+    {
+        if (model->BSIM4v6AvxJobEpoch != ckt->CKTjobEpoch) {
+            model->BSIM4v6AvxDynValid = 0;
+            model->BSIM4v6AvxJobEpoch = ckt->CKTjobEpoch;
+        }
+        int is_dc_apple = BSIM4v6isAvxEligibleDcOp(ckt);
+        if (BSIM4v6isAvxEligibleTran(ckt) || is_dc_apple) {
+            BSIM4v6ensureAvxPack(model, ckt);
+            BSIM4v6syncAvxDynFromInst(model);
+            const int *fbIdx = model->BSIM4v6AvxFallbackIdx;
+            int nFb = model->BSIM4v6AvxFallbackCount;
+            int force_aos = (nFb > 0) ? 1 : 0;
+            if (eff == 1 && nFb == 0) {
+                BSIM4v6runApplePack(model, ckt, NULL, ckt->CKTrhs, 2, is_dc_apple, 0);
+                return OK;
+            }
+            if (eff > 1) {
+                B4GatherSched *gs = BSIM4v6ensureGather(model, ckt);
+                if (gs != NULL) {
+                    double * restrict rhs = ckt->CKTrhs;
+                    BSIM4ApplePack *pack = (BSIM4ApplePack *)model->BSIM4v6AvxBlocks;
+                    if (pack != NULL) {
+                        pack->gatherStampBuf = gs->stampBuf;
+                        pack->gatherValBase  = gs->instValBase;
+                    }
+                    #pragma omp parallel num_threads(eff) reduction(|:error)
+                    {
+                        BSIM4v6runApplePack(model, ckt, NULL, NULL, 4, is_dc_apple, force_aos);
+                        if (nFb > 0) {
+                            #pragma omp for schedule(static) nowait
+                            for (int fi = 0; fi < nFb; fi++) {
+                                int idx_fb = fbIdx[fi];
+                                int local_error = BSIM4v6LoadOMP_core(InstArray[idx_fb], ckt, NULL, NULL, NULL);
+                                if (local_error)
+                                    error |= local_error;
+                                BSIM4v6packInstStampsFromHere(InstArray[idx_fb], gs, idx_fb);
+                            }
+                        }
+                        #pragma omp barrier
+                        b4_exec_gather_in_parallel(gs, rhs);
+                    }
+                    return error;
+                }
+            }
+            if (eff == 1) {
+                BSIM4v6runApplePack(model, ckt, NULL, NULL, 0, is_dc_apple, force_aos);
+                for (int fi = 0; fi < nFb; fi++) {
+                    int local_error = BSIM4v6LoadOMP_core(InstArray[fbIdx[fi]], ckt, NULL, NULL, NULL);
+                    if (local_error)
+                        error = local_error;
+                }
+            } else {
+                #pragma omp parallel num_threads(eff) reduction(|:error)
+                {
+                    BSIM4v6runApplePack(model, ckt, NULL, NULL, 0, is_dc_apple, force_aos);
+                    if (nFb > 0) {
+                        #pragma omp for schedule(static)
+                        for (int fi = 0; fi < nFb; fi++) {
+                            int local_error = BSIM4v6LoadOMP_core(InstArray[fbIdx[fi]], ckt, NULL, NULL, NULL);
+                            if (local_error)
+                                error |= local_error;
+                        }
                     }
                 }
             }

@@ -74,6 +74,25 @@ mono_now_sec(void)
 }
 #endif
 
+#if NGSPICE_OPT_APPLE && defined(__aarch64__)
+#include <stdint.h>
+
+static double apple_cnt_inv_freq = 0.0;
+
+static inline double
+apple_fast_wtime(void)
+{
+    uint64_t cnt;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cnt));
+    if (__builtin_expect(apple_cnt_inv_freq == 0.0, 0)) {
+        uint64_t frq;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+        apple_cnt_inv_freq = (frq > 0) ? (1.0 / (double)frq) : 1.0e-9;
+    }
+    return (double)cnt * apple_cnt_inv_freq;
+}
+#endif
+
 /* Return the date. Return value is static data. */
 
 char *
@@ -128,7 +147,9 @@ void timediff(PerfTime *now, PerfTime *begin, int *sec, int *msec)
 double
 seconds(void)
 {
-#if defined(HAVE_QUERYPERFORMANCECOUNTER)
+#if NGSPICE_OPT_APPLE && defined(__aarch64__)
+    return apple_fast_wtime() - timebegin.secs;
+#elif defined(HAVE_QUERYPERFORMANCECOUNTER)
     // Windows (MSC and mingw) specific implementation
     LARGE_INTEGER frequency, counter;
     QueryPerformanceFrequency(&frequency);

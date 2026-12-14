@@ -131,7 +131,7 @@ BSIM4v6instance *here;
     int max_t = omp_get_max_threads();
 #endif
 
-#if NGSPICE_OPT_ZEN4 && !defined(STEPDEBUG)
+#if NGSPICE_OPT_BSIM4_SIMD && !defined(STEPDEBUG)
     {
         int avx_tr = BSIM4v6truncAvx(inModel, ckt, timeStep);
         if (avx_tr == 0)

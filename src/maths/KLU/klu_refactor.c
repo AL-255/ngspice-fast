@@ -13,8 +13,23 @@
 #include "klu_internal.h"
 #if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
 #include <omp.h>
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <sched.h>
+#endif
+#if defined(__x86_64__)
+#define KLU_REFACTOR_SPIN_PAUSE(cnt) do { \
+    __builtin_ia32_pause () ; \
+    if ((++(cnt) & 2047u) == 0u) sched_yield () ; \
+} while (0)
+#elif defined(__aarch64__)
+#define KLU_REFACTOR_SPIN_PAUSE(cnt) do { \
+    __asm__ __volatile__ ("yield" ::: "memory") ; \
+    if ((++(cnt) & 2047u) == 0u) sched_yield () ; \
+} while (0)
+#else
+#define KLU_REFACTOR_SPIN_PAUSE(cnt) do { (void) ++(cnt) ; } while (0)
+#endif
+#if defined(__linux__)
 #include <sys/mman.h>
 #endif
 #endif
@@ -245,6 +260,8 @@ typedef struct
     uint32_t *sep_done ;        /* [n_sep * 16] 64B cache-line isolated epochs */
     size_t *sep_ux_off ;        /* [n_sep + 1] offset of Ux(:, sep_cols[si]) in sep_Ux_prev */
     double *sep_Ux_prev ;       /* last-scattered Ux snapshot on separator columns */
+    size_t *sep_a_off ;         /* [n_sep + 1] offset of A(:, sep_cols[si]) in sep_A_prev */
+    double *sep_A_prev ;        /* last-scaled A snapshot on separator columns for delta-A */
     Int n_active_seps ;
     Int pad_cursor [15] ;
     Int next_sep_cursor ;       /* 64B-isolated dynamic wavefront cursor */
@@ -317,6 +334,8 @@ static inline void klu_par_spin_lock (void)
     {
 #if defined(__x86_64__)
         __builtin_ia32_pause () ;
+#elif defined(__aarch64__)
+        __asm__ __volatile__ ("yield" ::: "memory") ;
 #endif
     }
 }
@@ -362,6 +381,8 @@ static void klu_par_sched_destroy (KLUParSched *ps)
             free (ps->seps [i].sep_done) ;
             free (ps->seps [i].sep_ux_off) ;
             free (ps->seps [i].sep_Ux_prev) ;
+            free (ps->seps [i].sep_a_off) ;
+            free (ps->seps [i].sep_A_prev) ;
         }
         free (ps->seps) ;
     }
@@ -871,6 +892,28 @@ static KLUParSched *klu_par_sched_build (KLU_symbolic *Symbolic, KLU_numeric *Nu
                         free (ss->sep_ux_off) ;
                         ss->sep_ux_off = NULL ;
                     }
+                    if (Numeric->ref_blk_col != NULL)
+                    {
+                        ss->sep_a_off = (size_t *) malloc ((size_t) (n_sep + 1) * sizeof (size_t)) ;
+                        if (ss->sep_a_off != NULL)
+                        {
+                            size_t aoff = 0 ;
+                            for (Int si = 0 ; si < n_sep ; si++)
+                            {
+                                ss->sep_a_off [si] = aoff ;
+                                Int gk = k1_s + ss->sep_cols [si] ;
+                                Int alen_s = Numeric->ref_blk_col [gk + 1] - Numeric->ref_blk_col [gk] ;
+                                if (alen_s > 0) aoff += (size_t) alen_s ;
+                            }
+                            ss->sep_a_off [n_sep] = aoff ;
+                            ss->sep_A_prev = klu_alloc_zeroed_huge (aoff > 0 ? aoff : 1u) ;
+                            if (ss->sep_A_prev == NULL)
+                            {
+                                free (ss->sep_a_off) ;
+                                ss->sep_a_off = NULL ;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -997,12 +1040,7 @@ static inline int klu_par_refactor_col
                         uint32_t sp_cnt = 0 ;
                         while (__atomic_load_n (flagp, __ATOMIC_ACQUIRE) != cur_epoch)
                         {
-#if defined(__x86_64__)
-                            __builtin_ia32_pause () ;
-#endif
-#if defined(__linux__)
-                            if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
-#endif
+                            KLU_REFACTOR_SPIN_PAUSE (sp_cnt) ;
                         }
                     }
                 }
@@ -1095,12 +1133,7 @@ static inline int klu_par_refactor_col
                             uint32_t sp_cnt = 0 ;
                             while (__atomic_load_n (flagp, __ATOMIC_ACQUIRE) != cur_epoch)
                             {
-#if defined(__x86_64__)
-                                __builtin_ia32_pause () ;
-#endif
-#if defined(__linux__)
-                                if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
-#endif
+                                KLU_REFACTOR_SPIN_PAUSE (sp_cnt) ;
                             }
                         }
                     }
@@ -1182,12 +1215,7 @@ static inline int klu_par_refactor_col
                 uint32_t sp_cnt = 0 ;
                 while (__atomic_load_n (flagp, __ATOMIC_ACQUIRE) != cur_epoch)
                 {
-#if defined(__x86_64__)
-                    __builtin_ia32_pause () ;
-#endif
-#if defined(__linux__)
-                    if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
-#endif
+                    KLU_REFACTOR_SPIN_PAUSE (sp_cnt) ;
                 }
             }
             double ujk = Xr [j] ;
@@ -1230,12 +1258,7 @@ static inline int klu_par_refactor_col
                 uint32_t sp_cnt = 0 ;
                 while (__atomic_load_n (flagp, __ATOMIC_ACQUIRE) != cur_epoch)
                 {
-#if defined(__x86_64__)
-                    __builtin_ia32_pause () ;
-#endif
-#if defined(__linux__)
-                    if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
-#endif
+                    KLU_REFACTOR_SPIN_PAUSE (sp_cnt) ;
                 }
             }
             double ujk = Xr [j] ;
@@ -1413,6 +1436,7 @@ static inline int klu_par_refactor_col_delta
     double lx_rel, double lx_abs,
     const double * restrict Lx_prev, const size_t * restrict L_prev_off,
     const double * restrict L_max_abs_blk, double * restrict Ux_prev_k,
+    int a_dirty_k, double * restrict A_prev_k,
     const uint8_t * restrict col_a_dirty_blk, unsigned char * restrict col_dirty,
     double * restrict Xr,
     const Int * restrict sep_slot_1b, uint32_t * restrict sep_done,
@@ -1439,11 +1463,63 @@ static inline int klu_par_refactor_col_delta
             halt_if_sing, abort_sing_p, min_sing_col, has_nan_p,
             rcut_cnt_p, val_cut_p, sep_skip_p) ;
         if (ulen > 0) memcpy (Ux_prev_k, Ux, (size_t) ulen * sizeof (double)) ;
+        if (a_dirty_k && A_prev_k != NULL)
+        {
+            Int t0 = ref_blk_col [k + k1], t1 = ref_blk_col [k + k1 + 1] ;
+            if (scale_pos)
+            {
+                for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+                {
+                    Int idx = ref_blk_p [t] ;
+                    A_prev_k [ai] = Az_eff [idx] * invRs [Ai [idx]] ;
+                }
+            }
+            else
+            {
+                for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+                    A_prev_k [ai] = Az_eff [ref_blk_p [t]] ;
+            }
+        }
         return rc_fb ;
     }
 
+    int any_a_delta = 0 ;
+    if (a_dirty_k && A_prev_k != NULL)
+    {
+        Int t0 = ref_blk_col [k + k1], t1 = ref_blk_col [k + k1 + 1] ;
+        if (scale_pos)
+        {
+            for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+            {
+                Int idx = ref_blk_p [t] ;
+                double nv = Az_eff [idx] * invRs [Ai [idx]] ;
+                double da = nv - A_prev_k [ai] ;
+                if (da != 0.0)
+                {
+                    A_prev_k [ai] = nv ;
+                    Xr [ref_blk_row [t]] += da ;
+                    any_a_delta = 1 ;
+                }
+            }
+        }
+        else
+        {
+            for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+            {
+                double nv = Az_eff [ref_blk_p [t]] ;
+                double da = nv - A_prev_k [ai] ;
+                if (da != 0.0)
+                {
+                    A_prev_k [ai] = nv ;
+                    Xr [ref_blk_row [t]] += da ;
+                    any_a_delta = 1 ;
+                }
+            }
+        }
+    }
+
     Int fast_end = (sep_up_start < ulen) ? sep_up_start : ulen ;
-    int any_scatter = 0 ;
+    int any_scatter = any_a_delta ;
     unsigned char ux_changed = 0 ;
     unsigned long long up_used = 0 ;
     double abs_ukk_old = fabs (ukk_old) ;
@@ -1511,12 +1587,7 @@ static inline int klu_par_refactor_col_delta
             uint32_t sp_cnt = 0 ;
             while (__atomic_load_n (flagp, __ATOMIC_ACQUIRE) != cur_epoch)
             {
-#if defined(__x86_64__)
-                __builtin_ia32_pause () ;
-#endif
-#if defined(__linux__)
-                if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
-#endif
+                KLU_REFACTOR_SPIN_PAUSE (sp_cnt) ;
             }
         }
         double du = Xr [j] ;
@@ -2109,6 +2180,24 @@ static Int klu_refactor_parallel_exec
                                     if (ulen_s > 0)
                                         memcpy (ss->sep_Ux_prev + ss->sep_ux_off [si], Ux_s,
                                                 (size_t) ulen_s * sizeof (double)) ;
+                                    if (ss->sep_A_prev != NULL && ss->sep_a_off != NULL)
+                                    {
+                                        Int t0 = ref_blk_col [k1_s + sk], t1 = ref_blk_col [k1_s + sk + 1] ;
+                                        double *ap_k = ss->sep_A_prev + ss->sep_a_off [si] ;
+                                        if (scale_pos)
+                                        {
+                                            for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+                                            {
+                                                Int idx = ref_blk_p [t] ;
+                                                ap_k [ai] = Az [idx] * invRs [Ai [idx]] ;
+                                            }
+                                        }
+                                        else
+                                        {
+                                            for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+                                                ap_k [ai] = Az [ref_blk_p [t]] ;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2309,13 +2398,16 @@ static Int klu_refactor_parallel_exec
                                         continue ;
                                     }
                                     Int sk = ss->sep_cols [si] ;
-                                    if (can_delta && !a_dirty_b [sk])
+                                    int has_sep_a = (ss->sep_A_prev != NULL && ss->sep_a_off != NULL) ? 1 : 0 ;
+                                    if (can_delta && (!a_dirty_b [sk] || has_sep_a))
                                     {
                                         my_ft2 += klu_par_refactor_col_delta (sk, nk, k1, LU, Lip, Llen, Uip, Ulen,
                                             ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az_eff, invRs,
                                             scale_pos, lmax_b, lfdr_b, Udiag, ref_inv_udiag,
                                             lx_rel, lx_abs, lx_prev_arr, loff_arr,
                                             lmax_abs_b, ss->sep_Ux_prev + ss->sep_ux_off [si],
+                                            (int) a_dirty_b [sk],
+                                            has_sep_a ? (ss->sep_A_prev + ss->sep_a_off [si]) : NULL,
                                             a_dirty_b, col_dirty, Xr,
                                             ss->sep_slot_1b, ss->sep_done, ss->sep_up_start [si],
                                             cur_epoch, si, halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
@@ -2734,6 +2826,24 @@ static Int klu_refactor_parallel_exec
                             if (ulen_s > 0)
                                 memcpy (ss->sep_Ux_prev + ss->sep_ux_off [si], Ux_s,
                                         (size_t) ulen_s * sizeof (double)) ;
+                            if (ss->sep_A_prev != NULL && ss->sep_a_off != NULL)
+                            {
+                                Int t0 = ref_blk_col [k1_s + sk], t1 = ref_blk_col [k1_s + sk + 1] ;
+                                double *ap_k = ss->sep_A_prev + ss->sep_a_off [si] ;
+                                if (scale_pos)
+                                {
+                                    for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+                                    {
+                                        Int idx = ref_blk_p [t] ;
+                                        ap_k [ai] = Az [idx] * invRs [Ai [idx]] ;
+                                    }
+                                }
+                                else
+                                {
+                                    for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+                                        ap_k [ai] = Az [ref_blk_p [t]] ;
+                                }
+                            }
                         }
                     }
                 }

@@ -255,7 +255,11 @@ b4_exec_gather_in_parallel(const B4GatherSched * restrict gs, double * restrict 
         const uint32_t * restrict colIdx = gs->matColIdx;
         double * restrict partials = gs->matHeavyPartials;
         int nhc = gs->nMatHeavyChunks;
+#if NGSPICE_OPT_APPLE
+        #pragma omp for schedule(dynamic, 4) nowait
+#else
         #pragma omp for schedule(static) nowait
+#endif
         for (int hc = 0; hc < nhc; hc++) {
             partials[hc] = b4_sum_heavy_chunk(stampBuf, colIdx, hChunks[hc].pStart, hChunks[hc].pEnd);
         }
@@ -266,7 +270,11 @@ b4_exec_gather_in_parallel(const B4GatherSched * restrict gs, double * restrict 
         const uint32_t * restrict colIdx = gs->rhsColIdx;
         double * restrict partials = gs->rhsHeavyPartials;
         int nhc = gs->nRhsHeavyChunks;
+#if NGSPICE_OPT_APPLE
+        #pragma omp for schedule(dynamic, 4) nowait
+#else
         #pragma omp for schedule(static) nowait
+#endif
         for (int hc = 0; hc < nhc; hc++) {
             partials[hc] = b4_sum_heavy_chunk(stampBuf, colIdx, hChunks[hc].pStart, hChunks[hc].pEnd);
         }
@@ -278,7 +286,11 @@ b4_exec_gather_in_parallel(const B4GatherSched * restrict gs, double * restrict 
         const uint32_t * restrict rowPtr = gs->matRowPtr;
         const uint32_t * restrict colIdx = gs->matColIdx;
         int nb = gs->nMatBlocks;
+#if NGSPICE_OPT_APPLE
+        #pragma omp for schedule(dynamic, 4) nowait
+#else
         #pragma omp for schedule(static) nowait
+#endif
         for (int b = 0; b < nb; b++) {
             int sEnd = blks[b].slotEnd;
             for (int s = blks[b].slotStart; s < sEnd; s++) {
@@ -299,7 +311,11 @@ b4_exec_gather_in_parallel(const B4GatherSched * restrict gs, double * restrict 
         const uint32_t * restrict rowPtr = gs->rhsRowPtr;
         const uint32_t * restrict colIdx = gs->rhsColIdx;
         int nb = gs->nRhsBlocks;
+#if NGSPICE_OPT_APPLE
+        #pragma omp for schedule(dynamic, 4)
+#else
         #pragma omp for schedule(static)
+#endif
         for (int b = 0; b < nb; b++) {
             int sEnd = blks[b].slotEnd;
             for (int s = blks[b].slotStart; s < sEnd; s++) {
