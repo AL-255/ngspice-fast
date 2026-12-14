@@ -781,18 +781,20 @@ b4a_lut_eval_one_full(
     if (!lut || gid < 0 || gid >= lut->nGeoms)
         return 0;
 
-    int is_rev = (vds < 0.0);
-    if (is_rev) {
-        if (!(rail_flags & 2u))
-            return 0;
-    } else {
-        if (!(rail_flags & 1u))
+    int is_rev   = (vds < 0.0);
+    int is_sym   = (rail_flags & 8u) != 0;
+    int sb_eq    = (rail_flags & 1u) != 0;
+    int db_eq    = (rail_flags & 2u) != 0;
+    int tiny_neg = (is_sym && is_rev  && vds >= -5.0e-4);
+    int tiny_pos = (is_sym && !is_rev && vds <=  5.0e-4);
+    if (!((sb_eq && (!is_rev || tiny_neg)) || (db_eq && (is_rev || tiny_pos))))
+        return 0;
+
+    if (!(tiny_neg || tiny_pos)) {
+        double vbs_eff = is_rev ? (vbs - vds) : vbs;
+        if (fabs(vbs_eff) > 1.0e-12)
             return 0;
     }
-
-    double vbs_eff = is_rev ? (vbs - vds) : vbs;
-    if (fabs(vbs_eff) > 1.0e-12)
-        return 0;
 
     double x = is_rev ? (vgs - vds) : vgs;
     double y = is_rev ? -vds : vds;
@@ -1027,18 +1029,20 @@ b4a_lut_eval_one_rhs_only(
     if (!lut || gid < 0 || gid >= lut->nGeoms)
         return 0;
 
-    int is_rev = (vds < 0.0);
-    if (is_rev) {
-        if (!(rail_flags & 2u))
-            return 0;
-    } else {
-        if (!(rail_flags & 1u))
+    int is_rev   = (vds < 0.0);
+    int is_sym   = (rail_flags & 8u) != 0;
+    int sb_eq    = (rail_flags & 1u) != 0;
+    int db_eq    = (rail_flags & 2u) != 0;
+    int tiny_neg = (is_sym && is_rev  && vds >= -5.0e-4);
+    int tiny_pos = (is_sym && !is_rev && vds <=  5.0e-4);
+    if (!((sb_eq && (!is_rev || tiny_neg)) || (db_eq && (is_rev || tiny_pos))))
+        return 0;
+
+    if (!(tiny_neg || tiny_pos)) {
+        double vbs_eff = is_rev ? (vbs - vds) : vbs;
+        if (fabs(vbs_eff) > 1.0e-12)
             return 0;
     }
-
-    double vbs_eff = is_rev ? (vbs - vds) : vbs;
-    if (fabs(vbs_eff) > 1.0e-12)
-        return 0;
 
     double x = is_rev ? (vgs - vds) : vgs;
     double y = is_rev ? -vds : vds;

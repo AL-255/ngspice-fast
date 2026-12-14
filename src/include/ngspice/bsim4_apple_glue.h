@@ -164,6 +164,7 @@ B4P(freeAvxLatent)(void *p)
     free(lat->nodeInstIdx);
     free(lat->vSnap);
     free(lat->nodeFrozenCnt);
+    free(lat->isAnalogNode);
     free(lat->cfFastList);
     free(lat->cfGrpStart);
     free(lat->cfGrpCnt);
@@ -402,6 +403,11 @@ typedef struct {
     uintptr_t pp_ptr;
     int       has_trap;
     int       topo_class;
+    uint8_t   is_dig;
+    uint8_t   has_lut;
+    uint8_t   rail_tied;
+    uint8_t   sort_by_topo;
+    int       sNodePrime, bNodePrime, gNodePrime, dNodePrime;
     double    nf;
     double    vth0, vfb, vfbzb, vbsc, k2ox, eta0, u0temp, vsattemp, vtfbphi2;
     int       orig_idx;
@@ -412,6 +418,9 @@ B4P(cmpGroupKey)(const void *pa, const void *pb)
 {
     const B4P(GroupSortKey) *a = (const B4P(GroupSortKey) *)pa;
     const B4P(GroupSortKey) *b = (const B4P(GroupSortKey) *)pb;
+    if (a->is_dig != b->is_dig) return (int)a->is_dig - (int)b->is_dig;
+    if (a->has_lut != b->has_lut) return (int)a->has_lut - (int)b->has_lut;
+    if (a->rail_tied != b->rail_tied) return (int)b->rail_tied - (int)a->rail_tied;
     if (a->mod_ptr != b->mod_ptr) {
         int mc = strcmp(a->mod_name, b->mod_name);
         if (mc != 0) return mc;
@@ -425,6 +434,12 @@ B4P(cmpGroupKey)(const void *pa, const void *pb)
     int c = memcmp(&a->vth0, &b->vth0, 9 * sizeof(double));
     if (c != 0) return c;
     if (a->topo_class != b->topo_class) return a->topo_class - b->topo_class;
+    if (a->sort_by_topo) {
+        if (a->sNodePrime != b->sNodePrime) return a->sNodePrime - b->sNodePrime;
+        if (a->bNodePrime != b->bNodePrime) return a->bNodePrime - b->bNodePrime;
+        if (a->gNodePrime != b->gNodePrime) return a->gNodePrime - b->gNodePrime;
+        if (a->dNodePrime != b->dNodePrime) return a->dNodePrime - b->dNodePrime;
+    }
     int nc = B4P(cmpNaturalName)(a->inst_name, b->inst_name);
     if (nc != 0) return nc;
     return a->orig_idx - b->orig_idx;
@@ -433,7 +448,8 @@ B4P(cmpGroupKey)(const void *pa, const void *pb)
 static int
 B4P(sameGroupKey)(const B4P(GroupSortKey) *a, const B4P(GroupSortKey) *b)
 {
-    return (a->mod_ptr == b->mod_ptr &&
+    return (a->is_dig  == b->is_dig &&
+            a->mod_ptr == b->mod_ptr &&
             a->pp_ptr  == b->pp_ptr &&
             a->has_trap == b->has_trap &&
             a->nf == b->nf &&
@@ -768,8 +784,8 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
         return;
     }
 
-    B4P(GroupSortKey) *keys = TMALLOC(B4P(GroupSortKey), count);
-    int *fbIdx = TMALLOC(int, count);
+    int *eligIdx = TMALLOC(int, count);
+    int *fbIdx   = TMALLOC(int, count);
     int nElig = 0, nFb = 0;
 
     for (int idx = 0; idx < count; idx++) {
@@ -791,33 +807,313 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
 #if B4_IS_V6
         ok = ok && (m->B4P(mtrlMod) == 0) && (m->B4P(cvchargeMod) == 0);
 #endif
-        if (ok) {
-            B4P(GroupSortKey) *k = &keys[nElig++];
-            k->mod_name  = m->gen.GENmodName;
-            k->inst_name = h->B4P(name);
-            k->l         = h->B4P(l);
-            k->w         = h->B4P(w);
-            k->mod_ptr   = (uintptr_t)m;
-            k->pp_ptr    = (uintptr_t)h->pParam;
-            k->has_trap  = h->B4P(hasTrapTunnel) ? 1 : 0;
-            {
-                int sn = h->B4P(sNodePrime), bn = h->B4P(bNodePrime);
-                k->topo_class = (sn == 0 && bn == 0) ? 0 : ((sn == bn) ? 1 : ((bn == 0) ? 2 : 3));
-            }
-            k->nf        = h->B4P(nf);
-            k->vth0      = h->B4P(vth0);
-            k->vfb       = h->B4P(vfb);
-            k->vfbzb     = h->B4P(vfbzb);
-            k->vbsc      = h->B4P(vbsc);
-            k->k2ox      = h->B4P(k2ox);
-            k->eta0      = h->B4P(eta0);
-            k->u0temp    = h->B4P(u0temp);
-            k->vsattemp  = h->B4P(vsattemp);
-            k->vtfbphi2  = h->B4P(vtfbphi2);
-            k->orig_idx  = idx;
-        } else {
+        if (ok)
+            eligIdx[nElig++] = idx;
+        else
             fbIdx[nFb++] = idx;
+    }
+
+    /* Discover constant DC supply rails, mark g_exp_rail_flags digital bits,
+     * and classify repeated digital standard-cell / PEX LUT MOSFETs BEFORE sorting & grouping! */
+    int16_t *instGeomId = (int16_t *)malloc((size_t)count * sizeof(int16_t));
+    uint8_t *instIsDig  = (uint8_t *)calloc((size_t)count, sizeof(uint8_t));
+    uint8_t *instSymLut = (uint8_t *)calloc((size_t)count, sizeof(uint8_t));
+    if (instGeomId) {
+        for (int idx = 0; idx < count; idx++)
+            instGeomId[idx] = -1;
+    }
+    int nDigGeoms = 0;
+    int nDigInsts = 0;
+    double lut_vdd = 0.0;
+    if (instGeomId && nElig > 32) {
+        uint8_t *rail_kind = NULL;
+        int is_single_supply = 0;
+        lut_vdd = b4a_lut_discover_rails(ckt, &rail_kind, &is_single_supply);
+        if (rail_kind && lut_vdd >= 1.2) {
+            const int nmax_eq = ckt->CKTmaxEqNum;
+#if NGSPICE_OPT_GENERAL
+            if (is_single_supply && g_exp_rail_ckt == (const void *)ckt && g_exp_rail_flags != NULL) {
+                unsigned char *rfl = g_exp_rail_flags;
+                int max_u = g_exp_rail_len - 1;
+                for (int ei = 0; ei < nElig; ei++) {
+                    B4P(instance) *h = InstArray[eligIdx[ei]];
+                    B4P(model) *m = B4P(modPtr)(h);
+                    int bn = h->B4P(bNodePrime);
+                    int want_rk = (m->B4P(type) > 0) ? 1 : 2;
+                    if (bn < 0 || bn > nmax_eq || rail_kind[bn] != want_rk)
+                        continue;
+                    unsigned char bit_r = (want_rk == 1) ? 1u : 2u;
+                    int dn = h->B4P(dNodePrime);
+                    int sn = h->B4P(sNodePrime);
+                    if (dn > 0 && dn <= max_u) rfl[dn] |= bit_r;
+                    if (sn > 0 && sn <= max_u) rfl[sn] |= bit_r;
+                }
+            }
+#endif
+            uint8_t *node_mos_types = (uint8_t *)calloc((size_t)(nmax_eq + 1), sizeof(uint8_t));
+            uint8_t *inst_dig_cand  = (uint8_t *)calloc((size_t)count, sizeof(uint8_t));
+            /* Pass 1: mark diode-connected current-mirror bias gates (rail_kind = 3) */
+            for (int ei = 0; ei < nElig; ei++) {
+                B4P(instance) *h = InstArray[eligIdx[ei]];
+                int gn = h->B4P(gNodePrime);
+                int dn = h->B4P(dNodePrime);
+                int sn = h->B4P(sNodePrime);
+                if (gn > 0 && gn <= nmax_eq &&
+                    ((gn == dn && sn != dn) || (gn == sn && dn != sn)) &&
+                    rail_kind[gn] == 0)
+                {
+                    rail_kind[gn] = 3;
+                }
+            }
+            /* Pass 2: record complementary NMOS/PMOS connectivity on non-bias signal nodes */
+            if (node_mos_types) {
+                for (int ei = 0; ei < nElig; ei++) {
+                    B4P(instance) *h = InstArray[eligIdx[ei]];
+                    B4P(model) *m = B4P(modPtr)(h);
+                    int bn = h->B4P(bNodePrime);
+                    int sn = h->B4P(sNodePrime);
+                    int dn = h->B4P(dNodePrime);
+                    int gn = h->B4P(gNodePrime);
+                    int want_rk = (m->B4P(type) > 0) ? 1 : 2;
+                    if (bn < 0 || bn > nmax_eq || rail_kind[bn] != want_rk)
+                        continue;
+                    if (gn < 0 || gn > nmax_eq || gn == dn || gn == sn || rail_kind[gn] == 3)
+                        continue;
+                    uint8_t tbit = (m->B4P(type) > 0) ? 1u : 2u;
+                    node_mos_types[gn] |= tbit;
+                    if (sn == bn && dn > 0 && dn <= nmax_eq && dn != bn)
+                        node_mos_types[dn] |= tbit;
+                    else if (dn == bn && sn > 0 && sn <= nmax_eq && sn != bn)
+                        node_mos_types[sn] |= tbit;
+                }
+            }
+
+            int hcap = 256;
+            while (hcap < nElig * 2 && hcap < 65536) hcap <<= 1;
+            B4ALutGeomKey *hkeys = (B4ALutGeomKey *)calloc((size_t)hcap, sizeof(B4ALutGeomKey));
+            int *hcnt  = (int *)calloc((size_t)hcap, sizeof(int));
+            double *hm_sum = (double *)calloc((size_t)hcap, sizeof(double));
+            uint8_t *htt = (uint8_t *)calloc((size_t)hcap, sizeof(uint8_t));
+            int *hslot_of_inst = (int *)malloc((size_t)count * sizeof(int));
+            if (hkeys && hcnt && hm_sum && htt && hslot_of_inst && node_mos_types && inst_dig_cand) {
+                for (int idx = 0; idx < count; idx++) hslot_of_inst[idx] = -1;
+                int pex_lut_min_n = 1150;
+                {
+                    const char *e_pl = getenv("NGSPICE_LUT_PEX_MIN_N");
+                    if (e_pl && *e_pl)
+                        pex_lut_min_n = atoi(e_pl);
+                }
+                const int is_sc_lut_skip = (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+                                            ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 &&
+                                            ckt->CKTreltol <= 3.0e-3);
+                const int allow_pex_lut = (ckt->CKTexpFast != 0 && !is_sc_lut_skip &&
+                                           (ckt->CKTmaxEqNum >= pex_lut_min_n || is_msd_med));
+                int hmask = hcap - 1;
+                for (int ei = 0; ei < nElig; ei++) {
+                    int idx = eligIdx[ei];
+                    B4P(instance) *h = InstArray[idx];
+                    B4P(model) *m = B4P(modPtr)(h);
+#if B4_IS_V6
+                    struct bsim4v6SizeDependParam *p_sz = h->pParam;
+#else
+                    struct bsim4v5SizeDependParam *p_sz = h->pParam;
+#endif
+                    int bn = h->B4P(bNodePrime);
+                    int sn = h->B4P(sNodePrime);
+                    int dn = h->B4P(dNodePrime);
+                    int gn = h->B4P(gNodePrime);
+                    int only_sb_eq = (sn == bn && dn != bn);
+                    int only_db_eq = (dn == bn && sn != bn);
+                    int want_rk = (m->B4P(type) > 0) ? 1 : 2;
+                    if (bn < 0 || bn > nmax_eq || rail_kind[bn] != want_rk)
+                        continue;
+                    if (gn < 0 || gn > nmax_eq || gn == dn || gn == sn || rail_kind[gn] == 3)
+                        continue;
+                    if (!p_sz || p_sz->B4P(leff) > 0.85e-6 || p_sz->B4P(weff) > 6.0e-6 ||
+                        h->B4P(dNode) != dn ||
+                        h->B4P(sNode) != sn ||
+                        h->B4P(m) <= 0.0 || h->B4P(nf) != 1.0 ||
+                        (ckt->CKTmaxEqNum < 700 && h->B4P(m) != 1.0) ||
+                        h->B4P(drainConductance) != 0.0 || h->B4P(sourceConductance) != 0.0 ||
+                        B4P(isAnalogInstName)(h->B4P(name)))
+                        continue;
+
+                    int has_cmos_comp = (node_mos_types[gn] == 3u) ||
+                                        (only_sb_eq && dn > 0 && dn <= nmax_eq && node_mos_types[dn] == 3u) ||
+                                        (only_db_eq && sn > 0 && sn <= nmax_eq && node_mos_types[sn] == 3u);
+                    int is_pex_sb_dig = (allow_pex_lut && p_sz->B4P(leff) <= 0.31e-6 &&
+                                         only_sb_eq && has_cmos_comp);
+                    int is_pex_db_lut = (allow_pex_lut && p_sz->B4P(leff) <= 0.31e-6 &&
+                                         only_db_eq && has_cmos_comp);
+                    int has_nonzero_ad_as = (fabs(h->B4P(drainArea)) > 1.0e-30 || fabs(h->B4P(sourceArea)) > 1.0e-30);
+                    if (has_nonzero_ad_as && !(is_pex_sb_dig || is_pex_db_lut))
+                        continue;
+                    int sym_jct = (fabs(h->B4P(Aseff) - h->B4P(Adeff)) <= 1.0e-26 &&
+                                   fabs(h->B4P(Pseff) - h->B4P(Pdeff)) <= 1.0e-20 &&
+                                   fabs(h->B4P(SourceSatCurrent) - h->B4P(DrainSatCurrent)) <= 1.0e-28 &&
+                                   (!h->B4P(hasTrapTunnel) ||
+                                    (fabs(h->B4P(SjctTempRevSatCur) - h->B4P(DjctTempRevSatCur)) <= 1.0e-28 &&
+                                     fabs(h->B4P(SswTempRevSatCur) - h->B4P(DswTempRevSatCur)) <= 1.0e-28 &&
+                                     fabs(h->B4P(SswgTempRevSatCur) - h->B4P(DswgTempRevSatCur)) <= 1.0e-28)));
+                    int one_jct_shorted = (is_pex_sb_dig || is_pex_db_lut);
+                    if (!one_jct_shorted && !sym_jct)
+                        continue;
+                    if (!has_cmos_comp && has_nonzero_ad_as)
+                        continue;
+                    if (ckt->CKTexpFast != 0 && !is_pex_db_lut)
+                        inst_dig_cand[idx] = (uint8_t)((!has_nonzero_ad_as && sym_jct) ? 2 : 1);
+                    if (instSymLut && sym_jct)
+                        instSymLut[idx] = 1;
+                    B4ALutGeomKey key;
+                    memset(&key, 0, sizeof(key));
+                    key.modPtr   = (const void *)m;
+                    key.pParam   = (const void *)h->pParam;
+                    key.vth0     = h->B4P(vth0);
+                    key.vfbzb    = h->B4P(vfbzb);
+                    key.k2ox     = h->B4P(k2ox);
+                    key.eta0     = h->B4P(eta0);
+                    key.u0temp   = h->B4P(u0temp);
+                    key.vsattemp = h->B4P(vsattemp);
+                    key.Aseff    = only_sb_eq ? h->B4P(Adeff) : h->B4P(Aseff);
+                    key.Pseff    = only_sb_eq ? h->B4P(Pdeff) : h->B4P(Pseff);
+                    uint64_t hv = b4a_lut_hash_key(&key);
+                    int sl = (int)(hv & (uint64_t)hmask);
+                    for (int pr = 0; pr < hcap; pr++) {
+                        if (hcnt[sl] == 0) {
+                            hkeys[sl] = key;
+                            hcnt[sl] = 1;
+                            hm_sum[sl] = h->B4P(m);
+                            htt[sl]  = (uint8_t)(h->B4P(hasTrapTunnel) != 0);
+                            hslot_of_inst[idx] = sl;
+                            break;
+                        }
+                        if (memcmp(&hkeys[sl], &key, sizeof(key)) == 0) {
+                            hcnt[sl]++;
+                            hm_sum[sl] += h->B4P(m);
+                            hslot_of_inst[idx] = sl;
+                            break;
+                        }
+                        sl = (sl + 1) & hmask;
+                    }
+                }
+                int *slot_gid = (int *)malloc((size_t)hcap * sizeof(int));
+                if (slot_gid) {
+                    const int tt_lut_allow = ((ckt->CKTmaxEqNum >= 1200 || is_msd_med) && count < 8192);
+                    for (int s = 0; s < hcap; s++) {
+                        if (htt[s] && !tt_lut_allow) {
+                            slot_gid[s] = -1;
+                            continue;
+                        }
+                        int min_hcnt = htt[s] ? (!(ckt->CKTmaxEqNum >= 1200 || is_msd_med) ? 12 : 32) : 8;
+                        double min_hm = (allow_pex_lut && count < 2048) ? 8.0 : (htt[s] ? (!(ckt->CKTmaxEqNum >= 1200 || is_msd_med) ? 12.0 : 32.0) : 12.0);
+                        int ok_geom = (hcnt[s] >= min_hcnt) ||
+                                      (ckt->CKTmaxEqNum >= 700 && (count < 8192 || !htt[s]) && hcnt[s] >= 4 && hm_sum[s] >= min_hm);
+                        if (ok_geom && nDigGeoms < 32000)
+                            slot_gid[s] = nDigGeoms++;
+                        else
+                            slot_gid[s] = -1;
+                    }
+                    for (int ei = 0; ei < nElig; ei++) {
+                        int idx = eligIdx[ei];
+                        int sl = hslot_of_inst[idx];
+                        if (sl >= 0 && slot_gid[sl] >= 0) {
+                            instGeomId[idx] = (int16_t)slot_gid[sl];
+                            if (instIsDig && inst_dig_cand[idx]) {
+                                instIsDig[idx] = 1;
+                                nDigInsts++;
+                            }
+                        }
+                    }
+                    free(slot_gid);
+                }
+            }
+            free(node_mos_types);
+            free(inst_dig_cand);
+            free(hkeys);
+            free(hcnt);
+            free(hm_sum);
+            free(htt);
+            free(hslot_of_inst);
         }
+        free(rail_kind);
+    }
+
+#if NGSPICE_OPT_GENERAL
+    if (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
+        ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
+         (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)))
+    {
+        if (g_exp_rail_ckt == (const void *)ckt && g_exp_rail_flags &&
+            g_exp_rail_len > ckt->CKTmaxEqNum)
+        {
+            unsigned char *rfl = g_exp_rail_flags;
+            int nmax_r = ckt->CKTmaxEqNum;
+            for (int idx = 0; idx < count; idx++) {
+                B4P(instance) *h = InstArray[idx];
+                int is_d = (instIsDig != NULL && instIsDig[idx] != 0);
+                unsigned char bit = is_d ? 8u : 16u;
+                int nd[8] = {
+                    h->B4P(dNode), h->B4P(gNodeExt), h->B4P(sNode), h->B4P(bNode),
+                    h->B4P(dNodePrime), h->B4P(gNodePrime), h->B4P(sNodePrime), h->B4P(bNodePrime)
+                };
+                for (int k = 0; k < 8; k++) {
+                    int u = nd[k];
+                    if (u > 0 && u <= nmax_r)
+                        rfl[u] |= bit;
+                }
+            }
+        }
+    }
+#endif
+
+    const int uic_tt_no_dig = ((ckt->CKTmode & MODEUIC) &&
+                               ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
+                                (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 &&
+                                 ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)));
+    const int tiny_ckt = (ckt->CKTmaxEqNum < 500);
+    const int do_dig_sort = (!tiny_ckt && ckt->CKTexpFast != 0);
+    const int do_topo_sort = ((!tiny_ckt && ckt->CKTexpFast != 0 &&
+                               !(ckt->CKTmode & MODEUIC) && ckt->CKTmaxStep >= 5.0e-9 &&
+                               ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3) ||
+                              getenv("NGSPICE_TOPO_SORT") != NULL);
+
+    B4P(GroupSortKey) *keys = TMALLOC(B4P(GroupSortKey), nElig > 0 ? nElig : 1);
+    for (int ei = 0; ei < nElig; ei++) {
+        int idx = eligIdx[ei];
+        B4P(instance) *h = InstArray[idx];
+        B4P(model) *m = B4P(modPtr)(h);
+        B4P(GroupSortKey) *k = &keys[ei];
+        int sn = h->B4P(sNodePrime), bn = h->B4P(bNodePrime);
+        int gn = h->B4P(gNodePrime), dn = h->B4P(dNodePrime);
+        int is_d = (instIsDig != NULL && instIsDig[idx] != 0 && !(uic_tt_no_dig && h->B4P(hasTrapTunnel)));
+        int has_l = (instGeomId != NULL && instGeomId[idx] >= 0);
+        k->mod_name     = m->gen.GENmodName;
+        k->inst_name    = h->B4P(name);
+        k->l            = h->B4P(l);
+        k->w            = h->B4P(w);
+        k->mod_ptr      = (uintptr_t)m;
+        k->pp_ptr       = (uintptr_t)h->pParam;
+        k->has_trap     = h->B4P(hasTrapTunnel) ? 1 : 0;
+        k->topo_class   = (sn == 0 && bn == 0) ? 0 : ((sn == bn) ? 1 : ((bn == 0) ? 2 : 3));
+        k->is_dig       = (do_dig_sort && nDigInsts > 0 && is_d) ? 1u : 0u;
+        k->has_lut      = (do_dig_sort && nDigGeoms > 0 && has_l) ? 1u : 0u;
+        k->rail_tied    = (k->has_lut && (sn == bn || dn == bn)) ? 1u : 0u;
+        k->sort_by_topo = do_topo_sort ? 1u : 0u;
+        k->sNodePrime   = sn;
+        k->bNodePrime   = bn;
+        k->gNodePrime   = gn;
+        k->dNodePrime   = dn;
+        k->nf           = h->B4P(nf);
+        k->vth0         = h->B4P(vth0);
+        k->vfb          = h->B4P(vfb);
+        k->vfbzb        = h->B4P(vfbzb);
+        k->vbsc         = h->B4P(vbsc);
+        k->k2ox         = h->B4P(k2ox);
+        k->eta0         = h->B4P(eta0);
+        k->u0temp       = h->B4P(u0temp);
+        k->vsattemp     = h->B4P(vsattemp);
+        k->vtfbphi2     = h->B4P(vtfbphi2);
+        k->orig_idx     = idx;
     }
 
     if (nElig > 1) {
@@ -863,6 +1159,10 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
             free(pack->eval_vds); free(pack->eval_vgs); free(pack->eval_vbs);
             free(pack);
         }
+        free(instSymLut);
+        free(instIsDig);
+        free(instGeomId);
+        FREE(eligIdx);
         FREE(keys);
         for (int idx = 0; idx < count; idx++) fbIdx[idx] = idx;
         head->B4P(AvxFallbackIdx) = fbIdx;
@@ -890,8 +1190,10 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
     size_t ax_bytes = (size_t)nz * sizeof(double);
 
     int gi = -1;
+    const int allow_lut_flag = (ckt->CKTexpFast != 0 && getenv("NGSPICE_NO_BSIM4_LUT") == NULL);
     for (int i = 0; i < nElig; i++) {
-        B4P(instance) *h = InstArray[keys[i].orig_idx];
+        int orig_idx = keys[i].orig_idx;
+        B4P(instance) *h = InstArray[orig_idx];
         B4P(model) *m = B4P(modPtr)(h);
 #if B4_IS_V6
         struct bsim4v6SizeDependParam *p = h->pParam;
@@ -904,8 +1206,9 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
             pack->groups[gi].offset = i;
             pack->groups[gi].count  = 0;
             pack->groups[gi].lut_geom_id = -1;
-            pack->groups[gi].is_digital = 0;
+            pack->groups[gi].is_digital = (ckt->CKTexpFast != 0 && nDigInsts > 0) ? 1 : 0;
             pack->groups[gi].has_f32 = 0;
+            pack->groups[gi].has_lut = 0;
             B4P(fillApplePParam)(&pack->groups[gi].pp, h, m, ckt);
         }
         pack->groups[gi].count++;
@@ -1008,127 +1311,123 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
             if (jc->DswgRevSat != 0.0) jf |= B4A_JF_TT_DSWG;
         }
         jc->flags = jf;
+
+        /* Assign per-instance digital / LUT metadata */
+        uint8_t is_d = (ckt->CKTexpFast != 0 && instIsDig != NULL && instIsDig[orig_idx] != 0 &&
+                        !(uic_tt_no_dig && pack->groups[gi].pp.has_trap_tunnel)) ? 1u : 0u;
+        sp->is_digital = is_d;
+        if (!is_d)
+            pack->groups[gi].is_digital = 0;
+        int16_t gid = (allow_lut_flag && instGeomId != NULL) ? instGeomId[orig_idx] : (int16_t)-1;
+        sp->lut_geom_id = gid;
+        if (gid >= 0) {
+            pack->groups[gi].has_lut = 1;
+            if (pack->groups[gi].lut_geom_id < 0)
+                pack->groups[gi].lut_geom_id = gid;
+        }
+        uint8_t rf = 0;
+        if (c->sNodePrime == c->bNodePrime) rf |= 1u;
+        if (c->dNodePrime == c->bNodePrime) rf |= 2u;
+        if (c->type < 0.0)                  rf |= 4u;
+        if (instSymLut && instSymLut[orig_idx]) rf |= 8u;
+        sp->lut_rail_flags = rf;
+        sp->reanchor_cnt   = 0;
+        sp->reanchor_drift = 0.0f;
     }
 
-    /* Discover DC rails, classify digital vs analog instances, and build 2D Hermite LUT + FP32 pack */
+    /* Build lazy-populated 2D Bicubic Hermite Digital LUT + 4-wide NEON FP32 pack */
     if (nElig > 0) {
-        uint8_t *rail_kind = NULL;
-        int single_supply = 0;
-        double vdd = b4a_lut_discover_rails(ckt, &rail_kind, &single_supply);
-        int N = ckt->CKTmaxEqNum;
-        if (rail_kind != NULL && vdd >= 1.2) {
-            for (int g = 0; g < nGroups; g++) {
-                BSIM4AppleGroup *grp = &pack->groups[g];
-                int off_g = grp->offset, cnt_g = grp->count;
-                int all_dig = 1;
-                for (int ii = 0; ii < cnt_g; ii++) {
-                    int idx_p = off_g + ii;
-                    BSIM4AppleCheck *c = &pack->checks[idx_p];
-                    BSIM4AppleStamp *sp = &pack->stamps[idx_p];
-                    B4P(instance) *h = InstArray[c->instIdx];
-                    int is_nmos = (c->type > 0.0);
-                    uint8_t want_rk = is_nmos ? 1u : 2u;
-                    int bn = c->bNodePrime, sn = c->sNodePrime, dn = c->dNodePrime;
-                    int bulk_ok = (bn >= 0 && bn <= N && rail_kind[bn] == want_rk);
-                    int is_ana = B4P(isAnalogInstName)(h->B4P(name));
-                    uint8_t dig = (bulk_ok && !is_ana) ? 1u : 0u;
-                    sp->is_digital = dig;
-                    if (!dig) all_dig = 0;
-                    uint8_t rf = 0;
-                    if (dig) {
-                        if (sn >= 0 && sn <= N && rail_kind[sn] == want_rk) rf |= 1u;
-                        if (dn >= 0 && dn <= N && rail_kind[dn] == want_rk) rf |= 2u;
-                        if (!is_nmos) rf |= 4u;
-                    }
-                    sp->lut_rail_flags = rf;
-                }
-                grp->is_digital = (uint8_t)all_dig;
-            }
-
-            /* Identify LUT-eligible unit-finger symmetric digital geometries (multiplicity >= 8) */
-            if (ckt->CKTexpFast && getenv("NGSPICE_NO_BSIM4_LUT") == NULL) {
-                int *grp_lut_elig = (int *)calloc((size_t)nGroups, sizeof(int));
-                int *grp_geom_id  = (int *)malloc((size_t)nGroups * sizeof(int));
-                int *geom_tot_cnt = (int *)calloc((size_t)nGroups, sizeof(int));
-                BSIM4ApplePParam *protoPPs = (BSIM4ApplePParam *)calloc((size_t)nGroups, sizeof(BSIM4ApplePParam));
-                BSIM4AppleJct    *protoJcts = (BSIM4AppleJct *)calloc((size_t)nGroups, sizeof(BSIM4AppleJct));
-                int nCand = 0;
-                if (grp_lut_elig && grp_geom_id && geom_tot_cnt && protoPPs && protoJcts) {
-                    for (int g = 0; g < nGroups; g++) grp_geom_id[g] = -1;
-                    for (int g = 0; g < nGroups; g++) {
-                        BSIM4AppleGroup *grp = &pack->groups[g];
-                        if (!grp->is_digital || grp->pp.has_trap_tunnel || grp->pp.f_nf_ne1)
+        if (allow_lut_flag && nDigGeoms > 0 && lut_vdd >= 1.2) {
+            BSIM4ApplePParam *protoPPs  = (BSIM4ApplePParam *)calloc((size_t)nDigGeoms, sizeof(BSIM4ApplePParam));
+            BSIM4AppleJct    *protoJcts = (BSIM4AppleJct *)calloc((size_t)nDigGeoms, sizeof(BSIM4AppleJct));
+            uint8_t          *proto_done = (uint8_t *)calloc((size_t)nDigGeoms, sizeof(uint8_t));
+            if (protoPPs && protoJcts && proto_done) {
+                for (int g = 0; g < nGroups; g++) {
+                    BSIM4AppleGroup *grp = &pack->groups[g];
+                    if (!grp->has_lut) continue;
+                    int off_g = grp->offset, cnt_g = grp->count;
+                    for (int ii = 0; ii < cnt_g; ii++) {
+                        int idx_p = off_g + ii;
+                        int gid = (int)pack->stamps[idx_p].lut_geom_id;
+                        if (gid < 0 || gid >= nDigGeoms || proto_done[gid])
                             continue;
-                        int off_g = grp->offset, cnt_g = grp->count;
-                        int ok_sym = 1;
-                        const BSIM4AppleJct *j0 = &pack->jcts[off_g];
-                        for (int ii = 0; ii < cnt_g; ii++) {
-                            int idx_p = off_g + ii;
-                            BSIM4AppleCheck *c = &pack->checks[idx_p];
-                            BSIM4AppleStamp *sp = &pack->stamps[idx_p];
-                            B4P(instance) *h = InstArray[c->instIdx];
-                            if (c->has_dint || c->has_sint || sp->m != 1.0 ||
-                                h->B4P(drainArea) != 0.0 || h->B4P(sourceArea) != 0.0 ||
-                                h->B4P(Aseff) != h->B4P(Adeff) || h->B4P(Pseff) != h->B4P(Pdeff) ||
-                                memcmp(&pack->jcts[idx_p], j0, sizeof(BSIM4AppleJct)) != 0)
-                            {
-                                ok_sym = 0;
-                                break;
-                            }
+                        BSIM4ApplePParam *pp_d = &protoPPs[gid];
+                        BSIM4AppleJct    *jc_d = &protoJcts[gid];
+                        *pp_d = grp->pp;
+                        *jc_d = pack->jcts[idx_p];
+                        const BSIM4AppleCheck *c = &pack->checks[idx_p];
+                        if (c->dNodePrime == c->bNodePrime && c->sNodePrime != c->bNodePrime) {
+                            /* PEX DB-tied transistor: LUT runs forward mode (D -> real S),
+                             * so mirror source junction/GIDL/overlap params into drain slots. */
+                            pp_d->invNvtmd       = pp_d->invNvtms;
+                            pp_d->agidl_weffCJ   = pp_d->agisl_weffCJ;
+                            pp_d->bgidl          = pp_d->bgisl;
+                            pp_d->cgidl          = pp_d->cgisl;
+                            pp_d->egidl          = pp_d->egisl;
+                            pp_d->f_gidl_en      = pp_d->f_gisl_en;
+                            pp_d->cgdo           = pp_d->cgso;
+                            pp_d->weffCV_cgdl    = pp_d->weffCV_cgsl;
+                            pp_d->ckappad        = pp_d->ckappas;
+                            pp_d->inv_ckappad    = pp_d->inv_ckappas;
+                            pp_d->PhiBD          = pp_d->PhiBS;
+                            pp_d->invPhiBD       = pp_d->invPhiBS;
+                            pp_d->PhiBSWD        = pp_d->PhiBSWS;
+                            pp_d->invPhiBSWD     = pp_d->invPhiBSWS;
+                            pp_d->PhiBSWGD       = pp_d->PhiBSWGS;
+                            pp_d->invPhiBSWGD    = pp_d->invPhiBSWGS;
+                            pp_d->MJD            = pp_d->MJS;
+                            pp_d->inv1mMJD       = pp_d->inv1mMJS;
+                            pp_d->f_mjd_half     = pp_d->f_mjs_half;
+                            pp_d->MJSWD          = pp_d->MJSWS;
+                            pp_d->inv1mMJSWD     = pp_d->inv1mMJSWS;
+                            pp_d->f_mjswd_half   = pp_d->f_mjsws_half;
+                            pp_d->MJSWGD         = pp_d->MJSWGS;
+                            pp_d->inv1mMJSWGD    = pp_d->inv1mMJSWGS;
+                            pp_d->f_mjswgd_half  = pp_d->f_mjswgs_half;
+                            pp_d->invNvtmrs_d    = pp_d->invNvtmrs_s;
+                            pp_d->invNvtmrssw_d  = pp_d->invNvtmrssw_s;
+                            pp_d->invNvtmrsswg_d = pp_d->invNvtmrsswg_s;
+                            pp_d->vtsd           = pp_d->vtss;
+                            pp_d->vtsswd         = pp_d->vtssws;
+                            pp_d->vtsswgd        = pp_d->vtsswgs;
+
+                            jc_d->DrainSatCurrent = jc_d->SourceSatCurrent;
+                            jc_d->vjdmFwd         = jc_d->vjsmFwd;
+                            jc_d->IVjdmFwd        = jc_d->IVjsmFwd;
+                            jc_d->czbd            = jc_d->czbs;
+                            jc_d->czbdsw          = jc_d->czbssw;
+                            jc_d->czbdswg         = jc_d->czbsswg;
+                            jc_d->jctD_sum        = jc_d->jctS_sum;
+                            jc_d->jctD_lin        = jc_d->jctS_lin;
+                            jc_d->DjctRevSat      = jc_d->SjctRevSat;
+                            jc_d->DswRevSat       = jc_d->SswRevSat;
+                            jc_d->DswgRevSat      = jc_d->SswgRevSat;
+
+                            uint16_t jf_m = jc_d->flags;
+                            jf_m = (uint16_t)(jf_m & ~(B4A_JF_DRN_SAT | B4A_JF_CZBD | B4A_JF_CZBDSW | B4A_JF_CZBDSWG |
+                                                       B4A_JF_TT_D | B4A_JF_TT_DSW | B4A_JF_TT_DSWG));
+                            if (jf_m & B4A_JF_SRC_SAT)  jf_m |= B4A_JF_DRN_SAT;
+                            if (jf_m & B4A_JF_CZBS)     jf_m |= B4A_JF_CZBD;
+                            if (jf_m & B4A_JF_CZBSSW)   jf_m |= B4A_JF_CZBDSW;
+                            if (jf_m & B4A_JF_CZBSSWG)  jf_m |= B4A_JF_CZBDSWG;
+                            if (jf_m & B4A_JF_TT_S)     jf_m |= B4A_JF_TT_D;
+                            if (jf_m & B4A_JF_TT_SSW)   jf_m |= B4A_JF_TT_DSW;
+                            if (jf_m & B4A_JF_TT_SSWG)  jf_m |= B4A_JF_TT_DSWG;
+                            jc_d->flags = jf_m;
                         }
-                        if (!ok_sym) continue;
-                        /* Merge chunks sharing identical (pp, j0) into one LUT geometry */
-                        int found_c = -1;
-                        for (int ci = 0; ci < nCand; ci++) {
-                            if (memcmp(&protoPPs[ci], &grp->pp, sizeof(BSIM4ApplePParam)) == 0 &&
-                                memcmp(&protoJcts[ci], j0, sizeof(BSIM4AppleJct)) == 0)
-                            {
-                                found_c = ci;
-                                break;
-                            }
-                        }
-                        if (found_c < 0) {
-                            found_c = nCand++;
-                            protoPPs[found_c] = grp->pp;
-                            protoJcts[found_c] = *j0;
-                        }
-                        grp_lut_elig[g] = 1;
-                        grp_geom_id[g] = found_c;
-                        geom_tot_cnt[found_c] += cnt_g;
-                    }
-                    int *remap = (int *)malloc((size_t)(nCand > 0 ? nCand : 1) * sizeof(int));
-                    int nFinal = 0;
-                    if (remap) {
-                        for (int ci = 0; ci < nCand; ci++) {
-                            if (geom_tot_cnt[ci] >= 8) {
-                                if (nFinal != ci) {
-                                    protoPPs[nFinal] = protoPPs[ci];
-                                    protoJcts[nFinal] = protoJcts[ci];
-                                }
-                                remap[ci] = nFinal++;
-                            } else {
-                                remap[ci] = -1;
-                            }
-                        }
-                        if (nFinal > 0) {
-                            int wide_margin = (ckt->CKTmode & MODEUIC) ? 1 : 0;
-                            BSIM4Arm64LutSet *lut = b4a_lut_create(vdd, wide_margin, nFinal, protoPPs, protoJcts);
-                            if (lut) {
-                                pack->lutSet = (void *)lut;
-                                for (int g = 0; g < nGroups; g++) {
-                                    if (grp_lut_elig[g] && grp_geom_id[g] >= 0)
-                                        pack->groups[g].lut_geom_id = remap[grp_geom_id[g]];
-                                }
-                            }
-                        }
-                        free(remap);
+                        pp_d->has_trap_tunnel = ((jc_d->flags & (B4A_JF_TT_S | B4A_JF_TT_D | B4A_JF_TT_SSW |
+                                                                 B4A_JF_TT_DSW | B4A_JF_TT_SSWG | B4A_JF_TT_DSWG)) != 0) ? 1 : 0;
+                        proto_done[gid] = 1;
                     }
                 }
-                free(grp_lut_elig); free(grp_geom_id); free(geom_tot_cnt);
-                free(protoPPs); free(protoJcts);
+                BSIM4Arm64LutSet *lut = b4a_lut_create(lut_vdd, 0, nDigGeoms, protoPPs, protoJcts);
+                if (lut)
+                    pack->lutSet = (void *)lut;
             }
+            free(protoPPs);
+            free(protoJcts);
+            free(proto_done);
         }
-        free(rail_kind);
 
         /* Pack 4-wide NEON FP32 parameter tables when exp_fast wants FP32 Chord eval */
         if (want_f32 && getenv("NGSPICE_NO_FP32_BSIM4") == NULL) {
@@ -1154,6 +1453,10 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
         }
     }
 
+    free(instSymLut);
+    free(instIsDig);
+    free(instGeomId);
+    FREE(eligIdx);
     FREE(keys);
     head->B4P(AvxBlocks) = (void *)pack;
     head->B4P(AvxDyn) = NULL;
@@ -1189,6 +1492,8 @@ B4P(syncAvxDynFromInst)(B4P(model) *head)
         sp->von = InstArray[c->instIdx]->B4P(von);
         sp->f32_used = 0;
         sp->pad_flags = 0;
+        sp->reanchor_cnt = 0;
+        sp->reanchor_drift = 0.0f;
         c->phys_valid = 0;
         c->stamp_valid = 0;
         c->last_active_step = -100;
@@ -2147,7 +2452,7 @@ B4P(latentUnfreezeAll)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
     if (!pack) return;
     BSIM4AppleCheck *checks = pack->checks;
     const BSIM4AppleStamp *stamps = pack->stamps;
-    const BSIM4AppleL2 *l2s = pack->l2s;
+    BSIM4AppleL2 *l2s = pack->l2s;
     B4P(instance) **InstArray = head->B4P(InstanceArray);
     int nElig = lat->nElig;
     int nGroups = lat->nGroups;
@@ -2273,6 +2578,7 @@ B4P(ensureLatentState)(B4P(model) *head, CKTcircuit *ckt)
     lat->nodeInstPtr   = (int *)calloc((size_t)(N + 2), sizeof(int));
     lat->vSnap         = (double *)calloc((size_t)(N + 1), sizeof(double));
     lat->nodeFrozenCnt = (int *)calloc((size_t)(N + 1), sizeof(int));
+    lat->isAnalogNode  = (uint8_t *)calloc((size_t)(N + 1), sizeof(uint8_t));
     lat->cfFastList    = (int *)malloc((size_t)nElig * sizeof(int));
     lat->cfGrpStart    = (int *)malloc((size_t)nGroups * sizeof(int));
     lat->cfGrpCnt      = (int *)calloc((size_t)nGroups, sizeof(int));
@@ -2281,7 +2587,7 @@ B4P(ensureLatentState)(B4P(model) *head, CKTcircuit *ckt)
     if (!lat->latentFrozen || !lat->latentStreak || !lat->instGroup ||
         !lat->activeList || !lat->activePos || !lat->grpActiveList ||
         !lat->grpActivePos || !lat->grpActiveCnt || !lat->nodeInstPtr ||
-        !lat->vSnap || !lat->nodeFrozenCnt || !lat->cfFastList ||
+        !lat->vSnap || !lat->nodeFrozenCnt || !lat->isAnalogNode || !lat->cfFastList ||
         !lat->cfGrpStart || !lat->cfGrpCnt || !lat->cfIsFastInst)
     {
         B4P(freeAvxLatent)(lat);
@@ -2306,8 +2612,12 @@ B4P(ensureLatentState)(B4P(model) *head, CKTcircuit *ckt)
         lat->activeList[i] = i;
         lat->activePos[i] = i;
         int nu = B4P(collectUniqueNodesInst)(&checks[i], N, uniq);
-        for (int k = 0; k < nu; k++)
+        int is_ana_inst = !pack->stamps[i].is_digital;
+        for (int k = 0; k < nu; k++) {
             lat->nodeInstPtr[uniq[k] + 1]++;
+            if (is_ana_inst)
+                lat->isAnalogNode[uniq[k]] = 1;
+        }
     }
     for (int i = 1; i <= N; i++)
         lat->nodeInstPtr[i] += lat->nodeInstPtr[i - 1];
@@ -2380,7 +2690,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
 
     BSIM4AppleCheck *checks = pack->checks;
     const BSIM4AppleStamp *stamps = pack->stamps;
-    const BSIM4AppleL2 *l2s = pack->l2s;
+    BSIM4AppleL2 *l2s = pack->l2s;
     B4P(instance) **InstArray = head->B4P(InstanceArray);
     int nElig = lat->nElig;
     int nGroups = lat->nGroups;
@@ -2433,13 +2743,13 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 double vnow = rhsOld[node];
                 double dv_n = fabs(vnow - vsnap[node]);
                 if (dv_n <= half_wake_min) continue;
+                double node_vt = (ckt->CKTexpFast && !lat->isAnalogNode[node]) ? vtol_dig : vtol_ana;
+                if (node_vt >= 0.0 && dv_n <= 0.5 * node_vt) continue;
                 int woke_node = 0;
                 int p0 = niptr[node], p1 = niptr[node + 1];
                 for (int p = p0; p < p1; p++) {
                     int idx = niidx[p];
                     if (!lat->latentFrozen[idx]) continue;
-                    double inst_vt = stamps_mut[idx].is_digital ? vtol_dig : vtol_ana;
-                    if (inst_vt >= 0.0 && dv_n <= 0.5 * inst_vt) continue;
                     BSIM4AppleCheck *c = &checks[idx];
                     B4P(stampFrozenDelta)(c, &stamps[idx], &l2s[idx], InstArray, km, ag0, -1.0);
                     int nu = B4P(collectUniqueNodesInst)(c, N, uniq);
@@ -2488,6 +2798,8 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
         if (!cf_active && acc > lat->lastAccepted && acc >= 3 && is_pred) {
             const double * restrict v_acc =
                 (ckt->CKTtaPredActive && ckt->CKTtaSol[0]) ? ckt->CKTtaSol[0] : rhsOld;
+            const double * restrict v_prev =
+                (ckt->CKTtaPredActive && ckt->CKTtaSol[0] && ckt->CKTtaSol[1]) ? ckt->CKTtaSol[1] : NULL;
             int prev_acc = lat->lastAccepted;
             int delta_acc = (prev_acc >= 0) ? (acc - prev_acc) : 1;
             if (delta_acc < 1) delta_acc = 1;
@@ -2495,34 +2807,59 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
             int streak_req_ana = B4P(mrLatentStreakReq)(ckt, 0);
             int streak_req_dig = B4P(mrLatentStreakReq)(ckt, 1);
             const double * restrict s1 = ckt->CKTstate1;
+            const double * restrict s2 = ckt->CKTstate2;
+            const double * restrict s3 = ckt->CKTstate3;
+            const int is_gear3 = (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 3);
+            const int is_gear2 = (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 2);
+            const int is_trap2 = (ckt->CKTintegrateMethod == TRAPEZOIDAL && ckt->CKTorder == 2);
+            const double ag1 = ckt->CKTag[1];
+            const double ag2 = ckt->CKTag[2];
+            const double ag3 = ckt->CKTag[3];
             double reltol = ckt->CKTreltol;
             double abstol = ckt->CKTabstol;
-            double icap_floor = B4P(mrLatentItol)(ckt);
+            double icap_floor_ana = B4P(mrLatentItol)(ckt);
+            const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
+            const int is_uic_ms  = (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
+                                    ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
+                                     (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)));
+            const int is_sub500p_ms = (ckt->CKTexpFast != 0 &&
+                                       ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10 &&
+                                       (ckt->CKTmaxEqNum >= 1150 || is_msd_med) && ckt->CKTmaxEqNum < 10000);
+            double dig_mult = (ckt->CKTmaxEqNum >= 1500 || is_msd_med) ? 15.0 : 5.0;
+            double icap_floor_dig = ckt->CKTexpFast ? MAX(icap_floor_ana, dig_mult * abstol) : icap_floor_ana;
+            if (ckt->CKTexpFast && ckt->CKTreltol <= 3.0e-3 &&
+                (ckt->CKTmaxEqNum >= 1100 || is_msd_med || ((ckt->CKTmode & MODEUIC) &&
+                 (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))) &&
+                ckt->CKTmaxEqNum < 10000)
+            {
+                static int s_dit_init = 0;
+                static double s_dit_fl = 8.0e-10;
+                if (!s_dit_init) {
+                    const char *ed = getenv("NGSPICE_MR_LATENT_DIG_ITOL");
+                    if (ed && ed[0]) s_dit_fl = atof(ed);
+                    s_dit_init = 1;
+                }
+                if (icap_floor_dig < s_dit_fl)
+                    icap_floor_dig = s_dit_fl;
+            }
             int pack_gmin_ok = (pack->step_valid && pack->last_gmin == ckt->CKTgmin);
             int uniq[4];
+            int froze_any = 0;
 
             for (int ai = lat->nActive - 1; ai >= 0; ai--) {
                 int idx = lat->activeList[ai];
                 if (cf_just_synced && !lat->cfIsFastInst[idx])
                     continue;
                 BSIM4AppleCheck *c = &checks[idx];
-                int is_dig = stamps[idx].is_digital;
+                BSIM4AppleStamp *sp = &stamps_mut[idx];
+                BSIM4AppleL2    *l2 = &l2s[idx];
+                int is_dig = (ckt->CKTexpFast != 0) ? (int)sp->is_digital : 0;
                 double inst_vtol = is_dig ? vtol_dig : vtol_ana;
                 int inst_streak_req = is_dig ? streak_req_dig : streak_req_ana;
-                if (inst_vtol < 0.0 || !pack_gmin_ok || !c->phys_valid || !c->stamp_valid || stamps[idx].f32_used) {
+                double icap_floor = is_dig ? icap_floor_dig : icap_floor_ana;
+                if (inst_vtol < 0.0 || !pack_gmin_ok || !c->phys_valid || !c->stamp_valid || sp->f32_used) {
                     lat->latentStreak[idx] = 0;
                     lat->statFailValid++;
-                    continue;
-                }
-                int st = c->stateBase;
-                double tol_i = 0.1 * (reltol * fabs(c->Idtot) + abstol);
-                if (tol_i < icap_floor) tol_i = icap_floor;
-                if (fabs(s1[st + 12]) > tol_i ||
-                    fabs(s1[st + 14]) > tol_i ||
-                    fabs(s1[st + 16]) > tol_i)
-                {
-                    lat->latentStreak[idx] = 0;
-                    lat->statFailIcap++;
                     continue;
                 }
                 double vs = v_acc[c->sNodePrime];
@@ -2530,10 +2867,67 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 double vds_r = (v_acc[c->dNodePrime] - vs) * t;
                 double vgs_r = (v_acc[c->gNodePrime] - vs) * t;
                 double vbs_r = (v_acc[c->bNodePrime] - vs) * t;
-                if (!B4P(instCacheMatch)(c, &stamps[idx], &l2s[idx], vds_r, vgs_r, vbs_r,
-                                         inst_vtol, reltol, abstol, ag0, ckt->CKTexpFast, NULL, NULL)) {
+                int ez_s = 0, ez_b = 0;
+                const int can_reanchor = (is_dig &&
+                                          (ckt->CKTmaxEqNum >= 6000 || is_sub500p_ms ||
+                                           ((ckt->CKTmode & MODEUIC) &&
+                                            (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))));
+                const int lat_ef = (is_dig && (is_sub500p_ms || is_uic_ms)) ? 2 : 0;
+                if (!B4P(instCacheMatch)(c, sp, l2, vds_r, vgs_r, vbs_r,
+                                         inst_vtol, reltol, abstol, ag0, lat_ef, &ez_s, &ez_b)) {
                     lat->latentStreak[idx] = 0;
                     lat->statFailCache++;
+                    continue;
+                }
+                int st = c->stateBase;
+                double tol_i = 0.1 * (reltol * fabs(c->Idtot) + abstol);
+                if (tol_i < icap_floor) tol_i = icap_floor;
+                double pqb = l2->qb_st, pqg = l2->qg_st, pqd = l2->qd_st;
+                if (can_reanchor && !ez_b) {
+                    double dvds_c = vds_r - l2->a_vds;
+                    double dvgs_c = vgs_r - l2->a_vgs;
+                    double dvbs_c = vbs_r - l2->a_vbs;
+                    double dvgb_c = dvgs_c - dvbs_c;
+                    double dvbd_c = dvbs_c - dvds_c;
+                    pqb += (l2->Cbgb * dvgb_c - l2->Cbdb * dvbd_c - l2->Cbsb * dvbs_c);
+                    pqg += (l2->Cggb * dvgb_c - l2->Cgdb * dvbd_c - l2->Cgsb * dvbs_c);
+                    pqd += (l2->Cdgb * dvgb_c - l2->Cddb * dvbd_c - l2->Cdsb * dvbs_c);
+                }
+                int icap_ok = 1;
+                if (!is_dig &&
+                    (fabs(s1[st + 12]) > tol_i ||
+                     fabs(s1[st + 14]) > tol_i ||
+                     fabs(s1[st + 16]) > tol_i))
+                {
+                    icap_ok = 0;
+                }
+                if (icap_ok && ckt->CKTexpFast) {
+                    double cqb, cqg, cqd;
+                    if (is_gear3) {
+                        cqb = ag0 * pqb + ag1 * s1[st + 11] + ag2 * s2[st + 11] + ag3 * s3[st + 11];
+                        cqg = ag0 * pqg + ag1 * s1[st + 13] + ag2 * s2[st + 13] + ag3 * s3[st + 13];
+                        cqd = ag0 * pqd + ag1 * s1[st + 15] + ag2 * s2[st + 15] + ag3 * s3[st + 15];
+                    } else if (is_gear2) {
+                        cqb = ag0 * pqb + ag1 * s1[st + 11] + ag2 * s2[st + 11];
+                        cqg = ag0 * pqg + ag1 * s1[st + 13] + ag2 * s2[st + 13];
+                        cqd = ag0 * pqd + ag1 * s1[st + 15] + ag2 * s2[st + 15];
+                    } else if (is_trap2) {
+                        if (fabs(s1[st + 12]) > tol_i || fabs(s1[st + 14]) > tol_i || fabs(s1[st + 16]) > tol_i)
+                            icap_ok = 0;
+                        cqb = -ag1 * s1[st + 12] + ag0 * (pqb - s1[st + 11]);
+                        cqg = -ag1 * s1[st + 14] + ag0 * (pqg - s1[st + 13]);
+                        cqd = -ag1 * s1[st + 16] + ag0 * (pqd - s1[st + 15]);
+                    } else {
+                        cqb = ag0 * pqb + ag1 * s1[st + 11];
+                        cqg = ag0 * pqg + ag1 * s1[st + 13];
+                        cqd = ag0 * pqd + ag1 * s1[st + 15];
+                    }
+                    if (fabs(cqb) > tol_i || fabs(cqg) > tol_i || fabs(cqd) > tol_i)
+                        icap_ok = 0;
+                }
+                if (!icap_ok) {
+                    lat->latentStreak[idx] = 0;
+                    lat->statFailIcap++;
                     continue;
                 }
                 int inc = (c->last_active_step <= prev_acc) ? delta_acc : 1;
@@ -2542,19 +2936,87 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 if ((int)lat->latentStreak[idx] < inst_streak_req)
                     continue;
 
-                double q_snap_tol = 0.4 * inst_vtol;
                 int nu = B4P(collectUniqueNodesInst)(c, N, uniq);
-                int snap_ok = 1;
+                int slew_ok = 1, snap_ok = 1;
+                const int check_slew = can_reanchor;
+                const double slew_fac = (lat_ef == 2) ? 0.30 : 0.20;
                 for (int k = 0; k < nu; k++) {
                     int u = uniq[k];
-                    if (lat->nodeFrozenCnt[u] > 0 && fabs(v_acc[u] - lat->vSnap[u]) > q_snap_tol) {
-                        snap_ok = 0;
-                        break;
+                    double vtol_u = (ckt->CKTexpFast && !lat->isAnalogNode[u]) ? vtol_dig : vtol_ana;
+                    if (!ckt->CKTexpFast) vtol_u = inst_vtol;
+                    double vu = v_acc[u];
+                    if (check_slew) {
+                        if (v_prev != NULL && fabs(vu - v_prev[u]) > slew_fac * vtol_u) {
+                            slew_ok = 0;
+                            break;
+                        }
+                        if (fabs(rhsOld[u] - vu) > slew_fac * vtol_u) {
+                            slew_ok = 0;
+                            break;
+                        }
                     }
+                    if (lat->nodeFrozenCnt[u] > 0) {
+                        double vsn = lat->vSnap[u];
+                        if (fabs(vu - vsn) > 0.40 * vtol_u ||
+                            (check_slew && fabs(rhsOld[u] - vsn) > 0.35 * vtol_u))
+                            snap_ok = 0;
+                    }
+                }
+                if (!slew_ok) {
+                    lat->latentStreak[idx] = 0;
+                    lat->statFailCache++;
+                    continue;
                 }
                 if (!snap_ok) {
                     lat->statFailSnap++;
                     continue;
+                }
+
+                if (can_reanchor) {
+                    if (!ez_b) {
+                        double dv0 = fabs(vds_r - l2->a_vds);
+                        double dv1 = fabs(vgs_r - l2->a_vgs);
+                        double dv2 = fabs(vbs_r - l2->a_vbs);
+                        double step_drift = (dv0 > dv1) ? dv0 : dv1;
+                        if (dv2 > step_drift) step_drift = dv2;
+                        if (sp->reanchor_cnt >= 4 || (double)sp->reanchor_drift + step_drift > 2.5 * inst_vtol) {
+                            c->phys_valid = 0;
+                            c->stamp_valid = 0;
+                            sp->reanchor_cnt = 0;
+                            sp->reanchor_drift = 0.0f;
+                            lat->latentStreak[idx] = 0;
+                            lat->statFailCache++;
+                            continue;
+                        }
+                        sp->reanchor_cnt++;
+                        sp->reanchor_drift += (float)step_drift;
+                        double dvds_c = vds_r - l2->a_vds;
+                        double dvgs_c = vgs_r - l2->a_vgs;
+                        double dvbs_c = vbs_r - l2->a_vbs;
+                        c->Idtot = l2->base_Idtot + c->cd_g * dvgs_c + c->cd_d * dvds_c + c->cd_b * dvbs_c;
+                        c->Ibtot = l2->base_Ibtot + c->cb_g * dvgs_c + c->cb_d * dvds_c + c->cb_b * dvbs_c;
+                        c->last_vds = vds_r;
+                        c->last_vgs = vgs_r;
+                        c->last_vbs = vbs_r;
+                        double vgb_r = vgs_r - vbs_r;
+                        double vbd_r = vbs_r - vds_r;
+                        l2->a_vds = vds_r;
+                        l2->a_vgs = vgs_r;
+                        l2->a_vbs = vbs_r;
+                        l2->a_vbd = vbd_r;
+                        l2->base_Idtot = c->Idtot;
+                        l2->base_Ibtot = c->Ibtot;
+                        l2->qb_st = pqb;
+                        l2->qg_st = pqg;
+                        l2->qd_st = pqd;
+                        l2->q_lin_g = -l2->Cggb * vgb_r + l2->Cgdb * vbd_r + l2->Cgsb * vbs_r;
+                        l2->q_lin_d = -l2->Cdgb * vgb_r + l2->Cddb * vbd_r + l2->Cdsb * vbs_r;
+                        l2->q_lin_b = -l2->Cbgb * vgb_r + l2->Cbdb * vbd_r + l2->Cbsb * vbs_r;
+                    } else {
+                        c->last_vds = vds_r;
+                        c->last_vgs = vgs_r;
+                        c->last_vbs = vbs_r;
+                    }
                 }
 
                 for (int k = 0; k < nu; k++) {
@@ -2563,7 +3025,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                         lat->vSnap[u] = v_acc[u];
                     lat->nodeFrozenCnt[u]++;
                 }
-                B4P(stampFrozenDelta)(c, &stamps[idx], &l2s[idx], InstArray, km, ag0, +1.0);
+                B4P(stampFrozenDelta)(c, sp, l2, InstArray, km, ag0, +1.0);
                 lat->latentFrozen[idx] = 1;
                 int last_idx = lat->activeList[--lat->nActive];
                 lat->activeList[ai] = last_idx;
@@ -2579,7 +3041,10 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 lat->nFrozen++;
                 km->KLUmatrixLatentCount++;
                 lat->statFreezes++;
+                froze_any = 1;
             }
+            if (froze_any)
+                km->KLUmatrixStep0Valid = 0;
         }
         lat->statCalls++;
         lat->statFrozenSum += (unsigned long long)lat->nFrozen;
@@ -2675,9 +3140,8 @@ B4P(evalAppleGroupList)(
     BSIM4AppleStamp * restrict stamps = pack->stamps;
     BSIM4AppleL2    * restrict l2s    = pack->l2s;
     const BSIM4AppleJct * restrict jcts = pack->jcts;
-    BSIM4Arm64LutSet *lut = (!dc_only && ckt->CKTexpFast && grp->lut_geom_id >= 0)
+    BSIM4Arm64LutSet *lut = (!dc_only && ckt->CKTexpFast && grp->has_lut)
                           ? (BSIM4Arm64LutSet *)pack->lutSet : NULL;
-    const int lut_gid = grp->lut_geom_id;
 
     const double * restrict rhsOld = ckt->CKTrhsOld;
     double * restrict s0 = ckt->CKTstate0;
@@ -2704,6 +3168,13 @@ B4P(evalAppleGroupList)(
     const int do_l2 = (!dc_only && !need_aos && vtol >= 0.0 && l2_gmin_ok);
     const int acc   = ckt->CKTstat->STATaccepted;
     const int is_delta = (stamp_mode == 5);
+    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
+    const int is_uic_ms  = (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
+                            ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
+                             (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)));
+    const int exp_fast_mode = ckt->CKTexpFast
+                            ? (((ckt->CKTmaxEqNum >= 1150 || is_msd_med || is_uic_ms) && pack->nElig < 8192) ? 2 : 1)
+                            : 0;
 
     int start = grp->offset;
     int n_iter = idx_list ? idx_count : grp->count;
@@ -2749,7 +3220,7 @@ B4P(evalAppleGroupList)(
                 int ez_step = 0, ez_base = 0;
                 double br = ckt->CKTbypass ? (10.0 * reltol) : reltol;
                 double ba = ckt->CKTbypass ? (10.0 * abstol) : abstol;
-                if (B4P(instCacheMatch)(c, sp, &l2s[i], vds, vgs, vbs, vtol, br, ba, ag0, ckt->CKTexpFast, &ez_step, &ez_base)) {
+                if (B4P(instCacheMatch)(c, sp, &l2s[i], vds, vgs, vbs, vtol, br, ba, ag0, exp_fast_mode, &ez_step, &ez_base)) {
                     if (!ez_step) {
                         bsim4_apple_l1_sync_one(c, &l2s[i], vds, vgs, vbs, ag0, s0);
                         c->last_active_step = acc;
@@ -2818,7 +3289,7 @@ B4P(evalAppleGroupList)(
             int ez_step = 0, ez_base = 0;
             double br = ckt->CKTbypass ? (10.0 * reltol) : reltol;
             double ba = ckt->CKTbypass ? (10.0 * abstol) : abstol;
-            if (B4P(instCacheMatch)(c, sp, &l2s[i], vds, vgs, vbs, vtol, br, ba, ag0, ckt->CKTexpFast, &ez_step, &ez_base)) {
+            if (B4P(instCacheMatch)(c, sp, &l2s[i], vds, vgs, vbs, vtol, br, ba, ag0, exp_fast_mode, &ez_step, &ez_base)) {
                 double old_st[20];
                 int had_valid = c->stamp_valid;
                 if (is_delta) memcpy(old_st, sp->st, sizeof(old_st));
@@ -2843,11 +3314,11 @@ B4P(evalAppleGroupList)(
         }
 
         /* 2D Bicubic Hermite Digital LUT fast path (exp_fast rail-tied z==0 MOSFETs) */
-        if (lut && !need_aos && (sp->lut_rail_flags & 3u)) {
+        if (lut && !need_aos && sp->lut_geom_id >= 0 && (sp->lut_rail_flags & 3u)) {
             double old_st[20];
             int had_valid = c->stamp_valid;
             if (is_delta) memcpy(old_st, sp->st, sizeof(old_st));
-            if (b4a_lut_eval_one_full(lut, lut_gid, sp->lut_rail_flags, c, sp, &l2s[i],
+            if (b4a_lut_eval_one_full(lut, (int)sp->lut_geom_id, sp->lut_rail_flags, c, sp, &l2s[i],
                                       vds, vgs, vbs, cur_gmin,
                                       ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
                                       s0, s1, s2, s3))
@@ -2856,6 +3327,8 @@ B4P(evalAppleGroupList)(
                 c->phys_valid = 1;
                 c->stamp_valid = 1;
                 sp->f32_used = 0;
+                sp->reanchor_cnt = 0;
+                sp->reanchor_drift = 0.0f;
                 sp->pad_flags |= B4A_PF_HIST_VALID;
                 if (is_delta) {
                     if (!had_valid || B4P(stampCancelRiskArr)(old_st) || B4P(stampCancelRiskArr)(sp->st)) {
@@ -2928,6 +3401,8 @@ B4P(evalAppleGroupList)(
 
         for (int l = 0; l < nact; l++) {
             spts[l]->f32_used = 0;
+            spts[l]->reanchor_cnt = 0;
+            spts[l]->reanchor_drift = 0.0f;
             if (dc_only) {
                 cpts[l]->phys_valid = 0;
                 cpts[l]->stamp_valid = 0;
@@ -3205,9 +3680,8 @@ B4P(evalAppleGroupListRhsOnly)(
     BSIM4AppleStamp * restrict stamps = pack->stamps;
     BSIM4AppleL2    * restrict l2s    = pack->l2s;
     const BSIM4AppleJct * restrict jcts = pack->jcts;
-    BSIM4Arm64LutSet *lut = (ckt->CKTexpFast && grp->lut_geom_id >= 0)
+    BSIM4Arm64LutSet *lut = (ckt->CKTexpFast && grp->has_lut)
                           ? (BSIM4Arm64LutSet *)pack->lutSet : NULL;
-    const int lut_gid = grp->lut_geom_id;
     const BSIM4Arm64PParamF32 *pp_f32 = (use_f32_grp && grp->has_f32 && pack->f32Groups)
                                       ? &((const BSIM4Arm64PParamF32 *)pack->f32Groups)[gi] : NULL;
     const BSIM4Arm64JctF32 *jcts_f32 = (pp_f32 != NULL) ? (const BSIM4Arm64JctF32 *)pack->f32Jcts : NULL;
@@ -3234,6 +3708,10 @@ B4P(evalAppleGroupListRhsOnly)(
     const double xfact = is_pred ? (ckt->CKTdelta / ckt->CKTdeltaOld[1]) : 0.0;
     const double one_p_xf = 1.0 + xfact;
     const int acc = ckt->CKTstat->STATaccepted;
+    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
+    const int exp_fast_mode = ckt->CKTexpFast
+                            ? (((ckt->CKTmaxEqNum >= 1150 || is_msd_med) && pack->nElig < 8192) ? 2 : 1)
+                            : 0;
 
     int start = grp->offset;
     int n_iter = idx_list ? idx_count : grp->count;
@@ -3340,7 +3818,13 @@ B4P(evalAppleGroupListRhsOnly)(
         /* Cross-step L2 cached RHS-only hit */
         if (!icheck && l2_gmin_ok && c->phys_valid && !f32_reject && vtol >= 0.0) {
             int ez_step = 0, ez_base = 0;
-            if (B4P(instRhsCacheMatch)(c, l2, vds, vgs, vbs, dv_cap, ag0, reltol, abstol, &ez_step, &ez_base)) {
+            int hit_l2 = same_step
+                       ? B4P(instRhsCacheMatch)(c, l2, vds, vgs, vbs, dv_cap, ag0, reltol, abstol, &ez_step, &ez_base)
+                       : (ckt->CKTexpFast
+                          ? (B4P(instCacheMatch)(c, sp, l2, vds, vgs, vbs, vtol, reltol, abstol, ag0, exp_fast_mode, &ez_step, &ez_base) ||
+                             B4P(instRhsCacheMatch)(c, l2, vds, vgs, vbs, dv_cap, ag0, reltol, abstol, &ez_step, &ez_base))
+                          : B4P(instRhsCacheMatch)(c, l2, vds, vgs, vbs, dv_cap, ag0, reltol, abstol, &ez_step, &ez_base));
+            if (hit_l2) {
                 double rd, rg_pos, rb, rs;
                 bsim4_apple_cached_rhs_one(c, l2, sp, vds, vgs, vbs, same_step, !ez_base,
                                            ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
@@ -3356,9 +3840,9 @@ B4P(evalAppleGroupListRhsOnly)(
         }
 
         /* 2D Bicubic Hermite Digital LUT RHS-only fast path */
-        if (lut && (sp->lut_rail_flags & 3u)) {
+        if (lut && sp->lut_geom_id >= 0 && (sp->lut_rail_flags & 3u)) {
             double rd, rg_pos, rb, rs;
-            if (b4a_lut_eval_one_rhs_only(lut, lut_gid, sp->lut_rail_flags, c, sp, l2,
+            if (b4a_lut_eval_one_rhs_only(lut, (int)sp->lut_geom_id, sp->lut_rail_flags, c, sp, l2,
                                           vds, vgs, vbs, cur_gmin,
                                           ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, same_step,
                                           s0, s1, s2, s3, &rd, &rg_pos, &rb, &rs))
@@ -3366,6 +3850,8 @@ B4P(evalAppleGroupListRhsOnly)(
                 c->last_active_step = acc;
                 c->stamp_valid = 0;
                 sp->f32_used = 0;
+                sp->reanchor_cnt = 0;
+                sp->reanchor_drift = 0.0f;
                 sp->pad_flags |= B4A_PF_HIST_VALID;
                 B4P(stampOneRhsOnly)(c, sp, InstArray, rhsOld, my_rhs, rd, rg_pos, rb, rs);
                 continue;

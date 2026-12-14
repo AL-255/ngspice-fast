@@ -871,6 +871,9 @@ typedef struct __attribute__((aligned(64))) {
     uint8_t lut_rail_flags;
     uint8_t f32_used;
     uint8_t pad_flags;
+    int16_t lut_geom_id;
+    uint8_t reanchor_cnt;
+    float   reanchor_drift;
 } BSIM4AppleStamp;
 
 typedef struct __attribute__((aligned(64))) {
@@ -907,6 +910,7 @@ typedef struct {
     int lut_geom_id;
     uint8_t is_digital;
     uint8_t has_f32;
+    uint8_t has_lut;
 } BSIM4AppleGroup;
 
 #define B4A_MAX_GROUP_CHUNK 512
@@ -965,6 +969,7 @@ typedef struct {
     int     *nodeInstIdx;
     double  *vSnap;
     int     *nodeFrozenCnt;
+    uint8_t *isAnalogNode;
 
     unsigned long long statCalls;
     unsigned long long statFrozenSum;
