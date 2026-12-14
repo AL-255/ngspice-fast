@@ -23,7 +23,7 @@
 } while (0)
 #elif defined(__aarch64__)
 #define KLU_REFACTOR_SPIN_PAUSE(cnt) do { \
-    __asm__ __volatile__ ("yield" ::: "memory") ; \
+    __asm__ __volatile__ ("isb" ::: "memory") ; \
     if ((++(cnt) & 2047u) == 0u) sched_yield () ; \
 } while (0)
 #else
@@ -32,6 +32,14 @@
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
+#endif
+#if defined(__aarch64__) && defined(__linux__) && defined(_OPENMP)
+extern void ngspice_arm64_heal_thread_affinity (void) __attribute__((weak)) ;
+#define KLU_REF_HEAL_AFFINITY() do { \
+    if (ngspice_arm64_heal_thread_affinity) ngspice_arm64_heal_thread_affinity () ; \
+} while (0)
+#else
+#define KLU_REF_HEAL_AFFINITY() ((void) 0)
 #endif
 #include "klu_sptrsv.h"
 #include "klu_jit_x64.h"
@@ -335,7 +343,7 @@ static inline void klu_par_spin_lock (void)
 #if defined(__x86_64__)
         __builtin_ia32_pause () ;
 #elif defined(__aarch64__)
-        __asm__ __volatile__ ("yield" ::: "memory") ;
+        __asm__ __volatile__ ("isb" ::: "memory") ;
 #endif
     }
 }
@@ -1854,6 +1862,7 @@ static Int klu_refactor_parallel_exec
         reduction(min:min_sing_col) \
         reduction(+:rcut_cols, valcut_cols, sepskip_cols, delta_cols, delta_up_used, delta_up_tot)
     {
+        KLU_REF_HEAL_AFFINITY () ;
         int tid = omp_get_thread_num () ;
         double * restrict Xr = ps->thr_X + (size_t) tid * ps->thr_stride ;
 
@@ -1872,7 +1881,11 @@ static Int klu_refactor_parallel_exec
             double * restrict Offx_csr = (solve_sched != NULL) ? solve_sched->Offx_csr : NULL ;
             Int my_bdirty = 0 ;
 
+#if defined(__aarch64__)
+            #pragma omp for schedule(guided, 1024) nowait
+#else
             #pragma omp for schedule(static, 1024) nowait
+#endif
             for (Int oldcol = 0 ; oldcol < n ; oldcol++)
             {
                 Int p0 = Ap [oldcol], p1 = Ap [oldcol + 1] ;
@@ -3210,6 +3223,31 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
         ((!omp_in_parallel () && g_klu_dd_sub_threads != 1) || g_klu_dd_sub_threads > 1))
     {
         int max_t = (g_klu_dd_sub_threads > 0) ? g_klu_dd_sub_threads : omp_get_max_threads () ;
+#if defined(__aarch64__) && defined(__linux__)
+        if (g_klu_dd_sub_threads <= 0 && max_t > 1)
+        {
+            static int s_klu_max_t_init = 0 ;
+            static int s_klu_max_t_env  = 0 ;
+            if (!s_klu_max_t_init)
+            {
+                const char *ev = getenv ("NGSPICE_KLU_MAX_THREADS") ;
+                s_klu_max_t_env  = (ev && ev [0]) ? atoi (ev) : 0 ;
+                s_klu_max_t_init = 1 ;
+            }
+            if (s_klu_max_t_env > 0)
+            {
+                if (max_t > s_klu_max_t_env) max_t = s_klu_max_t_env ;
+            }
+            else
+            {
+                /* N1X big.LITTLE cluster clamp: keep small/medium (n <= 8192) inside
+                 * Cluster-1's 5 X925s (16 MiB L3), and large/SLS (n > 8192) on the
+                 * 10 X925 big cores (avoiding A725 straggler barriers at 15t/20t). */
+                int a64_cap = (n <= 8192) ? 5 : 10 ;
+                if (max_t > a64_cap) max_t = a64_cap ;
+            }
+        }
+#endif
         if (max_t > 1 || (max_t == 1 && use_partial))
         {
             KLUParSched *ps = klu_par_sched_get_or_create (Symbolic, Numeric, max_t) ;

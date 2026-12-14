@@ -15,6 +15,12 @@ Modified 2001: AlansFixes
 #include <stdint.h>
 #if NGSPICE_OPT_ZEN4
 #include <immintrin.h>
+#define NGSPICE_AC_BATCH_SIMD 1
+#elif NGSPICE_OPT_APPLE && defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define NGSPICE_AC_BATCH_SIMD 1
+#else
+#define NGSPICE_AC_BATCH_SIMD 0
 #endif
 extern int OUTpAcBatch8(runDesc *run, int nbatch, const double *freqs,
                         int nEq, const double *sol_re_blk, const double *sol_im_blk);
@@ -73,6 +79,19 @@ do { \
 #endif
 
 #if defined(KLU) && NGSPICE_OPT_GENERAL
+#if NGSPICE_AC_BATCH_SIMD
+#if NGSPICE_OPT_ZEN4
+typedef __m512d ac_v8d;
+#else
+typedef struct __attribute__((aligned(64))) {
+    float64x2_t v0;
+    float64x2_t v1;
+    float64x2_t v2;
+    float64x2_t v3;
+} ac_v8d;
+#endif
+#endif
+
 typedef struct {
     int cap_n;
     int cap_nz;
@@ -84,24 +103,24 @@ typedef struct {
     double *b_re;
     double *b_im;
     double *freqs;
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_AC_BATCH_SIMD
     int cap_lnz;
     int cap_unz;
     int cap_nzoff;
     int *l_off;
     int *u_off;
-    __m512d *X_re;
-    __m512d *X_im;
-    __m512d *B_re;
-    __m512d *B_im;
-    __m512d *Uinv_re;
-    __m512d *Uinv_im;
-    __m512d *Lx_re;
-    __m512d *Lx_im;
-    __m512d *Ux_re;
-    __m512d *Ux_im;
-    __m512d *Offx_re;
-    __m512d *Offx_im;
+    ac_v8d *X_re;
+    ac_v8d *X_im;
+    ac_v8d *B_re;
+    ac_v8d *B_im;
+    ac_v8d *Uinv_re;
+    ac_v8d *Uinv_im;
+    ac_v8d *Lx_re;
+    ac_v8d *Lx_im;
+    ac_v8d *Ux_re;
+    ac_v8d *Ux_im;
+    ac_v8d *Offx_re;
+    ac_v8d *Offx_im;
     double  *sol_re_blk;
     double  *sol_im_blk;
     int prep_total_l;
@@ -122,14 +141,14 @@ typedef struct {
     int      peak_is_dc;
 } AcPvtPeakSlot;
 
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_AC_BATCH_SIMD
 static AcPvtPeakSlot s_ac_pvt_cache[16384];
 #endif
 
 void
 ACan_invalidate_ckt_caches(uint64_t uid)
 {
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_AC_BATCH_SIMD
     if (uid == 0)
         return;
     size_t ac_slot = (size_t)((uid ^ (uid >> 14)) & 16383ULL);
@@ -158,15 +177,15 @@ ac_ws_ensure_base(int n, int nz, int nfreqs)
         int cn = (n + 2 < 256) ? 256 : (n + 2) * 2;
         g_ac_ws.b_re = (double *)realloc(g_ac_ws.b_re, (size_t)cn * sizeof(double));
         g_ac_ws.b_im = (double *)realloc(g_ac_ws.b_im, (size_t)cn * sizeof(double));
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_AC_BATCH_SIMD
         g_ac_ws.l_off = (int *)realloc(g_ac_ws.l_off, (size_t)(cn + 1) * sizeof(int));
         g_ac_ws.u_off = (int *)realloc(g_ac_ws.u_off, (size_t)(cn + 1) * sizeof(int));
-        g_ac_ws.X_re    = (__m512d *)ac_aligned_realloc64(g_ac_ws.X_re,    (size_t)cn * 2 * sizeof(__m512d));
-        g_ac_ws.X_im    = (__m512d *)ac_aligned_realloc64(g_ac_ws.X_im,    (size_t)cn * 2 * sizeof(__m512d));
-        g_ac_ws.B_re    = (__m512d *)ac_aligned_realloc64(g_ac_ws.B_re,    (size_t)cn * sizeof(__m512d));
-        g_ac_ws.B_im    = (__m512d *)ac_aligned_realloc64(g_ac_ws.B_im,    (size_t)cn * sizeof(__m512d));
-        g_ac_ws.Uinv_re = (__m512d *)ac_aligned_realloc64(g_ac_ws.Uinv_re, (size_t)cn * 2 * sizeof(__m512d));
-        g_ac_ws.Uinv_im = (__m512d *)ac_aligned_realloc64(g_ac_ws.Uinv_im, (size_t)cn * 2 * sizeof(__m512d));
+        g_ac_ws.X_re    = (ac_v8d *)ac_aligned_realloc64(g_ac_ws.X_re,    (size_t)cn * 2 * sizeof(ac_v8d));
+        g_ac_ws.X_im    = (ac_v8d *)ac_aligned_realloc64(g_ac_ws.X_im,    (size_t)cn * 2 * sizeof(ac_v8d));
+        g_ac_ws.B_re    = (ac_v8d *)ac_aligned_realloc64(g_ac_ws.B_re,    (size_t)cn * sizeof(ac_v8d));
+        g_ac_ws.B_im    = (ac_v8d *)ac_aligned_realloc64(g_ac_ws.B_im,    (size_t)cn * sizeof(ac_v8d));
+        g_ac_ws.Uinv_re = (ac_v8d *)ac_aligned_realloc64(g_ac_ws.Uinv_re, (size_t)cn * 2 * sizeof(ac_v8d));
+        g_ac_ws.Uinv_im = (ac_v8d *)ac_aligned_realloc64(g_ac_ws.Uinv_im, (size_t)cn * 2 * sizeof(ac_v8d));
         g_ac_ws.sol_re_blk = (double *)ac_aligned_realloc64(g_ac_ws.sol_re_blk, (size_t)cn * 16 * sizeof(double));
         g_ac_ws.sol_im_blk = (double *)ac_aligned_realloc64(g_ac_ws.sol_im_blk, (size_t)cn * 16 * sizeof(double));
         if (!g_ac_ws.l_off || !g_ac_ws.u_off || !g_ac_ws.X_re || !g_ac_ws.X_im ||
@@ -199,30 +218,30 @@ ac_ws_ensure_base(int n, int nz, int nfreqs)
 }
 
 
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_AC_BATCH_SIMD
 static int
 ac_ws_ensure_lu(int lnz, int unz, int nzoff)
 {
     if (lnz + 8 > g_ac_ws.cap_lnz) {
         int cl = (lnz + 8 < 1024) ? 1024 : (lnz + 8) * 2;
-        g_ac_ws.Lx_re = (__m512d *)ac_aligned_realloc64(g_ac_ws.Lx_re, (size_t)cl * 2 * sizeof(__m512d));
-        g_ac_ws.Lx_im = (__m512d *)ac_aligned_realloc64(g_ac_ws.Lx_im, (size_t)cl * 2 * sizeof(__m512d));
+        g_ac_ws.Lx_re = (ac_v8d *)ac_aligned_realloc64(g_ac_ws.Lx_re, (size_t)cl * 2 * sizeof(ac_v8d));
+        g_ac_ws.Lx_im = (ac_v8d *)ac_aligned_realloc64(g_ac_ws.Lx_im, (size_t)cl * 2 * sizeof(ac_v8d));
         if (!g_ac_ws.Lx_re || !g_ac_ws.Lx_im)
             return 0;
         g_ac_ws.cap_lnz = cl;
     }
     if (unz + 8 > g_ac_ws.cap_unz) {
         int cu = (unz + 8 < 1024) ? 1024 : (unz + 8) * 2;
-        g_ac_ws.Ux_re = (__m512d *)ac_aligned_realloc64(g_ac_ws.Ux_re, (size_t)cu * 2 * sizeof(__m512d));
-        g_ac_ws.Ux_im = (__m512d *)ac_aligned_realloc64(g_ac_ws.Ux_im, (size_t)cu * 2 * sizeof(__m512d));
+        g_ac_ws.Ux_re = (ac_v8d *)ac_aligned_realloc64(g_ac_ws.Ux_re, (size_t)cu * 2 * sizeof(ac_v8d));
+        g_ac_ws.Ux_im = (ac_v8d *)ac_aligned_realloc64(g_ac_ws.Ux_im, (size_t)cu * 2 * sizeof(ac_v8d));
         if (!g_ac_ws.Ux_re || !g_ac_ws.Ux_im)
             return 0;
         g_ac_ws.cap_unz = cu;
     }
     if (nzoff + 8 > g_ac_ws.cap_nzoff) {
         int co = (nzoff + 8 < 512) ? 512 : (nzoff + 8) * 2;
-        g_ac_ws.Offx_re = (__m512d *)ac_aligned_realloc64(g_ac_ws.Offx_re, (size_t)co * sizeof(__m512d));
-        g_ac_ws.Offx_im = (__m512d *)ac_aligned_realloc64(g_ac_ws.Offx_im, (size_t)co * 2 * sizeof(__m512d));
+        g_ac_ws.Offx_re = (ac_v8d *)ac_aligned_realloc64(g_ac_ws.Offx_re, (size_t)co * sizeof(ac_v8d));
+        g_ac_ws.Offx_im = (ac_v8d *)ac_aligned_realloc64(g_ac_ws.Offx_im, (size_t)co * 2 * sizeof(ac_v8d));
         if (!g_ac_ws.Offx_re || !g_ac_ws.Offx_im)
             return 0;
         g_ac_ws.cap_nzoff = co;
@@ -231,8 +250,40 @@ ac_ws_ensure_lu(int lnz, int unz, int nzoff)
 }
 
 
+#if NGSPICE_OPT_ZEN4
+static inline ac_v8d ac_v8_zero(void) { return _mm512_setzero_pd(); }
+static inline ac_v8d ac_v8_set1(double x) { return _mm512_set1_pd(x); }
+static inline ac_v8d ac_v8_loadu(const double *p) { return _mm512_loadu_pd(p); }
+static inline void   ac_v8_store(double *p, ac_v8d a) { _mm512_store_pd(p, a); }
+static inline void   ac_v8_storeu(double *p, ac_v8d a) { _mm512_storeu_pd(p, a); }
+static inline ac_v8d ac_v8_mul(ac_v8d a, ac_v8d b) { return _mm512_mul_pd(a, b); }
+
+static inline ac_v8d
+ac_v8_cmul_re(ac_v8d ar, ac_v8d ai, ac_v8d br, ac_v8d bi)
+{
+    return _mm512_fmsub_pd(ar, br, _mm512_mul_pd(ai, bi));
+}
+
+static inline ac_v8d
+ac_v8_cmul_im(ac_v8d ar, ac_v8d ai, ac_v8d br, ac_v8d bi)
+{
+    return _mm512_fmadd_pd(ai, br, _mm512_mul_pd(ar, bi));
+}
+
+static inline ac_v8d
+ac_v8_cmsub_re(ac_v8d acc, ac_v8d ar, ac_v8d ai, ac_v8d br, ac_v8d bi)
+{
+    return _mm512_fmadd_pd(ai, bi, _mm512_fnmadd_pd(ar, br, acc));
+}
+
+static inline ac_v8d
+ac_v8_cmsub_im(ac_v8d acc, ac_v8d ar, ac_v8d ai, ac_v8d br, ac_v8d bi)
+{
+    return _mm512_fnmadd_pd(ai, br, _mm512_fnmadd_pd(ar, bi, acc));
+}
+
 static inline int
-ac_is_zero_v8(__m512d re, __m512d im)
+ac_is_zero_v8(ac_v8d re, ac_v8d im)
 {
     const __m512d z = _mm512_setzero_pd();
     __mmask8 m = _mm512_cmp_pd_mask(re, z, _CMP_NEQ_UQ) |
@@ -241,7 +292,7 @@ ac_is_zero_v8(__m512d re, __m512d im)
 }
 
 static inline int
-ac_complex_inv_smith_v8(__m512d a_re, __m512d a_im, __m512d *out_re, __m512d *out_im)
+ac_complex_inv_smith_v8(ac_v8d a_re, ac_v8d a_im, ac_v8d *out_re, ac_v8d *out_im)
 {
     __m512d ar = _mm512_abs_pd(a_re);
     __m512d ai = _mm512_abs_pd(a_im);
@@ -266,11 +317,10 @@ ac_complex_inv_smith_v8(__m512d a_re, __m512d a_im, __m512d *out_re, __m512d *ou
     return 1;
 }
 
-
 /* Single-vdivpd fast complex reciprocal for normal-exponent pivots (1e-200 <= |z|^2 <= 1e+200),
  * falling back seamlessly to overflow-free Smith reciprocal for extreme exponents. */
 static inline int
-ac_complex_inv_fast_v8(__m512d a_re, __m512d a_im, __m512d *out_re, __m512d *out_im)
+ac_complex_inv_fast_v8(ac_v8d a_re, ac_v8d a_im, ac_v8d *out_re, ac_v8d *out_im)
 {
     __m512d d = _mm512_fmadd_pd(a_re, a_re, _mm512_mul_pd(a_im, a_im));
     __mmask8 ok = _mm512_cmp_pd_mask(d, _mm512_set1_pd(1.0e-200), _CMP_GE_OQ) &
@@ -283,6 +333,183 @@ ac_complex_inv_fast_v8(__m512d a_re, __m512d a_im, __m512d *out_re, __m512d *out
     }
     return ac_complex_inv_smith_v8(a_re, a_im, out_re, out_im);
 }
+#else /* ARM64 NEON 4x float64x2_t (8 FP64 lanes) */
+static inline ac_v8d
+ac_v8_zero(void)
+{
+    float64x2_t z = vdupq_n_f64(0.0);
+    ac_v8d r = { z, z, z, z };
+    return r;
+}
+
+static inline ac_v8d
+ac_v8_set1(double x)
+{
+    float64x2_t v = vdupq_n_f64(x);
+    ac_v8d r = { v, v, v, v };
+    return r;
+}
+
+static inline ac_v8d
+ac_v8_loadu(const double *p)
+{
+    ac_v8d r = { vld1q_f64(p), vld1q_f64(p + 2), vld1q_f64(p + 4), vld1q_f64(p + 6) };
+    return r;
+}
+
+static inline void
+ac_v8_store(double *p, ac_v8d a)
+{
+    vst1q_f64(p,     a.v0);
+    vst1q_f64(p + 2, a.v1);
+    vst1q_f64(p + 4, a.v2);
+    vst1q_f64(p + 6, a.v3);
+}
+
+static inline void
+ac_v8_storeu(double *p, ac_v8d a)
+{
+    ac_v8_store(p, a);
+}
+
+static inline ac_v8d
+ac_v8_mul(ac_v8d a, ac_v8d b)
+{
+    ac_v8d r = {
+        vmulq_f64(a.v0, b.v0),
+        vmulq_f64(a.v1, b.v1),
+        vmulq_f64(a.v2, b.v2),
+        vmulq_f64(a.v3, b.v3)
+    };
+    return r;
+}
+
+static inline ac_v8d
+ac_v8_cmul_re(ac_v8d ar, ac_v8d ai, ac_v8d br, ac_v8d bi)
+{
+    ac_v8d r = {
+        vfmsq_f64(vmulq_f64(ar.v0, br.v0), ai.v0, bi.v0),
+        vfmsq_f64(vmulq_f64(ar.v1, br.v1), ai.v1, bi.v1),
+        vfmsq_f64(vmulq_f64(ar.v2, br.v2), ai.v2, bi.v2),
+        vfmsq_f64(vmulq_f64(ar.v3, br.v3), ai.v3, bi.v3)
+    };
+    return r;
+}
+
+static inline ac_v8d
+ac_v8_cmul_im(ac_v8d ar, ac_v8d ai, ac_v8d br, ac_v8d bi)
+{
+    ac_v8d r = {
+        vfmaq_f64(vmulq_f64(ar.v0, bi.v0), ai.v0, br.v0),
+        vfmaq_f64(vmulq_f64(ar.v1, bi.v1), ai.v1, br.v1),
+        vfmaq_f64(vmulq_f64(ar.v2, bi.v2), ai.v2, br.v2),
+        vfmaq_f64(vmulq_f64(ar.v3, bi.v3), ai.v3, br.v3)
+    };
+    return r;
+}
+
+static inline ac_v8d
+ac_v8_cmsub_re(ac_v8d acc, ac_v8d ar, ac_v8d ai, ac_v8d br, ac_v8d bi)
+{
+    ac_v8d r = {
+        vfmaq_f64(vfmsq_f64(acc.v0, ar.v0, br.v0), ai.v0, bi.v0),
+        vfmaq_f64(vfmsq_f64(acc.v1, ar.v1, br.v1), ai.v1, bi.v1),
+        vfmaq_f64(vfmsq_f64(acc.v2, ar.v2, br.v2), ai.v2, bi.v2),
+        vfmaq_f64(vfmsq_f64(acc.v3, ar.v3, br.v3), ai.v3, bi.v3)
+    };
+    return r;
+}
+
+static inline ac_v8d
+ac_v8_cmsub_im(ac_v8d acc, ac_v8d ar, ac_v8d ai, ac_v8d br, ac_v8d bi)
+{
+    ac_v8d r = {
+        vfmsq_f64(vfmsq_f64(acc.v0, ar.v0, bi.v0), ai.v0, br.v0),
+        vfmsq_f64(vfmsq_f64(acc.v1, ar.v1, bi.v1), ai.v1, br.v1),
+        vfmsq_f64(vfmsq_f64(acc.v2, ar.v2, bi.v2), ai.v2, br.v2),
+        vfmsq_f64(vfmsq_f64(acc.v3, ar.v3, bi.v3), ai.v3, br.v3)
+    };
+    return r;
+}
+
+static inline int
+ac_is_zero_v8(ac_v8d re, ac_v8d im)
+{
+    /* vceqzq_f64 returns all-1s iff lane == +-0.0 (0 for non-zero or NaN). */
+    uint64x2_t z0 = vandq_u64(vceqzq_f64(re.v0), vceqzq_f64(im.v0));
+    uint64x2_t z1 = vandq_u64(vceqzq_f64(re.v1), vceqzq_f64(im.v1));
+    uint64x2_t z2 = vandq_u64(vceqzq_f64(re.v2), vceqzq_f64(im.v2));
+    uint64x2_t z3 = vandq_u64(vceqzq_f64(re.v3), vceqzq_f64(im.v3));
+    uint64x2_t za = vandq_u64(vandq_u64(z0, z1), vandq_u64(z2, z3));
+    return (vminvq_u32(vreinterpretq_u32_u64(za)) != 0);
+}
+
+static inline int
+ac_complex_inv_smith_v2(float64x2_t a_re, float64x2_t a_im,
+                        float64x2_t *out_re, float64x2_t *out_im)
+{
+    float64x2_t ar = vabsq_f64(a_re);
+    float64x2_t ai = vabsq_f64(a_im);
+    float64x2_t mx = vmaxq_f64(ar, ai);
+    uint64x2_t ok = vcgtq_f64(mx, vdupq_n_f64(1.0e-30));
+    if (vminvq_u32(vreinterpretq_u32_u64(ok)) == 0)
+        return 0;
+
+    uint64x2_t r_ge_i = vcgeq_f64(ar, ai);
+    float64x2_t num   = vbslq_f64(r_ge_i, a_im, a_re);
+    float64x2_t den_b = vbslq_f64(r_ge_i, a_re, a_im);
+    float64x2_t ratio = vdivq_f64(num, den_b);
+    float64x2_t denom = vfmaq_f64(den_b, num, ratio);
+    float64x2_t inv_d = vdivq_f64(vdupq_n_f64(1.0), denom);
+    float64x2_t rat_d = vmulq_f64(ratio, inv_d);
+
+    *out_re = vbslq_f64(r_ge_i, inv_d, rat_d);
+    *out_im = vbslq_f64(r_ge_i, vnegq_f64(rat_d), vnegq_f64(inv_d));
+    return 1;
+}
+
+static inline int
+ac_complex_inv_smith_v8(ac_v8d a_re, ac_v8d a_im, ac_v8d *out_re, ac_v8d *out_im)
+{
+    return ac_complex_inv_smith_v2(a_re.v0, a_im.v0, &out_re->v0, &out_im->v0) &&
+           ac_complex_inv_smith_v2(a_re.v1, a_im.v1, &out_re->v1, &out_im->v1) &&
+           ac_complex_inv_smith_v2(a_re.v2, a_im.v2, &out_re->v2, &out_im->v2) &&
+           ac_complex_inv_smith_v2(a_re.v3, a_im.v3, &out_re->v3, &out_im->v3);
+}
+
+static inline int
+ac_complex_inv_fast_v8(ac_v8d a_re, ac_v8d a_im, ac_v8d *out_re, ac_v8d *out_im)
+{
+    const float64x2_t vlo = vdupq_n_f64(1.0e-200);
+    const float64x2_t vhi = vdupq_n_f64(1.0e+200);
+    float64x2_t d0 = vfmaq_f64(vmulq_f64(a_im.v0, a_im.v0), a_re.v0, a_re.v0);
+    float64x2_t d1 = vfmaq_f64(vmulq_f64(a_im.v1, a_im.v1), a_re.v1, a_re.v1);
+    float64x2_t d2 = vfmaq_f64(vmulq_f64(a_im.v2, a_im.v2), a_re.v2, a_re.v2);
+    float64x2_t d3 = vfmaq_f64(vmulq_f64(a_im.v3, a_im.v3), a_re.v3, a_re.v3);
+    uint64x2_t ok0 = vandq_u64(vcgeq_f64(d0, vlo), vcleq_f64(d0, vhi));
+    uint64x2_t ok1 = vandq_u64(vcgeq_f64(d1, vlo), vcleq_f64(d1, vhi));
+    uint64x2_t ok2 = vandq_u64(vcgeq_f64(d2, vlo), vcleq_f64(d2, vhi));
+    uint64x2_t ok3 = vandq_u64(vcgeq_f64(d3, vlo), vcleq_f64(d3, vhi));
+    uint64x2_t ok  = vandq_u64(vandq_u64(ok0, ok1), vandq_u64(ok2, ok3));
+    if (__builtin_expect(vminvq_u32(vreinterpretq_u32_u64(ok)) != 0, 1)) {
+        const float64x2_t vone = vdupq_n_f64(1.0);
+        float64x2_t inv0 = vdivq_f64(vone, d0);
+        float64x2_t inv1 = vdivq_f64(vone, d1);
+        float64x2_t inv2 = vdivq_f64(vone, d2);
+        float64x2_t inv3 = vdivq_f64(vone, d3);
+        out_re->v0 = vmulq_f64(a_re.v0, inv0);
+        out_re->v1 = vmulq_f64(a_re.v1, inv1);
+        out_re->v2 = vmulq_f64(a_re.v2, inv2);
+        out_re->v3 = vmulq_f64(a_re.v3, inv3);
+        out_im->v0 = vnegq_f64(vmulq_f64(a_im.v0, inv0));
+        out_im->v1 = vnegq_f64(vmulq_f64(a_im.v1, inv1));
+        out_im->v2 = vnegq_f64(vmulq_f64(a_im.v2, inv2));
+        out_im->v3 = vnegq_f64(vmulq_f64(a_im.v3, inv3));
+        return 1;
+    }
+    return ac_complex_inv_smith_v8(a_re, a_im, out_re, out_im);
+}
+#endif /* NGSPICE_OPT_ZEN4 vs ARM64 NEON */
 
 static int
 ac_prepare_batch8_sweep(const klu_symbolic *Sym, const klu_numeric *Num,
@@ -326,20 +553,20 @@ ac_prepare_batch8_sweep(const klu_symbolic *Sym, const klu_numeric *Num,
     g_ac_ws.prep_total_l = total_l;
     g_ac_ws.prep_total_u = total_u;
 
-    __m512d * restrict Offx_re = g_ac_ws.Offx_re;
+    ac_v8d * restrict Offx_re = g_ac_ws.Offx_re;
     for (int p = 0; p < npoff; p++)
-        Offx_re[p] = _mm512_set1_pd(G[ref_off_p[p]]);
+        Offx_re[p] = ac_v8_set1(G[ref_off_p[p]]);
 
-    const __m512d v_zero = _mm512_setzero_pd();
-    __m512d * restrict B_re = g_ac_ws.B_re;
-    __m512d * restrict B_im = g_ac_ws.B_im;
+    const ac_v8d v_zero = ac_v8_zero();
+    ac_v8d * restrict B_re = g_ac_ws.B_re;
+    ac_v8d * restrict B_im = g_ac_ws.B_im;
     int last_nz_k = -1;
     for (int k = 0; k < n; k++) {
         int pk = Pnum[k] + 1;
         double br = b_re[pk];
         double bi = b_im[pk];
-        B_re[k] = (br != 0.0) ? _mm512_set1_pd(br) : v_zero;
-        B_im[k] = (bi != 0.0) ? _mm512_set1_pd(bi) : v_zero;
+        B_re[k] = (br != 0.0) ? ac_v8_set1(br) : v_zero;
+        B_im[k] = (bi != 0.0) ? ac_v8_set1(bi) : v_zero;
         if (br != 0.0 || bi != 0.0)
             last_nz_k = k;
     }
@@ -367,16 +594,17 @@ ac_prepare_batch8_sweep(const klu_symbolic *Sym, const klu_numeric *Num,
 
 static inline void
 ac_accum_probe_v8(CKTcircuit *ckt, int is_first_freq, int nlanes,
-                  __m512d vr, __m512d vi, double *out_mags,
+                  ac_v8d vr, ac_v8d vi, double *out_mags,
                   double *out_re, double *out_im)
 {
     if (out_re && out_im) {
         double r8_s[8], i8_s[8];
-        _mm512_storeu_pd(r8_s, vr);
-        _mm512_storeu_pd(i8_s, vi);
+        ac_v8_storeu(r8_s, vr);
+        ac_v8_storeu(i8_s, vi);
         memcpy(out_re, r8_s, (size_t)nlanes * sizeof(double));
         memcpy(out_im, i8_s, (size_t)nlanes * sizeof(double));
     }
+#if NGSPICE_OPT_ZEN4
     __m512d sq = _mm512_fmadd_pd(vr, vr, _mm512_mul_pd(vi, vi));
     __mmask8 norm = _mm512_cmp_pd_mask(sq, _mm512_set1_pd(1.0e-260), _CMP_GE_OQ) &
                     _mm512_cmp_pd_mask(sq, _mm512_set1_pd(1.0e+260), _CMP_LE_OQ);
@@ -384,6 +612,25 @@ ac_accum_probe_v8(CKTcircuit *ckt, int is_first_freq, int nlanes,
         __m512d vm = _mm512_sqrt_pd(sq);
         double m8[8];
         _mm512_storeu_pd(m8, vm);
+#else
+    const float64x2_t vlo = vdupq_n_f64(1.0e-260);
+    const float64x2_t vhi = vdupq_n_f64(1.0e+260);
+    float64x2_t sq0 = vfmaq_f64(vmulq_f64(vi.v0, vi.v0), vr.v0, vr.v0);
+    float64x2_t sq1 = vfmaq_f64(vmulq_f64(vi.v1, vi.v1), vr.v1, vr.v1);
+    float64x2_t sq2 = vfmaq_f64(vmulq_f64(vi.v2, vi.v2), vr.v2, vr.v2);
+    float64x2_t sq3 = vfmaq_f64(vmulq_f64(vi.v3, vi.v3), vr.v3, vr.v3);
+    uint64x2_t ok0 = vandq_u64(vcgeq_f64(sq0, vlo), vcleq_f64(sq0, vhi));
+    uint64x2_t ok1 = vandq_u64(vcgeq_f64(sq1, vlo), vcleq_f64(sq1, vhi));
+    uint64x2_t ok2 = vandq_u64(vcgeq_f64(sq2, vlo), vcleq_f64(sq2, vhi));
+    uint64x2_t ok3 = vandq_u64(vcgeq_f64(sq3, vlo), vcleq_f64(sq3, vhi));
+    uint64x2_t ok  = vandq_u64(vandq_u64(ok0, ok1), vandq_u64(ok2, ok3));
+    if (__builtin_expect(vminvq_u32(vreinterpretq_u32_u64(ok)) != 0, 1)) {
+        double m8[8];
+        vst1q_f64(m8,     vsqrtq_f64(sq0));
+        vst1q_f64(m8 + 2, vsqrtq_f64(sq1));
+        vst1q_f64(m8 + 4, vsqrtq_f64(sq2));
+        vst1q_f64(m8 + 6, vsqrtq_f64(sq3));
+#endif
         if (out_mags)
             memcpy(out_mags, m8, (size_t)nlanes * sizeof(double));
         if (is_first_freq)
@@ -396,8 +643,8 @@ ac_accum_probe_v8(CKTcircuit *ckt, int is_first_freq, int nlanes,
         ckt->CKTprobeResMax = best;
     } else {
         double r8[8], i8[8];
-        _mm512_storeu_pd(r8, vr);
-        _mm512_storeu_pd(i8, vi);
+        ac_v8_storeu(r8, vr);
+        ac_v8_storeu(i8, vi);
         double best = ckt->CKTprobeResMax;
         for (int i = 0; i < nlanes; i++) {
             double m = hypot(r8[i], i8[i]);
@@ -413,16 +660,16 @@ ac_accum_probe_v8(CKTcircuit *ckt, int is_first_freq, int nlanes,
 }
 
 /*
- * 8-Frequency AVX-512 Split-Complex Batch KLU Refactor + Solve.
- * Factors G + j*omega*C and solves (G + j*omega*C) x = b for 8 frequencies
- * simultaneously in ZMM registers.
+ * 8-Frequency SIMD Split-Complex Batch KLU Refactor + Solve (AVX-512 / ARM64 NEON).
+ * Factors G + j*omega*C and solves (G + j*omega*C) x = b for 8 frequencies simultaneously.
  */
 static int
-ac_solve_batch8_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
-                       const double * restrict G, const double * restrict C,
-                       const double omegas[8], int probe_q_idx,
-                       CKTcircuit *ckt, int is_first_freq, int nlanes,
-                       double *out_mags, double *out_re, double *out_im)
+ac_solve_batch8_simd_ex(const klu_symbolic *Sym, const klu_numeric *Num,
+                        const double * restrict G, const double * restrict C,
+                        const double omegas[8], int probe_q_idx,
+                        CKTcircuit *ckt, int is_first_freq, int nlanes,
+                        double *out_mags, double *out_re, double *out_im,
+                        int sol_half)
 {
     const int n = Num->n;
     const int nblocks = Num->nblocks;
@@ -438,23 +685,23 @@ ac_solve_batch8_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
     const int * restrict l_off = g_ac_ws.l_off;
     const int * restrict u_off = g_ac_ws.u_off;
 
-    const __m512d v_omega = _mm512_loadu_pd(omegas);
-    const __m512d v_zero  = _mm512_setzero_pd();
+    const ac_v8d v_omega = ac_v8_loadu(omegas);
+    const ac_v8d v_zero  = ac_v8_zero();
 
-    __m512d * restrict X_re    = g_ac_ws.X_re;
-    __m512d * restrict X_im    = g_ac_ws.X_im;
-    __m512d * restrict Uinv_re = g_ac_ws.Uinv_re;
-    __m512d * restrict Uinv_im = g_ac_ws.Uinv_im;
-    __m512d * restrict Lx_re   = g_ac_ws.Lx_re;
-    __m512d * restrict Lx_im   = g_ac_ws.Lx_im;
-    __m512d * restrict Ux_re   = g_ac_ws.Ux_re;
-    __m512d * restrict Ux_im   = g_ac_ws.Ux_im;
-    const __m512d * restrict Offx_re = g_ac_ws.Offx_re;
-    __m512d * restrict Offx_im = g_ac_ws.Offx_im;
+    ac_v8d * restrict X_re    = g_ac_ws.X_re;
+    ac_v8d * restrict X_im    = g_ac_ws.X_im;
+    ac_v8d * restrict Uinv_re = g_ac_ws.Uinv_re;
+    ac_v8d * restrict Uinv_im = g_ac_ws.Uinv_im;
+    ac_v8d * restrict Lx_re   = g_ac_ws.Lx_re;
+    ac_v8d * restrict Lx_im   = g_ac_ws.Lx_im;
+    ac_v8d * restrict Ux_re   = g_ac_ws.Ux_re;
+    ac_v8d * restrict Ux_im   = g_ac_ws.Ux_im;
+    const ac_v8d * restrict Offx_re = g_ac_ws.Offx_re;
+    ac_v8d * restrict Offx_im = g_ac_ws.Offx_im;
 
     for (int p = 0; p < npoff; p++) {
         double ci = C[ref_off_p[p]];
-        Offx_im[p] = (ci != 0.0) ? _mm512_mul_pd(_mm512_set1_pd(ci), v_omega) : v_zero;
+        Offx_im[p] = (ci != 0.0) ? ac_v8_mul(ac_v8_set1(ci), v_omega) : v_zero;
     }
 
     /* 1. 8-wide SIMD Block-Triangular Gilbert-Peierls Refactor
@@ -464,14 +711,14 @@ ac_solve_batch8_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
         int k2 = R[block + 1];
         int nk = k2 - k1;
         if (nk == 1) {
-            __m512d s_re = v_zero, s_im = v_zero;
+            ac_v8d s_re = v_zero, s_im = v_zero;
             int t0 = ref_blk_col[k1];
             int t1 = ref_blk_col[k1 + 1];
             for (int t = t0; t < t1; t++) {
                 int idx = ref_blk_p[t];
-                s_re = _mm512_set1_pd(G[idx]);
+                s_re = ac_v8_set1(G[idx]);
                 double ci = C[idx];
-                s_im = (ci != 0.0) ? _mm512_mul_pd(_mm512_set1_pd(ci), v_omega) : v_zero;
+                s_im = (ci != 0.0) ? ac_v8_mul(ac_v8_set1(ci), v_omega) : v_zero;
             }
             if (!ac_complex_inv_fast_v8(s_re, s_im, &Uinv_re[k1], &Uinv_im[k1]))
                 return 0;
@@ -491,21 +738,21 @@ ac_solve_batch8_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
                     int row = ref_blk_row[t];
                     double gi = G[idx];
                     if (gi != 0.0)
-                        X_re[row] = _mm512_set1_pd(gi);
+                        X_re[row] = ac_v8_set1(gi);
                     double ci = C[idx];
                     if (ci != 0.0)
-                        X_im[row] = _mm512_mul_pd(_mm512_set1_pd(ci), v_omega);
+                        X_im[row] = ac_v8_mul(ac_v8_set1(ci), v_omega);
                 }
 
                 int ulen = Ulen[k];
                 const int * restrict Ui = (const int *)(lu_bytes + (size_t)Uip[k] * (2 * sizeof(double)));
-                __m512d * restrict u_re_col = Ux_re + u_off[kg];
-                __m512d * restrict u_im_col = Ux_im + u_off[kg];
+                ac_v8d * restrict u_re_col = Ux_re + u_off[kg];
+                ac_v8d * restrict u_im_col = Ux_im + u_off[kg];
 
                 for (int up = 0; up < ulen; up++) {
                     int j = Ui[up];
-                    __m512d ujk_re = X_re[j];
-                    __m512d ujk_im = X_im[j];
+                    ac_v8d ujk_re = X_re[j];
+                    ac_v8d ujk_im = X_im[j];
                     X_re[j] = v_zero;
                     X_im[j] = v_zero;
                     u_re_col[up] = ujk_re;
@@ -514,24 +761,24 @@ ac_solve_batch8_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
                         int jg = k1 + j;
                         int llen_j = Llen[j];
                         const int * restrict Li_j = (const int *)(lu_bytes + (size_t)Lip[j] * (2 * sizeof(double)));
-                        const __m512d * restrict l_re_j = Lx_re + l_off[jg];
-                        const __m512d * restrict l_im_j = Lx_im + l_off[jg];
+                        const ac_v8d * restrict l_re_j = Lx_re + l_off[jg];
+                        const ac_v8d * restrict l_im_j = Lx_im + l_off[jg];
                         for (int p = 0; p < llen_j; p++) {
                             int r = Li_j[p];
-                            __m512d lr = l_re_j[p];
-                            __m512d li = l_im_j[p];
+                            ac_v8d lr = l_re_j[p];
+                            ac_v8d li = l_im_j[p];
                             /* X[r] -= L[p] * ujk (4 fused FMAs instead of 6 ops) */
-                            X_re[r] = _mm512_fmadd_pd(li, ujk_im, _mm512_fnmadd_pd(lr, ujk_re, X_re[r]));
-                            X_im[r] = _mm512_fnmadd_pd(li, ujk_re, _mm512_fnmadd_pd(lr, ujk_im, X_im[r]));
+                            X_re[r] = ac_v8_cmsub_re(X_re[r], lr, li, ujk_re, ujk_im);
+                            X_im[r] = ac_v8_cmsub_im(X_im[r], lr, li, ujk_re, ujk_im);
                         }
                     }
                 }
 
-                __m512d ukk_re = X_re[k];
-                __m512d ukk_im = X_im[k];
+                ac_v8d ukk_re = X_re[k];
+                ac_v8d ukk_im = X_im[k];
                 X_re[k] = v_zero;
                 X_im[k] = v_zero;
-                __m512d inv_re, inv_im;
+                ac_v8d inv_re, inv_im;
                 if (!ac_complex_inv_fast_v8(ukk_re, ukk_im, &inv_re, &inv_im)) {
                     for (int zr = 0; zr < nk; zr++) {
                         X_re[zr] = v_zero;
@@ -544,24 +791,24 @@ ac_solve_batch8_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
 
                 int llen = Llen[k];
                 const int * restrict Li = (const int *)(lu_bytes + (size_t)Lip[k] * (2 * sizeof(double)));
-                __m512d * restrict l_re_col = Lx_re + l_off[kg];
-                __m512d * restrict l_im_col = Lx_im + l_off[kg];
+                ac_v8d * restrict l_re_col = Lx_re + l_off[kg];
+                ac_v8d * restrict l_im_col = Lx_im + l_off[kg];
                 for (int p = 0; p < llen; p++) {
                     int r = Li[p];
-                    __m512d xr = X_re[r];
-                    __m512d xi = X_im[r];
+                    ac_v8d xr = X_re[r];
+                    ac_v8d xi = X_im[r];
                     X_re[r] = v_zero;
                     X_im[r] = v_zero;
-                    l_re_col[p] = _mm512_fmsub_pd(xr, inv_re, _mm512_mul_pd(xi, inv_im));
-                    l_im_col[p] = _mm512_fmadd_pd(xi, inv_re, _mm512_mul_pd(xr, inv_im));
+                    l_re_col[p] = ac_v8_cmul_re(xr, xi, inv_re, inv_im);
+                    l_im_col[p] = ac_v8_cmul_im(xr, xi, inv_re, inv_im);
                 }
             }
         }
     }
 
     /* 2. Copy pre-broadcast permuted RHS X = P * b */
-    memcpy(X_re, g_ac_ws.B_re, (size_t)n * sizeof(__m512d));
-    memcpy(X_im, g_ac_ws.B_im, (size_t)n * sizeof(__m512d));
+    memcpy(X_re, g_ac_ws.B_re, (size_t)n * sizeof(ac_v8d));
+    memcpy(X_im, g_ac_ws.B_im, (size_t)n * sizeof(ac_v8d));
 
     /* 3. 8-wide SIMD Block Back-Solve starting from last non-zero RHS block */
     for (int block = g_ac_ws.prep_last_nz_block; block >= 0; block--) {
@@ -569,11 +816,11 @@ ac_solve_batch8_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
         int k2 = R[block + 1];
         int nk = k2 - k1;
         if (nk == 1) {
-            __m512d xr = X_re[k1], xi = X_im[k1];
+            ac_v8d xr = X_re[k1], xi = X_im[k1];
             if (!ac_is_zero_v8(xr, xi)) {
-                __m512d ir = Uinv_re[k1], ii = Uinv_im[k1];
-                X_re[k1] = _mm512_fmsub_pd(xr, ir, _mm512_mul_pd(xi, ii));
-                X_im[k1] = _mm512_fmadd_pd(xi, ir, _mm512_mul_pd(xr, ii));
+                ac_v8d ir = Uinv_re[k1], ii = Uinv_im[k1];
+                X_re[k1] = ac_v8_cmul_re(xr, xi, ir, ii);
+                X_im[k1] = ac_v8_cmul_im(xr, xi, ir, ii);
             }
         } else {
             const int * restrict Lip  = Num->Lip  + k1;
@@ -581,64 +828,64 @@ ac_solve_batch8_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
             const int * restrict Uip  = Num->Uip  + k1;
             const int * restrict Ulen = Num->Ulen + k1;
             const char * restrict lu_bytes = (const char *)Num->LUbx[block];
-            __m512d * restrict Xb_re = X_re + k1;
-            __m512d * restrict Xb_im = X_im + k1;
+            ac_v8d * restrict Xb_re = X_re + k1;
+            ac_v8d * restrict Xb_im = X_im + k1;
 
             /* L solve */
             for (int k = 0; k < nk; k++) {
-                __m512d xk_re = Xb_re[k];
-                __m512d xk_im = Xb_im[k];
+                ac_v8d xk_re = Xb_re[k];
+                ac_v8d xk_im = Xb_im[k];
                 if (ac_is_zero_v8(xk_re, xk_im))
                     continue;
                 int kg = k1 + k;
                 int len = Llen[k];
                 const int * restrict Li = (const int *)(lu_bytes + (size_t)Lip[k] * (2 * sizeof(double)));
-                const __m512d * restrict l_re_col = Lx_re + l_off[kg];
-                const __m512d * restrict l_im_col = Lx_im + l_off[kg];
+                const ac_v8d * restrict l_re_col = Lx_re + l_off[kg];
+                const ac_v8d * restrict l_im_col = Lx_im + l_off[kg];
                 for (int p = 0; p < len; p++) {
                     int r = Li[p];
-                    __m512d lr = l_re_col[p], li = l_im_col[p];
-                    Xb_re[r] = _mm512_fmadd_pd(li, xk_im, _mm512_fnmadd_pd(lr, xk_re, Xb_re[r]));
-                    Xb_im[r] = _mm512_fnmadd_pd(li, xk_re, _mm512_fnmadd_pd(lr, xk_im, Xb_im[r]));
+                    ac_v8d lr = l_re_col[p], li = l_im_col[p];
+                    Xb_re[r] = ac_v8_cmsub_re(Xb_re[r], lr, li, xk_re, xk_im);
+                    Xb_im[r] = ac_v8_cmsub_im(Xb_im[r], lr, li, xk_re, xk_im);
                 }
             }
 
             /* U solve */
             for (int k = nk - 1; k >= 0; k--) {
                 int kg = k1 + k;
-                __m512d xr = Xb_re[k], xi = Xb_im[k];
+                ac_v8d xr = Xb_re[k], xi = Xb_im[k];
                 if (ac_is_zero_v8(xr, xi))
                     continue;
-                __m512d ir = Uinv_re[kg], ii = Uinv_im[kg];
-                __m512d xk_re = _mm512_fmsub_pd(xr, ir, _mm512_mul_pd(xi, ii));
-                __m512d xk_im = _mm512_fmadd_pd(xi, ir, _mm512_mul_pd(xr, ii));
+                ac_v8d ir = Uinv_re[kg], ii = Uinv_im[kg];
+                ac_v8d xk_re = ac_v8_cmul_re(xr, xi, ir, ii);
+                ac_v8d xk_im = ac_v8_cmul_im(xr, xi, ir, ii);
                 Xb_re[k] = xk_re;
                 Xb_im[k] = xk_im;
                 int len = Ulen[k];
                 const int * restrict Ui = (const int *)(lu_bytes + (size_t)Uip[k] * (2 * sizeof(double)));
-                const __m512d * restrict u_re_col = Ux_re + u_off[kg];
-                const __m512d * restrict u_im_col = Ux_im + u_off[kg];
+                const ac_v8d * restrict u_re_col = Ux_re + u_off[kg];
+                const ac_v8d * restrict u_im_col = Ux_im + u_off[kg];
                 for (int p = 0; p < len; p++) {
                     int r = Ui[p];
-                    __m512d ur = u_re_col[p], ui = u_im_col[p];
-                    Xb_re[r] = _mm512_fmadd_pd(ui, xk_im, _mm512_fnmadd_pd(ur, xk_re, Xb_re[r]));
-                    Xb_im[r] = _mm512_fnmadd_pd(ui, xk_re, _mm512_fnmadd_pd(ur, xk_im, Xb_im[r]));
+                    ac_v8d ur = u_re_col[p], ui = u_im_col[p];
+                    Xb_re[r] = ac_v8_cmsub_re(Xb_re[r], ur, ui, xk_re, xk_im);
+                    Xb_im[r] = ac_v8_cmsub_im(Xb_im[r], ur, ui, xk_re, xk_im);
                 }
             }
         }
 
         if (block > 0) {
             for (int k = k1; k < k2; k++) {
-                __m512d xk_re = X_re[k];
-                __m512d xk_im = X_im[k];
+                ac_v8d xk_re = X_re[k];
+                ac_v8d xk_im = X_im[k];
                 if (ac_is_zero_v8(xk_re, xk_im))
                     continue;
                 int pend = Offp[k + 1];
                 for (int p = Offp[k]; p < pend; p++) {
                     int r = Offi[p];
-                    __m512d or_v = Offx_re[p], oi_v = Offx_im[p];
-                    X_re[r] = _mm512_fmadd_pd(oi_v, xk_im, _mm512_fnmadd_pd(or_v, xk_re, X_re[r]));
-                    X_im[r] = _mm512_fnmadd_pd(oi_v, xk_re, _mm512_fnmadd_pd(or_v, xk_im, X_im[r]));
+                    ac_v8d or_v = Offx_re[p], oi_v = Offx_im[p];
+                    X_re[r] = ac_v8_cmsub_re(X_re[r], or_v, oi_v, xk_re, xk_im);
+                    X_im[r] = ac_v8_cmsub_im(X_im[r], or_v, oi_v, xk_re, xk_im);
                 }
             }
         }
@@ -656,12 +903,12 @@ ac_solve_batch8_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
         }
         return 1;
     }
-    double * restrict sol_re_blk = g_ac_ws.sol_re_blk;
-    double * restrict sol_im_blk = g_ac_ws.sol_im_blk;
+    double * restrict sol_re_blk = g_ac_ws.sol_re_blk + (size_t)sol_half * (size_t)n * 8;
+    double * restrict sol_im_blk = g_ac_ws.sol_im_blk + (size_t)sol_half * (size_t)n * 8;
     for (int k = 0; k < n; k++) {
         size_t dst = (size_t)Q[k] * 8;
-        _mm512_store_pd(sol_re_blk + dst, X_re[k]);
-        _mm512_store_pd(sol_im_blk + dst, X_im[k]);
+        ac_v8_store(sol_re_blk + dst, X_re[k]);
+        ac_v8_store(sol_im_blk + dst, X_im[k]);
         if (k < maxblock) {
             X_re[k] = v_zero;
             X_im[k] = v_zero;
@@ -670,11 +917,23 @@ ac_solve_batch8_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
     return 1;
 }
 
+static inline int
+ac_solve_batch8_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
+                       const double * restrict G, const double * restrict C,
+                       const double omegas[8], int probe_q_idx,
+                       CKTcircuit *ckt, int is_first_freq, int nlanes,
+                       double *out_mags, double *out_re, double *out_im)
+{
+    return ac_solve_batch8_simd_ex(Sym, Num, G, C, omegas, probe_q_idx,
+                                   ckt, is_first_freq, nlanes,
+                                   out_mags, out_re, out_im, 0);
+}
+
 
 /*
- * 16-Frequency Dual-ZMM AVX-512 Split-Complex Batch KLU Refactor + Solve.
- * Halves sparse index/pointer overhead and hides Zen 5 4-cycle FMA latency
- * by advancing two independent 8-lane frequency vectors [2*p] and [2*p+1] in lockstep.
+ * 16-Frequency Split-Complex Batch KLU Refactor + Solve.
+ * On AVX-512: dual-ZMM lockstep (halves sparse index overhead).
+ * On ARM64 NEON: two register-spill-free 8-frequency NEON batches (4x float64x2_t).
  */
 static int
 ac_solve_batch16_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
@@ -683,6 +942,33 @@ ac_solve_batch16_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
                         CKTcircuit *ckt, int is_first_freq, int nlanes,
                         double *out_mags, double *out_re, double *out_im)
 {
+#if !NGSPICE_OPT_ZEN4
+    int nl0 = (nlanes >= 8) ? 8 : nlanes;
+    int nl1 = (nlanes > 8) ? (nlanes - 8) : 0;
+    double saved_r0 = ckt->CKTprobeRes0;
+    double saved_rmax = ckt->CKTprobeResMax;
+    if (!ac_solve_batch8_simd_ex(Sym, Num, G, C, omegas, probe_q_idx,
+                                 ckt, is_first_freq, nl0,
+                                 out_mags, out_re, out_im, 0))
+    {
+        ckt->CKTprobeRes0 = saved_r0;
+        ckt->CKTprobeResMax = saved_rmax;
+        return 0;
+    }
+    if (nl1 > 0 || probe_q_idx < 0) {
+        if (!ac_solve_batch8_simd_ex(Sym, Num, G, C, omegas + 8, probe_q_idx,
+                                     ckt, 0, nl1 > 0 ? nl1 : 8,
+                                     out_mags ? (out_mags + 8) : NULL,
+                                     out_re ? (out_re + 8) : NULL,
+                                     out_im ? (out_im + 8) : NULL, 1))
+        {
+            ckt->CKTprobeRes0 = saved_r0;
+            ckt->CKTprobeResMax = saved_rmax;
+            return 0;
+        }
+    }
+    return 1;
+#else
     const int n = Num->n;
     const int nblocks = Num->nblocks;
     const int * restrict R = Sym->R;
@@ -988,6 +1274,7 @@ ac_solve_batch16_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
         }
     }
     return 1;
+#endif /* NGSPICE_OPT_ZEN4 */
 }
 
 /*
@@ -1180,7 +1467,7 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
         {
             int mb = Sym->maxblock;
             if (mb > Num->n) mb = Num->n;
-            const __m512d vz = _mm512_setzero_pd();
+            const ac_v8d vz = ac_v8_zero();
             for (int k = mb; k < 2 * mb; k++) {
                 g_ac_ws.X_re[k] = vz;
                 g_ac_ws.X_im[k] = vz;
@@ -1425,7 +1712,7 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
     ckt->CKTomega = 2.0 * M_PI * g_ac_ws.freqs[nfreqs - 1];
     return 1;
 }
-#endif /* NGSPICE_OPT_ZEN4 */
+#endif /* NGSPICE_AC_BATCH_SIMD */
 
 static int
 ac_solve_one_preloaded(CKTcircuit *ckt, KLUmatrix *km,
@@ -1689,7 +1976,7 @@ ac_try_linear_fast_sweep(CKTcircuit *ckt, ACAN *job, double start_freq,
         f_cur++;
     }
 
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_AC_BATCH_SIMD
     int batch_prepared = 0;
     int probe_q_idx = -1;
     klu_numeric *prepared_num = NULL;

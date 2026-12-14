@@ -240,6 +240,19 @@ BSIM4v5kluPrep(GENmodel *inModel, CKTcircuit *ckt)
                     BSIM4v5ensureDirectStamp(head, ckt, (int)nz, rlen);
             }
         }
+#elif NGSPICE_OPT_APPLE && defined(USE_OMP)
+        if (head->BSIM4v5AvxBuilt && head->BSIM4v5AvxBlockCount > 0) {
+            BSIM4ApplePack *pack = (BSIM4ApplePack *)head->BSIM4v5AvxBlocks;
+            if (pack && ckt->CKTexpFast && pack->lutSet)
+                b4a_lut_prepare_all_geoms2d((BSIM4Arm64LutSet *)pack->lutSet, ckt->CKTgmin);
+            if (omp_get_max_threads() > 1 && head->BSIM4v5AvxFallbackCount == 0) {
+                int rlen = (int)km->KLUmatrixNrhs + 1;
+                if (rlen < ckt->CKTmaxEqNum + 1) rlen = ckt->CKTmaxEqNum + 1;
+                int mt = omp_get_max_threads();
+                if ((long long)mt * (long long)nz > 4000000LL || (long long)mt * (long long)rlen > 2000000LL)
+                    BSIM4v5ensureDirectStamp(head, ckt, (int)nz, rlen);
+            }
+        }
 #endif
     } else {
         BSIM4v5latentUnfreezeAll(head, ckt, km);
@@ -266,6 +279,14 @@ BSIM4v5canDirectStamp(GENmodel *inModel, CKTcircuit *ckt)
     if (!(BSIM4v5isAvxEligibleTran(ckt) || BSIM4v5isAvxEligibleDcOp(ckt)))
         return 0;
     return (BSIM4v5g_direct_tbl.blocks_key == (const BSIM4Avx512Block *)head->BSIM4v5AvxBlocks &&
+            BSIM4v5g_direct_tbl.ax_slot != NULL && BSIM4v5g_direct_tbl.rhs_slot != NULL) ? 1 : 0;
+#elif NGSPICE_OPT_APPLE && defined(USE_OMP)
+    BSIM4v5model *head = (BSIM4v5model *)inModel;
+    if (!head || !head->BSIM4v5AvxBuilt || head->BSIM4v5AvxFallbackCount > 0)
+        return 0;
+    if (!(BSIM4v5isAvxEligibleTran(ckt) || BSIM4v5isAvxEligibleDcOp(ckt)))
+        return 0;
+    return (BSIM4v5g_direct_tbl.pack_key == (const BSIM4ApplePack *)head->BSIM4v5AvxBlocks &&
             BSIM4v5g_direct_tbl.ax_slot != NULL && BSIM4v5g_direct_tbl.rhs_slot != NULL) ? 1 : 0;
 #else
     (void)inModel; (void)ckt;
@@ -395,24 +416,82 @@ BSIM4v5loadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_
         return error;
     }
 #elif NGSPICE_OPT_APPLE
-    if (my_ax == NULL)
-        return (-1);
     int is_dc_apple = BSIM4v5isAvxEligibleDcOp(ckt);
     if (head->BSIM4v5AvxBuilt && (BSIM4v5isAvxEligibleTran(ckt) || is_dc_apple)) {
+        const BSIM4ApplePack *pack = (const BSIM4ApplePack *)head->BSIM4v5AvxBlocks;
         const int *fbIdx = head->BSIM4v5AvxFallbackIdx;
         int nFb = head->BSIM4v5AvxFallbackCount;
         int force_aos = (nFb > 0) ? 1 : 0;
-        BSIM4v5runApplePack(head, ckt, my_ax, my_rhs, 1, is_dc_apple, force_aos);
-        if (nFb > 0) {
-            if (omp_in_parallel()) {
-                #pragma omp for schedule(static) nowait
-                for (int fi = 0; fi < nFb; fi++) {
-                    int idx = fbIdx[fi];
-                    int local_error = BSIM4v5LoadOMP_core(InstArray[idx], ckt, my_ax, my_rhs, &koffArr[idx]);
-                    if (local_error)
-                        error = local_error;
+        if (omp_in_parallel()) {
+            int is_direct = (my_rhs == ckt->CKTrhs &&
+                             BSIM4v5g_direct_tbl.pack_key == pack &&
+                             BSIM4v5g_direct_tbl.ax_slot != NULL &&
+                             BSIM4v5g_direct_tbl.rhs_slot != NULL);
+            if (my_ax == NULL) {
+                if (is_dc_apple || nFb > 0 || BSIM4v5AvxNeedAosSync)
+                    return (-1);
+                if (is_direct) {
+                    int tid = omp_get_thread_num();
+                    int nt  = omp_get_num_threads();
+                    int nrr = BSIM4v5g_direct_tbl.nRailRhs;
+                    double *mrr = BSIM4v5g_direct_tbl.rail_rhs_tls + (size_t)tid * BSIM4v5g_direct_tbl.railRhsStride;
+                    if (nrr > 0) memset(mrr, 0, (size_t)nrr * sizeof(double));
+                    BSIM4v5tls_my_rail_rhs = mrr;
+                    BSIM4v5tls_direct_rhs  = 1;
+                    int rerr = BSIM4v5runApplePackRhsOnly(head, ckt, my_rhs);
+                    BSIM4v5tls_direct_rhs  = 0;
+                    #pragma omp barrier
+                    if (nrr > 0) {
+                        #pragma omp for schedule(guided, 64)
+                        for (int s = 0; s < nrr; s++) {
+                            double acc = 0.0;
+                            for (int t = 0; t < nt; t++)
+                                acc += BSIM4v5g_direct_tbl.rail_rhs_tls[(size_t)t * BSIM4v5g_direct_tbl.railRhsStride + s];
+                            my_rhs[BSIM4v5g_direct_tbl.rail_rhs_node[s]] += acc;
+                        }
+                    }
+                    return rerr;
                 }
-            } else {
+                return BSIM4v5runApplePackRhsOnly(head, ckt, my_rhs);
+            }
+            if (is_direct && my_ax == ckt->CKTmatrix->SMPkluMatrix->KLUmatrixAx) {
+                int tid = omp_get_thread_num();
+                int nt  = omp_get_num_threads();
+                int nra = BSIM4v5g_direct_tbl.nRailAx;
+                int nrr = BSIM4v5g_direct_tbl.nRailRhs;
+                double *mra = BSIM4v5g_direct_tbl.rail_ax_tls  + (size_t)tid * BSIM4v5g_direct_tbl.railAxStride;
+                double *mrr = BSIM4v5g_direct_tbl.rail_rhs_tls + (size_t)tid * BSIM4v5g_direct_tbl.railRhsStride;
+                if (nra > 0) memset(mra, 0, (size_t)nra * sizeof(double));
+                if (nrr > 0) memset(mrr, 0, (size_t)nrr * sizeof(double));
+                BSIM4v5tls_my_rail_ax  = mra;
+                BSIM4v5tls_my_rail_rhs = mrr;
+                BSIM4v5tls_direct_ax   = 1;
+                BSIM4v5runApplePack(head, ckt, my_ax, my_rhs, 1, is_dc_apple, force_aos);
+                BSIM4v5tls_direct_ax   = 0;
+                #pragma omp barrier
+                if (nra > 0) {
+                    #pragma omp for schedule(guided, 64) nowait
+                    for (int s = 0; s < nra; s++) {
+                        double acc = 0.0;
+                        for (int t = 0; t < nt; t++)
+                            acc += BSIM4v5g_direct_tbl.rail_ax_tls[(size_t)t * BSIM4v5g_direct_tbl.railAxStride + s];
+                        my_ax[BSIM4v5g_direct_tbl.rail_ax_off[s]] += acc;
+                    }
+                }
+                if (nrr > 0) {
+                    #pragma omp for schedule(guided, 64)
+                    for (int s = 0; s < nrr; s++) {
+                        double acc = 0.0;
+                        for (int t = 0; t < nt; t++)
+                            acc += BSIM4v5g_direct_tbl.rail_rhs_tls[(size_t)t * BSIM4v5g_direct_tbl.railRhsStride + s];
+                        my_rhs[BSIM4v5g_direct_tbl.rail_rhs_node[s]] += acc;
+                    }
+                }
+                return error;
+            }
+            BSIM4v5runApplePack(head, ckt, my_ax, my_rhs, 1, is_dc_apple, force_aos);
+            if (nFb > 0) {
+                #pragma omp for schedule(guided, 4) nowait
                 for (int fi = 0; fi < nFb; fi++) {
                     int idx = fbIdx[fi];
                     int local_error = BSIM4v5LoadOMP_core(InstArray[idx], ckt, my_ax, my_rhs, &koffArr[idx]);
@@ -420,6 +499,19 @@ BSIM4v5loadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_
                         error = local_error;
                 }
             }
+            return error;
+        }
+        if (my_ax == NULL) {
+            if (is_dc_apple || nFb > 0 || BSIM4v5AvxNeedAosSync)
+                return (-1);
+            return BSIM4v5runApplePackRhsOnly(head, ckt, my_rhs);
+        }
+        BSIM4v5runApplePack(head, ckt, my_ax, my_rhs, 1, is_dc_apple, force_aos);
+        for (int fi = 0; fi < nFb; fi++) {
+            int idx = fbIdx[fi];
+            int local_error = BSIM4v5LoadOMP_core(InstArray[idx], ckt, my_ax, my_rhs, &koffArr[idx]);
+            if (local_error)
+                error = local_error;
         }
         return error;
     }
@@ -462,6 +554,15 @@ CKTcircuit *ckt)
 
     ngspice_note_circuit_work(ckt, count, 0);
     int eff = ngspice_get_circuit_omp_threads(ckt, count, 128);
+#if defined(__aarch64__) && defined(__linux__)
+    {
+        extern void ngspice_arm64_ensure_big_first(void);
+        extern int  ngspice_arm64_clamp_load_threads(int nt, int n_eqns);
+        if (eff > 1)
+            ngspice_arm64_ensure_big_first();
+        eff = ngspice_arm64_clamp_load_threads(eff, ckt->CKTmaxEqNum);
+    }
+#endif
 
     if (ckt->CKTmode & MODEINITSMSIG) {
 #if NGSPICE_OPT_BSIM4_SIMD

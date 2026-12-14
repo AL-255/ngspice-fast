@@ -43,6 +43,16 @@
 #include <omp.h>
 #if defined(__AVX512F__)
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define KLU_DD_NEON 1
+static inline int dd_neon_all_zero8(float64x2_t v0, float64x2_t v1, float64x2_t v2, float64x2_t v3)
+{
+    uint64x2_t z = vandq_u64(
+        vandq_u64(vceqzq_f64(v0), vceqzq_f64(v1)),
+        vandq_u64(vceqzq_f64(v2), vceqzq_f64(v3)));
+    return vminvq_u32(vreinterpretq_u32_u64(z)) != 0u;
+}
 #endif
 
 #define KLU_DD_MAX_DOMAINS 256
@@ -211,6 +221,8 @@ dd_spin_lock(void)
     while (__atomic_test_and_set(&g_dd_lock, __ATOMIC_ACQUIRE)) {
 #if defined(__x86_64__)
         __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("isb" ::: "memory");
 #endif
     }
 }
@@ -683,6 +695,27 @@ dd_klu_solve_batch_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
         }
     }
     const __m512d v_zero = _mm512_setzero_pd();
+#elif defined(KLU_DD_NEON)
+    if (Rs != NULL) {
+        for (int k = 0; k < n_d; k++) {
+            const double *src = W + (size_t)Pnum[k] * 8ULL;
+            double *dst = X + (size_t)k * 8ULL;
+            float64x2_t s = vdupq_n_f64(1.0 / Rs[k]);
+            vst1q_f64(dst + 0, vmulq_f64(vld1q_f64(src + 0), s));
+            vst1q_f64(dst + 2, vmulq_f64(vld1q_f64(src + 2), s));
+            vst1q_f64(dst + 4, vmulq_f64(vld1q_f64(src + 4), s));
+            vst1q_f64(dst + 6, vmulq_f64(vld1q_f64(src + 6), s));
+        }
+    } else {
+        for (int k = 0; k < n_d; k++) {
+            const double *src = W + (size_t)Pnum[k] * 8ULL;
+            double *dst = X + (size_t)k * 8ULL;
+            vst1q_f64(dst + 0, vld1q_f64(src + 0));
+            vst1q_f64(dst + 2, vld1q_f64(src + 2));
+            vst1q_f64(dst + 4, vld1q_f64(src + 4));
+            vst1q_f64(dst + 6, vld1q_f64(src + 6));
+        }
+    }
 #else
     if (Rs != NULL) {
         for (int k = 0; k < n_d; k++) {
@@ -708,6 +741,13 @@ dd_klu_solve_batch_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
 #if defined(__AVX512F__)
             __m512d vx = _mm512_mul_pd(_mm512_load_pd(X + (size_t)k1 * 8ULL), _mm512_set1_pd(inv_u));
             _mm512_store_pd(X + (size_t)k1 * 8ULL, vx);
+#elif defined(KLU_DD_NEON)
+            double *xk = X + (size_t)k1 * 8ULL;
+            float64x2_t vu = vdupq_n_f64(inv_u);
+            vst1q_f64(xk + 0, vmulq_f64(vld1q_f64(xk + 0), vu));
+            vst1q_f64(xk + 2, vmulq_f64(vld1q_f64(xk + 2), vu));
+            vst1q_f64(xk + 4, vmulq_f64(vld1q_f64(xk + 4), vu));
+            vst1q_f64(xk + 6, vmulq_f64(vld1q_f64(xk + 6), vu));
 #else
             for (int c = 0; c < nrhs; c++) X[(size_t)k1 * 8ULL + c] *= inv_u;
 #endif
@@ -729,6 +769,26 @@ dd_klu_solve_batch_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
                     double *dst = Xb + (size_t)li[t] * 8ULL;
                     __m512d vd = _mm512_load_pd(dst);
                     _mm512_store_pd(dst, _mm512_fnmadd_pd(_mm512_set1_pd(lx[t]), vxj, vd));
+                }
+#elif defined(KLU_DD_NEON)
+                const double *xj = Xb + (size_t)j * 8ULL;
+                float64x2_t vx0 = vld1q_f64(xj + 0);
+                float64x2_t vx1 = vld1q_f64(xj + 2);
+                float64x2_t vx2 = vld1q_f64(xj + 4);
+                float64x2_t vx3 = vld1q_f64(xj + 6);
+                if (dd_neon_all_zero8(vx0, vx1, vx2, vx3))
+                    continue;
+                int len = Llen[k1 + j];
+                const double *p = LU + Lip[k1 + j];
+                const int *li = (const int *)p;
+                const double *lx = p + (((len) + 1) >> 1);
+                for (int t = 0; t < len; t++) {
+                    double *dst = Xb + (size_t)li[t] * 8ULL;
+                    float64x2_t vl = vdupq_n_f64(lx[t]);
+                    vst1q_f64(dst + 0, vfmsq_f64(vld1q_f64(dst + 0), vl, vx0));
+                    vst1q_f64(dst + 2, vfmsq_f64(vld1q_f64(dst + 2), vl, vx1));
+                    vst1q_f64(dst + 4, vfmsq_f64(vld1q_f64(dst + 4), vl, vx2));
+                    vst1q_f64(dst + 6, vfmsq_f64(vld1q_f64(dst + 6), vl, vx3));
                 }
 #else
                 int any = 0;
@@ -763,6 +823,31 @@ dd_klu_solve_batch_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
                     __m512d vd = _mm512_load_pd(dst);
                     _mm512_store_pd(dst, _mm512_fnmadd_pd(_mm512_set1_pd(ux[t]), vxj, vd));
                 }
+#elif defined(KLU_DD_NEON)
+                double *xj = Xb + (size_t)j * 8ULL;
+                float64x2_t vx0 = vld1q_f64(xj + 0);
+                float64x2_t vx1 = vld1q_f64(xj + 2);
+                float64x2_t vx2 = vld1q_f64(xj + 4);
+                float64x2_t vx3 = vld1q_f64(xj + 6);
+                if (dd_neon_all_zero8(vx0, vx1, vx2, vx3))
+                    continue;
+                float64x2_t vinv = vdupq_n_f64(1.0 / Udiag[k1 + j]);
+                vx0 = vmulq_f64(vx0, vinv); vst1q_f64(xj + 0, vx0);
+                vx1 = vmulq_f64(vx1, vinv); vst1q_f64(xj + 2, vx1);
+                vx2 = vmulq_f64(vx2, vinv); vst1q_f64(xj + 4, vx2);
+                vx3 = vmulq_f64(vx3, vinv); vst1q_f64(xj + 6, vx3);
+                int len = Ulen[k1 + j];
+                const double *p = LU + Uip[k1 + j];
+                const int *ui = (const int *)p;
+                const double *ux = p + (((len) + 1) >> 1);
+                for (int t = 0; t < len; t++) {
+                    double *dst = Xb + (size_t)ui[t] * 8ULL;
+                    float64x2_t vu = vdupq_n_f64(ux[t]);
+                    vst1q_f64(dst + 0, vfmsq_f64(vld1q_f64(dst + 0), vu, vx0));
+                    vst1q_f64(dst + 2, vfmsq_f64(vld1q_f64(dst + 2), vu, vx1));
+                    vst1q_f64(dst + 4, vfmsq_f64(vld1q_f64(dst + 4), vu, vx2));
+                    vst1q_f64(dst + 6, vfmsq_f64(vld1q_f64(dst + 6), vu, vx3));
+                }
 #else
                 int any = 0;
                 for (int c = 0; c < nrhs; c++) if (Xb[(size_t)j * 8ULL + c] != 0.0) { any = 1; break; }
@@ -795,6 +880,23 @@ dd_klu_solve_batch_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
                     __m512d vd = _mm512_load_pd(dst);
                     _mm512_store_pd(dst, _mm512_fnmadd_pd(_mm512_set1_pd(Offx[p]), vxk, vd));
                 }
+#elif defined(KLU_DD_NEON)
+                const double *xk = X + (size_t)k * 8ULL;
+                float64x2_t vx0 = vld1q_f64(xk + 0);
+                float64x2_t vx1 = vld1q_f64(xk + 2);
+                float64x2_t vx2 = vld1q_f64(xk + 4);
+                float64x2_t vx3 = vld1q_f64(xk + 6);
+                if (dd_neon_all_zero8(vx0, vx1, vx2, vx3))
+                    continue;
+                int pend = Offp[k + 1];
+                for (int p = Offp[k]; p < pend; p++) {
+                    double *dst = X + (size_t)Offi[p] * 8ULL;
+                    float64x2_t vo = vdupq_n_f64(Offx[p]);
+                    vst1q_f64(dst + 0, vfmsq_f64(vld1q_f64(dst + 0), vo, vx0));
+                    vst1q_f64(dst + 2, vfmsq_f64(vld1q_f64(dst + 2), vo, vx1));
+                    vst1q_f64(dst + 4, vfmsq_f64(vld1q_f64(dst + 4), vo, vx2));
+                    vst1q_f64(dst + 6, vfmsq_f64(vld1q_f64(dst + 6), vo, vx3));
+                }
 #else
                 int any = 0;
                 for (int c = 0; c < nrhs; c++) if (X[(size_t)k * 8ULL + c] != 0.0) { any = 1; break; }
@@ -814,6 +916,15 @@ dd_klu_solve_batch_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
 #if defined(__AVX512F__)
     for (int k = 0; k < n_d; k++) {
         _mm512_store_pd(W + (size_t)Q[k] * 8ULL, _mm512_load_pd(X + (size_t)k * 8ULL));
+    }
+#elif defined(KLU_DD_NEON)
+    for (int k = 0; k < n_d; k++) {
+        const double *src = X + (size_t)k * 8ULL;
+        double *dst = W + (size_t)Q[k] * 8ULL;
+        vst1q_f64(dst + 0, vld1q_f64(src + 0));
+        vst1q_f64(dst + 2, vld1q_f64(src + 2));
+        vst1q_f64(dst + 4, vld1q_f64(src + 4));
+        vst1q_f64(dst + 6, vld1q_f64(src + 6));
     }
 #else
     for (int k = 0; k < n_d; k++)
@@ -845,6 +956,14 @@ dd_dense_lu_avx512(int m, int m_pad, double * restrict A, double * restrict rsca
         __m512d vrs = _mm512_set1_pd(rs);
         for (; j + 8 <= m_pad; j += 8)
             _mm512_store_pd(ri + j, _mm512_mul_pd(_mm512_load_pd(ri + j), vrs));
+#elif defined(KLU_DD_NEON)
+        float64x2_t vrs = vdupq_n_f64(rs);
+        for (; j + 8 <= m_pad; j += 8) {
+            vst1q_f64(ri + j + 0, vmulq_f64(vld1q_f64(ri + j + 0), vrs));
+            vst1q_f64(ri + j + 2, vmulq_f64(vld1q_f64(ri + j + 2), vrs));
+            vst1q_f64(ri + j + 4, vmulq_f64(vld1q_f64(ri + j + 4), vrs));
+            vst1q_f64(ri + j + 6, vmulq_f64(vld1q_f64(ri + j + 6), vrs));
+        }
 #endif
         for (; j < m; j++) ri[j] *= rs;
     }
@@ -870,6 +989,17 @@ dd_dense_lu_avx512(int m, int m_pad, double * restrict A, double * restrict rsca
                 __m512d vp = _mm512_load_pd(rp + j);
                 _mm512_store_pd(rk + j, vp);
                 _mm512_store_pd(rp + j, vk);
+            }
+#elif defined(KLU_DD_NEON)
+            for (; j + 8 <= m_pad; j += 8) {
+                float64x2_t k0 = vld1q_f64(rk + j + 0), p0 = vld1q_f64(rp + j + 0);
+                float64x2_t k1 = vld1q_f64(rk + j + 2), p1 = vld1q_f64(rp + j + 2);
+                float64x2_t k2 = vld1q_f64(rk + j + 4), p2 = vld1q_f64(rp + j + 4);
+                float64x2_t k3 = vld1q_f64(rk + j + 6), p3 = vld1q_f64(rp + j + 6);
+                vst1q_f64(rk + j + 0, p0); vst1q_f64(rp + j + 0, k0);
+                vst1q_f64(rk + j + 2, p1); vst1q_f64(rp + j + 2, k1);
+                vst1q_f64(rk + j + 4, p2); vst1q_f64(rp + j + 4, k2);
+                vst1q_f64(rk + j + 6, p3); vst1q_f64(rp + j + 6, k3);
             }
 #endif
             for (; j < m; j++) { double t = rk[j]; rk[j] = rp[j]; rp[j] = t; }
@@ -906,6 +1036,17 @@ dd_dense_lu_avx512(int m, int m_pad, double * restrict A, double * restrict rsca
                 __m512d u0 = _mm512_loadu_pd(uk + j);
                 _mm512_storeu_pd(ri + j, _mm512_fnmadd_pd(vlik, u0, a0));
             }
+#elif defined(KLU_DD_NEON)
+            float64x2_t vlik = vdupq_n_f64(lik);
+            for (; j + 8 <= m; j += 8) {
+                vst1q_f64(ri + j + 0, vfmsq_f64(vld1q_f64(ri + j + 0), vlik, vld1q_f64(uk + j + 0)));
+                vst1q_f64(ri + j + 2, vfmsq_f64(vld1q_f64(ri + j + 2), vlik, vld1q_f64(uk + j + 2)));
+                vst1q_f64(ri + j + 4, vfmsq_f64(vld1q_f64(ri + j + 4), vlik, vld1q_f64(uk + j + 4)));
+                vst1q_f64(ri + j + 6, vfmsq_f64(vld1q_f64(ri + j + 6), vlik, vld1q_f64(uk + j + 6)));
+            }
+            for (; j + 2 <= m; j += 2) {
+                vst1q_f64(ri + j, vfmsq_f64(vld1q_f64(ri + j), vlik, vld1q_f64(uk + j)));
+            }
 #endif
             for (; j < m; j++)
                 ri[j] -= lik * uk[j];
@@ -935,6 +1076,16 @@ dd_dense_solve_avx512(int m, int m_pad, const double * restrict A,
         for (; j + 8 <= i; j += 8)
             vacc = _mm512_fmadd_pd(_mm512_load_pd(ri + j), _mm512_load_pd(x + j), vacc);
         sum = _mm512_reduce_add_pd(vacc);
+#elif defined(KLU_DD_NEON)
+        float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+        float64x2_t s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
+        for (; j + 8 <= i; j += 8) {
+            s0 = vfmaq_f64(s0, vld1q_f64(ri + j + 0), vld1q_f64(x + j + 0));
+            s1 = vfmaq_f64(s1, vld1q_f64(ri + j + 2), vld1q_f64(x + j + 2));
+            s2 = vfmaq_f64(s2, vld1q_f64(ri + j + 4), vld1q_f64(x + j + 4));
+            s3 = vfmaq_f64(s3, vld1q_f64(ri + j + 6), vld1q_f64(x + j + 6));
+        }
+        sum = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
 #endif
         for (; j < i; j++) sum += ri[j] * x[j];
         x[i] -= sum;
@@ -949,6 +1100,16 @@ dd_dense_solve_avx512(int m, int m_pad, const double * restrict A,
         for (; j + 8 <= m; j += 8)
             vacc = _mm512_fmadd_pd(_mm512_loadu_pd(ri + j), _mm512_loadu_pd(x + j), vacc);
         sum = _mm512_reduce_add_pd(vacc);
+#elif defined(KLU_DD_NEON)
+        float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+        float64x2_t s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
+        for (; j + 8 <= m; j += 8) {
+            s0 = vfmaq_f64(s0, vld1q_f64(ri + j + 0), vld1q_f64(x + j + 0));
+            s1 = vfmaq_f64(s1, vld1q_f64(ri + j + 2), vld1q_f64(x + j + 2));
+            s2 = vfmaq_f64(s2, vld1q_f64(ri + j + 4), vld1q_f64(x + j + 4));
+            s3 = vfmaq_f64(s3, vld1q_f64(ri + j + 6), vld1q_f64(x + j + 6));
+        }
+        sum = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
 #endif
         for (; j < m; j++) sum += ri[j] * x[j];
         x[i] = (x[i] - sum) / ri[i];
@@ -1254,6 +1415,16 @@ dd_vec_dot(int m, const double * restrict a, const double * restrict b)
     for (; i + 8 <= m; i += 8)
         acc = _mm512_fmadd_pd(_mm512_load_pd(a + i), _mm512_load_pd(b + i), acc);
     sum = _mm512_reduce_add_pd(acc);
+#elif defined(KLU_DD_NEON)
+    float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+    float64x2_t s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
+    for (; i + 8 <= m; i += 8) {
+        s0 = vfmaq_f64(s0, vld1q_f64(a + i + 0), vld1q_f64(b + i + 0));
+        s1 = vfmaq_f64(s1, vld1q_f64(a + i + 2), vld1q_f64(b + i + 2));
+        s2 = vfmaq_f64(s2, vld1q_f64(a + i + 4), vld1q_f64(b + i + 4));
+        s3 = vfmaq_f64(s3, vld1q_f64(a + i + 6), vld1q_f64(b + i + 6));
+    }
+    sum = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
 #endif
     for (; i < m; i++) sum += a[i] * b[i];
     return sum;
@@ -1275,6 +1446,14 @@ dd_vec_axpy(int m, double alpha, const double * restrict x, double * restrict y)
         __m512d vy = _mm512_load_pd(y + i);
         __m512d vx = _mm512_load_pd(x + i);
         _mm512_store_pd(y + i, _mm512_fmadd_pd(va, vx, vy));
+    }
+#elif defined(KLU_DD_NEON)
+    float64x2_t va = vdupq_n_f64(alpha);
+    for (; i + 8 <= m; i += 8) {
+        vst1q_f64(y + i + 0, vfmaq_f64(vld1q_f64(y + i + 0), va, vld1q_f64(x + i + 0)));
+        vst1q_f64(y + i + 2, vfmaq_f64(vld1q_f64(y + i + 2), va, vld1q_f64(x + i + 2)));
+        vst1q_f64(y + i + 4, vfmaq_f64(vld1q_f64(y + i + 4), va, vld1q_f64(x + i + 4)));
+        vst1q_f64(y + i + 6, vfmaq_f64(vld1q_f64(y + i + 6), va, vld1q_f64(x + i + 6)));
     }
 #endif
     for (; i < m; i++) y[i] += alpha * x[i];
@@ -1619,6 +1798,20 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                             acc = _mm512_fmadd_pd(_mm512_set1_pd(s->Cx[p]), vw, acc);
                         }
                         _mm512_store_pd(s->Sd + (size_t)ri * (size_t)s->m_d_pad + c0, acc);
+#elif defined(KLU_DD_NEON)
+                        float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);
+                        float64x2_t a2 = vdupq_n_f64(0.0), a3 = vdupq_n_f64(0.0);
+                        for (int p = p0; p < p1; p++) {
+                            float64x2_t vc = vdupq_n_f64(s->Cx[p]);
+                            const double *wr = s->W_batch + (size_t)s->Ccj[p] * 8ULL;
+                            a0 = vfmaq_f64(a0, vc, vld1q_f64(wr + 0));
+                            a1 = vfmaq_f64(a1, vc, vld1q_f64(wr + 2));
+                            a2 = vfmaq_f64(a2, vc, vld1q_f64(wr + 4));
+                            a3 = vfmaq_f64(a3, vc, vld1q_f64(wr + 6));
+                        }
+                        double *sd = s->Sd + (size_t)ri * (size_t)s->m_d_pad + c0;
+                        vst1q_f64(sd + 0, a0); vst1q_f64(sd + 2, a1);
+                        vst1q_f64(sd + 4, a2); vst1q_f64(sd + 6, a3);
 #else
                         double acc[8] = {0};
                         for (int p = p0; p < p1; p++) {
@@ -1647,6 +1840,12 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                         double *dst = s->W_batch + (size_t)s->Bi[p] * 8ULL;
 #if defined(__AVX512F__)
                         _mm512_store_pd(dst, _mm512_fmadd_pd(_mm512_set1_pd(bv), _mm512_load_pd(zp), _mm512_load_pd(dst)));
+#elif defined(KLU_DD_NEON)
+                        float64x2_t vb = vdupq_n_f64(bv);
+                        vst1q_f64(dst + 0, vfmaq_f64(vld1q_f64(dst + 0), vb, vld1q_f64(zp + 0)));
+                        vst1q_f64(dst + 2, vfmaq_f64(vld1q_f64(dst + 2), vb, vld1q_f64(zp + 2)));
+                        vst1q_f64(dst + 4, vfmaq_f64(vld1q_f64(dst + 4), vb, vld1q_f64(zp + 4)));
+                        vst1q_f64(dst + 6, vfmaq_f64(vld1q_f64(dst + 6), vb, vld1q_f64(zp + 6)));
 #else
                         for (int l = 0; l < 8; l++) dst[l] += bv * zp[l];
 #endif
@@ -1659,6 +1858,20 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                     for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++)
                         acc = _mm512_fmadd_pd(_mm512_set1_pd(s->Cx[p]), _mm512_load_pd(s->W_batch + (size_t)s->Ccj[p] * 8ULL), acc);
                     _mm512_store_pd(yd_bat + (size_t)ri * 8ULL, acc);
+#elif defined(KLU_DD_NEON)
+                    float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);
+                    float64x2_t a2 = vdupq_n_f64(0.0), a3 = vdupq_n_f64(0.0);
+                    for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++) {
+                        float64x2_t vc = vdupq_n_f64(s->Cx[p]);
+                        const double *wr = s->W_batch + (size_t)s->Ccj[p] * 8ULL;
+                        a0 = vfmaq_f64(a0, vc, vld1q_f64(wr + 0));
+                        a1 = vfmaq_f64(a1, vc, vld1q_f64(wr + 2));
+                        a2 = vfmaq_f64(a2, vc, vld1q_f64(wr + 4));
+                        a3 = vfmaq_f64(a3, vc, vld1q_f64(wr + 6));
+                    }
+                    double *yd = yd_bat + (size_t)ri * 8ULL;
+                    vst1q_f64(yd + 0, a0); vst1q_f64(yd + 2, a1);
+                    vst1q_f64(yd + 4, a2); vst1q_f64(yd + 6, a3);
 #else
                     double acc[8] = {0};
                     for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++) {
@@ -1686,6 +1899,12 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                         double *dst = s->W_batch + (size_t)s->Bi[p] * 8ULL;
 #if defined(__AVX512F__)
                         _mm512_store_pd(dst, _mm512_fmadd_pd(_mm512_set1_pd(bv), _mm512_load_pd(zp), _mm512_load_pd(dst)));
+#elif defined(KLU_DD_NEON)
+                        float64x2_t vb = vdupq_n_f64(bv);
+                        vst1q_f64(dst + 0, vfmaq_f64(vld1q_f64(dst + 0), vb, vld1q_f64(zp + 0)));
+                        vst1q_f64(dst + 2, vfmaq_f64(vld1q_f64(dst + 2), vb, vld1q_f64(zp + 2)));
+                        vst1q_f64(dst + 4, vfmaq_f64(vld1q_f64(dst + 4), vb, vld1q_f64(zp + 4)));
+                        vst1q_f64(dst + 6, vfmaq_f64(vld1q_f64(dst + 6), vb, vld1q_f64(zp + 6)));
 #else
                         for (int l = 0; l < 8; l++) dst[l] += bv * zp[l];
 #endif
@@ -1699,6 +1918,22 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                     for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++)
                         acc = _mm512_fmadd_pd(_mm512_set1_pd(s->Cx[p]), _mm512_load_pd(s->W_batch + (size_t)s->Ccj[p] * 8ULL), acc);
                     s->g_loc[ri] += inv_k * _mm512_reduce_add_pd(_mm512_mul_pd(acc, _mm512_load_pd(zp)));
+#elif defined(KLU_DD_NEON)
+                    float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);
+                    float64x2_t a2 = vdupq_n_f64(0.0), a3 = vdupq_n_f64(0.0);
+                    for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++) {
+                        float64x2_t vc = vdupq_n_f64(s->Cx[p]);
+                        const double *wr = s->W_batch + (size_t)s->Ccj[p] * 8ULL;
+                        a0 = vfmaq_f64(a0, vc, vld1q_f64(wr + 0));
+                        a1 = vfmaq_f64(a1, vc, vld1q_f64(wr + 2));
+                        a2 = vfmaq_f64(a2, vc, vld1q_f64(wr + 4));
+                        a3 = vfmaq_f64(a3, vc, vld1q_f64(wr + 6));
+                    }
+                    float64x2_t d0 = vmulq_f64(a0, vld1q_f64(zp + 0));
+                    d0 = vfmaq_f64(d0, a1, vld1q_f64(zp + 2));
+                    float64x2_t d1 = vmulq_f64(a2, vld1q_f64(zp + 4));
+                    d1 = vfmaq_f64(d1, a3, vld1q_f64(zp + 6));
+                    s->g_loc[ri] += inv_k * vaddvq_f64(vaddq_f64(d0, d1));
 #else
                     double acc[8] = {0};
                     for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++) {
@@ -1822,6 +2057,11 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                     const double *sp = src_b + (size_t)ri * 8ULL;
 #if defined(__AVX512F__)
                     _mm512_store_pd(dp, _mm512_add_pd(_mm512_load_pd(dp), _mm512_load_pd(sp)));
+#elif defined(KLU_DD_NEON)
+                    vst1q_f64(dp + 0, vaddq_f64(vld1q_f64(dp + 0), vld1q_f64(sp + 0)));
+                    vst1q_f64(dp + 2, vaddq_f64(vld1q_f64(dp + 2), vld1q_f64(sp + 2)));
+                    vst1q_f64(dp + 4, vaddq_f64(vld1q_f64(dp + 4), vld1q_f64(sp + 4)));
+                    vst1q_f64(dp + 6, vaddq_f64(vld1q_f64(dp + 6), vld1q_f64(sp + 6)));
 #else
                     for (int l = 0; l < 8; l++) dp[l] += sp[l];
 #endif
@@ -2264,6 +2504,16 @@ dd_solve_ctx(KLUDDContext *ctx, double * restrict x)
                 for (; ci + 8 <= s->m_d_pad; ci += 8)
                     vacc = _mm512_fmadd_pd(_mm512_load_pd(wr + ci), _mm512_loadu_pd(x_s_loc + ci), vacc);
                 dot = _mm512_reduce_add_pd(vacc);
+#elif defined(KLU_DD_NEON)
+                float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+                float64x2_t s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
+                for (; ci + 8 <= s->m_d_pad; ci += 8) {
+                    s0 = vfmaq_f64(s0, vld1q_f64(wr + ci + 0), vld1q_f64(x_s_loc + ci + 0));
+                    s1 = vfmaq_f64(s1, vld1q_f64(wr + ci + 2), vld1q_f64(x_s_loc + ci + 2));
+                    s2 = vfmaq_f64(s2, vld1q_f64(wr + ci + 4), vld1q_f64(x_s_loc + ci + 4));
+                    s3 = vfmaq_f64(s3, vld1q_f64(wr + ci + 6), vld1q_f64(x_s_loc + ci + 6));
+                }
+                dot = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
 #else
                 for (; ci < s->m_d; ci++) dot += wr[ci] * x_s_loc[ci];
 #endif

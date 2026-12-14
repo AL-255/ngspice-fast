@@ -143,6 +143,12 @@ BSIM4v5instance *here;
         double minStep = *timeStep;
         int cap = (InstCount < 65536) ? 8 : ((InstCount < 262144) ? 16 : 32);
         int eff = (max_t < cap) ? max_t : cap;
+#if defined(__aarch64__) && defined(__linux__)
+        {
+            extern int ngspice_arm64_clamp_load_threads(int nt, int n_eqns);
+            eff = ngspice_arm64_clamp_load_threads(eff, ckt->CKTmaxEqNum);
+        }
+#endif
         int idx;
         if (ckt->CKTterrCacheValid && (ckt->CKTorder >= 1 && ckt->CKTorder <= 3)) {
             const double * restrict s0 = ckt->CKTstate0;
@@ -163,7 +169,11 @@ BSIM4v5instance *here;
             const int ord = ckt->CKTorder;
 
             if (eff > 1 && InstCount >= 4096) {
+#if defined(__aarch64__) && defined(__linux__)
+#pragma omp parallel for schedule(guided, 256) num_threads(eff) reduction(min:minStep)
+#else
 #pragma omp parallel for schedule(static, 256) num_threads(eff) reduction(min:minStep)
+#endif
                 for (idx = 0; idx < InstCount; idx++) {
                     b4v5_trunc_inst_fast(InstArray[idx], s0, s1, s2, s3, s4,
                                          w0, w1, w2, w3, w4, reltol, abstol,
@@ -178,7 +188,11 @@ BSIM4v5instance *here;
             }
         } else {
             if (eff > 1 && InstCount >= 4096) {
+#if defined(__aarch64__) && defined(__linux__)
+#pragma omp parallel for schedule(guided, 256) num_threads(eff) reduction(min:minStep)
+#else
 #pragma omp parallel for schedule(static, 256) num_threads(eff) reduction(min:minStep)
+#endif
                 for (idx = 0; idx < InstCount; idx++) {
                     b4v5_trunc_inst_fallback(InstArray[idx], ckt, &minStep);
                 }

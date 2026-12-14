@@ -742,9 +742,28 @@ doit(struct card *deck, wordlist *modnames) {
 
 #ifdef _OPENMP
                     int sub_nt = omp_get_max_threads();
+#if defined(__aarch64__) && defined(__linux__)
+                    if (sub_nt > 1 && run_len >= 512) {
+                        extern void ngspice_arm64_ensure_big_first(void) __attribute__((weak));
+                        extern int  ngspice_arm64_big_core_count(void) __attribute__((weak));
+                        if (ngspice_arm64_ensure_big_first)
+                            ngspice_arm64_ensure_big_first();
+                        int big_cap = ngspice_arm64_big_core_count ? ngspice_arm64_big_core_count() : 10;
+                        if (big_cap > 0 && sub_nt > big_cap) sub_nt = big_cap;
+                    }
+#endif
                     if (sub_nt > 16) sub_nt = 16;
                     if (run_len < 4096 && sub_nt > 8) sub_nt = 8;
+#if defined(__aarch64__) && defined(__linux__)
+                    #pragma omp parallel num_threads(sub_nt) if(sub_nt > 1 && run_len >= 512)
+                    {
+                        extern void ngspice_arm64_heal_thread_affinity(void) __attribute__((weak));
+                        if (ngspice_arm64_heal_thread_affinity)
+                            ngspice_arm64_heal_thread_affinity();
+                        #pragma omp for schedule(guided, 64)
+#else
                     #pragma omp parallel for num_threads(sub_nt) schedule(static, 256) if(sub_nt > 1 && run_len >= 512)
+#endif
 #endif
                     for (int k = 0; k < run_len; k++) {
                         struct card *xc = x_batch[k];
@@ -816,6 +835,9 @@ doit(struct card *deck, wordlist *modnames) {
                         if (tofree2)
                             tfree(tofree2);
                     }
+#if defined(_OPENMP) && defined(__aarch64__) && defined(__linux__)
+                    }
+#endif
 
                     struct card *link_curr = prev_of_c;
                     for (int k = 0; k < run_len; k++) {

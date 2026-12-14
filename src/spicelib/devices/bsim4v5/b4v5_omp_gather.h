@@ -248,6 +248,13 @@ b4_sum_heavy_chunk(const double * restrict stampBuf, const uint32_t * restrict c
 static inline void
 b4_exec_gather_in_parallel(const B4GatherSched * restrict gs, double * restrict rhs)
 {
+#if defined(__aarch64__) && defined(__linux__)
+    {
+        extern void ngspice_arm64_heal_thread_affinity(void) __attribute__((weak));
+        if (ngspice_arm64_heal_thread_affinity)
+            ngspice_arm64_heal_thread_affinity();
+    }
+#endif
     const double * restrict stampBuf = gs->stampBuf;
 
     if (gs->nMatHeavyChunks > 0) {
@@ -256,7 +263,7 @@ b4_exec_gather_in_parallel(const B4GatherSched * restrict gs, double * restrict 
         double * restrict partials = gs->matHeavyPartials;
         int nhc = gs->nMatHeavyChunks;
 #if NGSPICE_OPT_APPLE
-        #pragma omp for schedule(dynamic, 4) nowait
+        #pragma omp for schedule(guided, 4) nowait
 #else
         #pragma omp for schedule(static) nowait
 #endif
@@ -271,7 +278,7 @@ b4_exec_gather_in_parallel(const B4GatherSched * restrict gs, double * restrict 
         double * restrict partials = gs->rhsHeavyPartials;
         int nhc = gs->nRhsHeavyChunks;
 #if NGSPICE_OPT_APPLE
-        #pragma omp for schedule(dynamic, 4) nowait
+        #pragma omp for schedule(guided, 4) nowait
 #else
         #pragma omp for schedule(static) nowait
 #endif
@@ -287,7 +294,7 @@ b4_exec_gather_in_parallel(const B4GatherSched * restrict gs, double * restrict 
         const uint32_t * restrict colIdx = gs->matColIdx;
         int nb = gs->nMatBlocks;
 #if NGSPICE_OPT_APPLE
-        #pragma omp for schedule(dynamic, 4) nowait
+        #pragma omp for schedule(guided, 4) nowait
 #else
         #pragma omp for schedule(static) nowait
 #endif
@@ -312,7 +319,7 @@ b4_exec_gather_in_parallel(const B4GatherSched * restrict gs, double * restrict 
         const uint32_t * restrict colIdx = gs->rhsColIdx;
         int nb = gs->nRhsBlocks;
 #if NGSPICE_OPT_APPLE
-        #pragma omp for schedule(dynamic, 4)
+        #pragma omp for schedule(guided, 4)
 #else
         #pragma omp for schedule(static)
 #endif

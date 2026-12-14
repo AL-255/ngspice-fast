@@ -118,25 +118,53 @@ NIconvTest(CKTcircuit *ckt)
             int first_fail = INT_MAX;
             #pragma omp parallel num_threads(eff_threads)
             {
-                #pragma omp for schedule(static, 256)
-                for (int li = 0; li < size; li++) {
-                    if (li >= __atomic_load_n(&first_fail, __ATOMIC_RELAXED))
-                        continue;
-                    int idx = li + 1;
-                    double n = rhs[idx];
-                    double o = rhsOld[idx];
-                    int iv = isVolt[idx];
-                    double abs_t = iv ? voltTol : curr_abstol;
-                    double rel_t = iv ? reltol : curr_reltol;
-                    double an = fabs(n);
-                    double ao = fabs(o);
-                    double t = rel_t * (ao > an ? ao : an) + abs_t;
-                    if (!(fabs(n - o) <= t)) {
-                        int cur = __atomic_load_n(&first_fail, __ATOMIC_RELAXED);
-                        while (li < cur) {
-                            if (__atomic_compare_exchange_n(&first_fail, &cur, li, 1,
-                                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-                                break;
+#if defined(__aarch64__) && defined(__linux__)
+                if (eff_threads > 10) {
+                    #pragma omp for schedule(guided, 256)
+                    for (int li = 0; li < size; li++) {
+                        if (li >= __atomic_load_n(&first_fail, __ATOMIC_RELAXED))
+                            continue;
+                        int idx = li + 1;
+                        double n = rhs[idx];
+                        double o = rhsOld[idx];
+                        int iv = isVolt[idx];
+                        double abs_t = iv ? voltTol : curr_abstol;
+                        double rel_t = iv ? reltol : curr_reltol;
+                        double an = fabs(n);
+                        double ao = fabs(o);
+                        double t = rel_t * (ao > an ? ao : an) + abs_t;
+                        if (!(fabs(n - o) <= t)) {
+                            int cur = __atomic_load_n(&first_fail, __ATOMIC_RELAXED);
+                            while (li < cur) {
+                                if (__atomic_compare_exchange_n(&first_fail, &cur, li, 1,
+                                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                                    break;
+                            }
+                        }
+                    }
+                } else
+#endif
+                {
+                    #pragma omp for schedule(static, 256)
+                    for (int li = 0; li < size; li++) {
+                        if (li >= __atomic_load_n(&first_fail, __ATOMIC_RELAXED))
+                            continue;
+                        int idx = li + 1;
+                        double n = rhs[idx];
+                        double o = rhsOld[idx];
+                        int iv = isVolt[idx];
+                        double abs_t = iv ? voltTol : curr_abstol;
+                        double rel_t = iv ? reltol : curr_reltol;
+                        double an = fabs(n);
+                        double ao = fabs(o);
+                        double t = rel_t * (ao > an ? ao : an) + abs_t;
+                        if (!(fabs(n - o) <= t)) {
+                            int cur = __atomic_load_n(&first_fail, __ATOMIC_RELAXED);
+                            while (li < cur) {
+                                if (__atomic_compare_exchange_n(&first_fail, &cur, li, 1,
+                                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                                    break;
+                            }
                         }
                     }
                 }
@@ -168,6 +196,26 @@ NIconvTest(CKTcircuit *ckt)
                 const float64x2_t vrel = vdupq_n_f64(reltol);
                 const float64x2_t vvt  = vdupq_n_f64(voltTol);
                 int ni = 1;
+                /* 4-wide unrolled NEON fast path for voltage-node runs (saturates X925 4x128b FP pipes) */
+                for (; ni + 3 <= size; ni += 4) {
+                    if ((isVolt[ni] & isVolt[ni + 1] & isVolt[ni + 2] & isVolt[ni + 3]) != 0) {
+                        float64x2_t vn0 = vld1q_f64(rhs + ni);
+                        float64x2_t vo0 = vld1q_f64(rhsOld + ni);
+                        float64x2_t vn1 = vld1q_f64(rhs + ni + 2);
+                        float64x2_t vo1 = vld1q_f64(rhsOld + ni + 2);
+                        float64x2_t mx0 = vmaxq_f64(vabsq_f64(vo0), vabsq_f64(vn0));
+                        float64x2_t mx1 = vmaxq_f64(vabsq_f64(vo1), vabsq_f64(vn1));
+                        float64x2_t vt0 = vfmaq_f64(vvt, vrel, mx0);
+                        float64x2_t vt1 = vfmaq_f64(vvt, vrel, mx1);
+                        float64x2_t df0 = vabsq_f64(vsubq_f64(vn0, vo0));
+                        float64x2_t df1 = vabsq_f64(vsubq_f64(vn1, vo1));
+                        uint64x2_t ok_m = vandq_u64(vcleq_f64(df0, vt0), vcleq_f64(df1, vt1));
+                        if (vminvq_u32(vreinterpretq_u32_u64(ok_m)) == 0)
+                            break;
+                    } else {
+                        break;
+                    }
+                }
                 for (; ni + 1 <= size; ni += 2) {
                     float64x2_t vn = vld1q_f64(rhs + ni);
                     float64x2_t vo = vld1q_f64(rhsOld + ni);

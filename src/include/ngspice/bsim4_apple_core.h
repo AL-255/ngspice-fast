@@ -26,7 +26,11 @@
 #include <string.h>
 
 #ifndef B4A_W
+#if defined(__APPLE__) && defined(__clang__)
 #define B4A_W 4
+#else
+#define B4A_W 2
+#endif
 #endif
 
 #define B4V_MAX_EXP        5.834617425e14
@@ -290,8 +294,9 @@ static inline int va_any(vam m)                 { return vmaxvq_u32(vreinterpret
 static inline int va_all(vam m)                 { return vminvq_u32(vreinterpretq_u32_u64(m)) != 0; }
 static inline int va_mask_bit(vam m, int lane)  { uint64_t a[2]; vst1q_u64(a, m); return a[lane] != 0; }
 #elif B4A_W == 4
-typedef double   vad __attribute__((ext_vector_type(4)));
-typedef uint64_t vam __attribute__((ext_vector_type(4)));
+typedef double   vad __attribute__((vector_size(32), aligned(32)));
+typedef uint64_t vam __attribute__((vector_size(32), aligned(32)));
+_Static_assert(sizeof(vad) == 32 && sizeof(vam) == 32, "vad/vam must be 4x64-bit vectors");
 typedef union { vad v; float64x2_t q[2]; double d[4]; } b4a_u4d;
 typedef union { vam v; uint64x2_t  q[2]; uint64_t u[4]; } b4a_u4m;
 
@@ -539,6 +544,54 @@ va_trap_tunnel_term(vam mask, vad vj, vad vt, vad invNvtm, vad revSat,
 
     *g_io = va_sel(mask, *g_io + revSat * dB_dVb, *g_io);
     *c_io = va_sel(mask, *c_io - revSat * (B - one), *c_io);
+}
+
+static inline void
+va_trap_tunnel_cur_only(vam mask, vad vj, vad vt, vad invNvtm, vad revSat,
+                        vad *c_io)
+{
+    const vad one = va_set1(1.0);
+    const vad exp_th = va_set1(B4V_EXP_THRESHOLD);
+    const vad nexp_th = va_set1(-B4V_EXP_THRESHOLD);
+    const vad max_exp = va_set1(B4V_MAX_EXP);
+    const vad min_exp = va_set1(B4V_MIN_EXP);
+
+    vad diff = vt - vj;
+    vam m_small = va_lt(diff, vt * va_set1(1.0e-3));
+    vad T9_reg = one / va_sel(m_small, one, diff);
+    vad T0_sm  = -vj * invNvtm * va_set1(1.0e3);
+    vad T0_reg = -vj * invNvtm * vt * T9_reg;
+    vad T0     = va_sel(m_small, T0_sm, T0_reg);
+
+    vam m_hi  = va_gt(T0, exp_th);
+    vam m_lo  = va_lt(T0, nexp_th);
+    vam m_mid = (~m_hi) & (~m_lo) & mask;
+
+    vad B = va_sel(m_hi, max_exp * (one + T0 - exp_th), min_exp);
+    if (va_any(m_mid)) {
+        vad ex = va_exp_clamped(T0, -B4V_EXP_THRESHOLD, B4V_EXP_THRESHOLD);
+        B = va_sel(m_mid, ex, B);
+    }
+    *c_io = va_sel(mask, *c_io - revSat * (B - one), *c_io);
+}
+
+static inline vad
+va_poly_depletion_val(double phi_vfb_s, double polyT1_s, vad Vgs)
+{
+    vad phi_vfb = va_set1(phi_vfb_s);
+    vam m = va_gt(Vgs, phi_vfb);
+    if (!va_any(m))
+        return Vgs;
+    vad one = va_set1(1.0);
+    vad invT1 = va_set1(1.0 / polyT1_s);
+    vad T8 = va_max(Vgs - phi_vfb, va_set1(0.0));
+    vad T4 = va_sqrt(one + va_set1(2.0) * T8 * invT1);
+    vad T2 = va_set1(2.0) * T8 / (T4 + one);
+    vad T3 = va_set1(0.5) * T2 * T2 * invT1;
+    vad T7 = va_set1(1.07) - T3;
+    vad T6 = va_sqrt(T7 * T7 + va_set1(0.224));
+    vad T5 = va_set1(1.12) - va_set1(0.5) * (T7 + T6);
+    return va_sel(m, Vgs - T5, Vgs);
 }
 
 /* Poly gate depletion (exact match to BSIM4v5/v6 polyDepletion with mtrlMod=0) */
@@ -814,6 +867,10 @@ typedef struct __attribute__((aligned(64))) {
     int    kluOff[16];
     double m, mgd, mgs, vcrit, von;
     double drainCond, sourceCond;
+    uint8_t is_digital;
+    uint8_t lut_rail_flags;
+    uint8_t f32_used;
+    uint8_t pad_flags;
 } BSIM4AppleStamp;
 
 typedef struct __attribute__((aligned(64))) {
@@ -830,6 +887,7 @@ typedef struct __attribute__((aligned(64))) {
     double qg_st, qd_st, qb_st;
     double base_cqg, base_cqd, base_cqb;
     double a_vds, a_vgs, a_vbs, a_vbd;
+    double base_Idtot, base_Ibtot;
 } BSIM4AppleL2;
 
 typedef struct {
@@ -846,6 +904,9 @@ typedef struct {
     BSIM4ApplePParam pp;
     int offset;
     int count;
+    int lut_geom_id;
+    uint8_t is_digital;
+    uint8_t has_f32;
 } BSIM4AppleGroup;
 
 #define B4A_MAX_GROUP_CHUNK 512
@@ -872,6 +933,11 @@ typedef struct {
     const double    *last_s0, *last_s1, *last_s2, *last_s3;
     int              last_int_mode;
     int              step_valid;
+    /* Phase 2 ARM64: 2D Hermite Digital LUT + 4-wide NEON FP32 pack */
+    void            *lutSet;
+    void            *f32Groups;
+    void            *f32Jcts;
+    int              hasF32;
 } BSIM4ApplePack;
 
 /* Per-instance dynamic latent-partition & compound-fast state (NGSPICE_MR_LATENT + COMPFAST) */
@@ -1009,15 +1075,20 @@ static inline vam va_jct_mask(const BSIM4AppleJct * const jpts[4], uint16_t bit)
 
 static inline void
 bsim4_apple_l1_sync_one(
-    const BSIM4AppleCheck * restrict c,
+    BSIM4AppleCheck * restrict c,
     const BSIM4AppleL2 * restrict l2,
     double vds, double vgs, double vbs,
     double ag0,
     double * restrict s0)
 {
-    double dvds = vds - c->last_vds;
-    double dvgs = vgs - c->last_vgs;
-    double dvbs = vbs - c->last_vbs;
+    double dvds = vds - l2->a_vds;
+    double dvgs = vgs - l2->a_vgs;
+    double dvbs = vbs - l2->a_vbs;
+    c->last_vds = vds;
+    c->last_vgs = vgs;
+    c->last_vbs = vbs;
+    c->Idtot = l2->base_Idtot + c->cd_g * dvgs + c->cd_d * dvds + c->cd_b * dvbs;
+    c->Ibtot = l2->base_Ibtot + c->cb_g * dvgs + c->cb_d * dvds + c->cb_b * dvbs;
     double dvgb = dvgs - dvbs;
     double dvbd = dvbs - dvds;
     double dqg = l2->Cggb * dvgb - l2->Cgdb * dvbd - l2->Cgsb * dvbs;
@@ -1038,7 +1109,7 @@ bsim4_apple_l1_sync_one(
 
 static inline void
 bsim4_apple_l2_assemble_one(
-    const BSIM4AppleCheck * restrict c,
+    BSIM4AppleCheck * restrict c,
     BSIM4AppleL2 * restrict l2,
     BSIM4AppleStamp * restrict sp,
     double vds, double vgs, double vbs,
@@ -1055,9 +1126,14 @@ bsim4_apple_l2_assemble_one(
     double qb, qg, qd;
     int st = c->stateBase;
     if (has_dv) {
-        double dvds = vds - c->last_vds;
-        double dvgs = vgs - c->last_vgs;
-        double dvbs = vbs - c->last_vbs;
+        double dvds = vds - l2->a_vds;
+        double dvgs = vgs - l2->a_vgs;
+        double dvbs = vbs - l2->a_vbs;
+        c->last_vds = vds;
+        c->last_vgs = vgs;
+        c->last_vbs = vbs;
+        c->Idtot = l2->base_Idtot + c->cd_g * dvgs + c->cd_d * dvds + c->cd_b * dvbs;
+        c->Ibtot = l2->base_Ibtot + c->cb_g * dvgs + c->cb_d * dvds + c->cb_b * dvbs;
         double dvgb = dvgs - dvbs;
         double dvbd = dvbs - dvds;
         dqg = l2->Cggb * dvgb - l2->Cgdb * dvbd - l2->Cgsb * dvbs;
@@ -1071,6 +1147,11 @@ bsim4_apple_l2_assemble_one(
         s0[st + 2] = vgs;
         s0[st + 3] = vds;
     } else {
+        c->last_vds = l2->a_vds;
+        c->last_vgs = l2->a_vgs;
+        c->last_vbs = l2->a_vbs;
+        c->Idtot = l2->base_Idtot;
+        c->Ibtot = l2->base_Ibtot;
         qb = qb_st;
         qg = qg_st;
         qd = qd_st;
@@ -1156,6 +1237,148 @@ bsim4_apple_l2_assemble_one(
     dst[19] = l2->mdc61 - (mgcbgb + mgcbdb + mgcbsb);
 }
 
+/*
+ * Cached RHS-only (W=1) evaluation for Delta-Form Chord CKTloadRhsOnly:
+ * Computes exact nodal KCL residual -F_mos(vds, vgs, vbs) from L1/L2 cached DC & C
+ * linearization without touching matrix entries or re-evaluating BSIM4 physics!
+ */
+static inline void
+bsim4_apple_cached_rhs_one(
+    BSIM4AppleCheck * restrict c,
+    BSIM4AppleL2 * restrict l2,
+    const BSIM4AppleStamp * restrict sp,
+    double vds, double vgs, double vbs,
+    int same_step,
+    int has_dv,
+    double ag0, double ag1, double ag2, double ag3,
+    int is_gear3, int is_gear2, int is_trap2,
+    double * restrict s0,
+    const double * restrict s1,
+    const double * restrict s2,
+    const double * restrict s3,
+    double * restrict out_rd,
+    double * restrict out_rg_pos,
+    double * restrict out_rb,
+    double * restrict out_rs)
+{
+    double dqg = 0.0, dqd = 0.0, dqb = 0.0;
+    if (has_dv) {
+        double dvds = vds - l2->a_vds;
+        double dvgs = vgs - l2->a_vgs;
+        double dvbs = vbs - l2->a_vbs;
+        c->last_vds = vds;
+        c->last_vgs = vgs;
+        c->last_vbs = vbs;
+        c->Idtot = l2->base_Idtot + c->cd_g * dvgs + c->cd_d * dvds + c->cd_b * dvbs;
+        c->Ibtot = l2->base_Ibtot + c->cb_g * dvgs + c->cb_d * dvds + c->cb_b * dvbs;
+        double dvgb = dvgs - dvbs;
+        double dvbd = dvbs - dvds;
+        dqg = l2->Cggb * dvgb - l2->Cgdb * dvbd - l2->Cgsb * dvbs;
+        dqd = l2->Cdgb * dvgb - l2->Cddb * dvbd - l2->Cdsb * dvbs;
+        dqb = l2->Cbgb * dvgb - l2->Cbdb * dvbd - l2->Cbsb * dvbs;
+    }
+
+    double qb_st = l2->qb_st, qg_st = l2->qg_st, qd_st = l2->qd_st;
+    double qb = qb_st + dqb;
+    double qg = qg_st + dqg;
+    double qd = qd_st + dqd;
+    double cqb, cqg, cqd;
+    int st = c->stateBase;
+
+    if (same_step) {
+        cqb = has_dv ? (l2->base_cqb + ag0 * dqb) : l2->base_cqb;
+        cqg = has_dv ? (l2->base_cqg + ag0 * dqg) : l2->base_cqg;
+        cqd = has_dv ? (l2->base_cqd + ag0 * dqd) : l2->base_cqd;
+        if (has_dv) {
+            s0[st + 0]  = vbs - vds;
+            s0[st + 1]  = vbs;
+            s0[st + 2]  = vgs;
+            s0[st + 3]  = vds;
+            s0[st + 11] = qb;
+            s0[st + 12] = cqb;
+            s0[st + 13] = qg;
+            s0[st + 14] = cqg;
+            s0[st + 15] = qd;
+            s0[st + 16] = cqd;
+        }
+    } else {
+        s0[st + 0]  = has_dv ? (vbs - vds) : l2->a_vbd;
+        s0[st + 1]  = has_dv ? vbs : l2->a_vbs;
+        s0[st + 2]  = has_dv ? vgs : l2->a_vgs;
+        s0[st + 3]  = has_dv ? vds : l2->a_vds;
+        s0[st + 11] = qb;
+        s0[st + 13] = qg;
+        s0[st + 15] = qd;
+        double base_cqb, base_cqg, base_cqd;
+        if (is_gear3) {
+            base_cqb = ag3 * s3[st + 11] + ag2 * s2[st + 11] + ag1 * s1[st + 11] + ag0 * qb_st;
+            base_cqg = ag3 * s3[st + 13] + ag2 * s2[st + 13] + ag1 * s1[st + 13] + ag0 * qg_st;
+            base_cqd = ag3 * s3[st + 15] + ag2 * s2[st + 15] + ag1 * s1[st + 15] + ag0 * qd_st;
+        } else if (is_gear2) {
+            base_cqb = ag2 * s2[st + 11] + ag1 * s1[st + 11] + ag0 * qb_st;
+            base_cqg = ag2 * s2[st + 13] + ag1 * s1[st + 13] + ag0 * qg_st;
+            base_cqd = ag2 * s2[st + 15] + ag1 * s1[st + 15] + ag0 * qd_st;
+        } else if (is_trap2) {
+            base_cqb = -s1[st + 12] * ag1 + ag0 * (qb_st - s1[st + 11]);
+            base_cqg = -s1[st + 14] * ag1 + ag0 * (qg_st - s1[st + 13]);
+            base_cqd = -s1[st + 16] * ag1 + ag0 * (qd_st - s1[st + 15]);
+        } else {
+            base_cqb = ag0 * qb_st + ag1 * s1[st + 11];
+            base_cqg = ag0 * qg_st + ag1 * s1[st + 13];
+            base_cqd = ag0 * qd_st + ag1 * s1[st + 15];
+        }
+        l2->base_cqb = base_cqb;
+        l2->base_cqg = base_cqg;
+        l2->base_cqd = base_cqd;
+        cqb = has_dv ? (base_cqb + ag0 * dqb) : base_cqb;
+        cqg = has_dv ? (base_cqg + ag0 * dqg) : base_cqg;
+        cqd = has_dv ? (base_cqd + ag0 * dqd) : base_cqd;
+        s0[st + 12] = cqb;
+        s0[st + 14] = cqg;
+        s0[st + 16] = cqd;
+    }
+
+    double mtype = l2->mtype;
+    double g44 = l2->mdc44 - (c->has_dint ? sp->mgd : 0.0);
+    double vds_u = vds * c->type;
+    double vgs_u = vgs * c->type;
+    double vbs_u = vbs * c->type;
+    double mfdc_d = l2->mdc_rhsd - (g44 * vds_u + l2->mdc46 * vgs_u - l2->mdc48 * vbs_u);
+    double mfdc_b = l2->mdc_rhsb - (l2->mdc58 * vds_u + l2->mdc59 * vgs_u + l2->mdc61 * vbs_u);
+    double mfdc_s = -(mfdc_d + mfdc_b);
+
+    *out_rg_pos = cqg * mtype;
+    *out_rd     = mfdc_d - cqd * mtype;
+    *out_rb     = mfdc_b - cqb * mtype;
+    *out_rs     = mfdc_s + (cqg + cqb + cqd) * mtype;
+}
+
+static inline void
+bsim4_apple_extract_rhs_from_l2(
+    const BSIM4AppleCheck * restrict c,
+    const BSIM4AppleL2 * restrict l2,
+    const BSIM4AppleStamp * restrict sp,
+    double vds, double vgs, double vbs,
+    double * restrict out_rd,
+    double * restrict out_rg_pos,
+    double * restrict out_rb,
+    double * restrict out_rs)
+{
+    double mtype = l2->mtype;
+    double g44 = l2->mdc44 - (c->has_dint ? sp->mgd : 0.0);
+    double vds_u = vds * c->type;
+    double vgs_u = vgs * c->type;
+    double vbs_u = vbs * c->type;
+    double mfdc_d = l2->mdc_rhsd - (g44 * vds_u + l2->mdc46 * vgs_u - l2->mdc48 * vbs_u);
+    double mfdc_b = l2->mdc_rhsb - (l2->mdc58 * vds_u + l2->mdc59 * vgs_u + l2->mdc61 * vbs_u);
+    double mfdc_s = -(mfdc_d + mfdc_b);
+
+    *out_rg_pos = l2->base_cqg * mtype;
+    *out_rd     = mfdc_d - l2->base_cqd * mtype;
+    *out_rb     = mfdc_b - l2->base_cqb * mtype;
+    *out_rs     = mfdc_s + (l2->base_cqg + l2->base_cqb + l2->base_cqd) * mtype;
+}
+
 /* Single shared compiled kernel entry point (defined ONCE in b4v6ld.c, linked by b4v5ld.c) */
 extern void bsim4_apple_eval_batch(
     const BSIM4ApplePParam * restrict pp,
@@ -1177,6 +1400,29 @@ extern void bsim4_apple_eval_batch(
     BSIM4AppleOut * restrict out,
     int need_aos,
     int dc_only);
+
+extern void bsim4_apple_eval_batch_rhs_only(
+    const BSIM4ApplePParam * restrict pp,
+    const BSIM4AppleJct * const jpts[B4A_W],
+    BSIM4AppleCheck * const cpts[B4A_W],
+    BSIM4AppleStamp * const spts[B4A_W],
+    BSIM4AppleL2 * const l2pts[B4A_W],
+    int nact,
+    const double vds_in[B4A_W],
+    const double vgs_in[B4A_W],
+    const double vbs_in[B4A_W],
+    double ckt_gmin,
+    double ag0, double ag1, double ag2, double ag3,
+    int is_gear3, int is_gear2, int is_trap2,
+    unsigned int same_mask,
+    double * restrict s0,
+    const double * restrict s1,
+    const double * restrict s2,
+    const double * restrict s3,
+    double out_rd[B4A_W],
+    double out_rg_pos[B4A_W],
+    double out_rb[B4A_W],
+    double out_rs[B4A_W]);
 
 #ifdef B4_APPLE_DEFINE_KERNEL
 
@@ -1223,14 +1469,15 @@ bsim4_apple_p1_vth_mob(
     {
         vad T0 = Vbs - va_set1(pp->vbsc) - va_set1(0.001);
         vad T1 = va_sqrt(T0 * T0 - va_set1(0.004) * va_set1(pp->vbsc));
+        vad invT1 = one / T1;
         vam m_ge0 = va_ge(T0, z0);
-        vad v_pos = va_set1(pp->vbsc) + half * (T0 + T1);
-        vad dv_pos = half * (one + T0 / T1);
-        vad T2 = va_set1(-0.002) / (T1 - T0);
-        vad v_neg = va_set1(pp->vbsc) * (one + T2);
-        vad dv_neg = T2 * va_set1(pp->vbsc) / T1;
-        Vbseff = va_sel(m_ge0, v_pos, v_neg);
-        dVbseff_dVb = va_sel(m_ge0, dv_pos, dv_neg);
+        Vbseff = va_set1(pp->vbsc) + half * (T0 + T1);
+        dVbseff_dVb = half * (one + T0 * invT1);
+        if (__builtin_expect(!va_all(m_ge0), 0)) {
+            vad T2 = va_set1(-0.002) / (T1 - T0);
+            Vbseff = va_sel(m_ge0, Vbseff, va_set1(pp->vbsc) * (one + T2));
+            dVbseff_dVb = va_sel(m_ge0, dVbseff_dVb, T2 * va_set1(pp->vbsc) * invT1);
+        }
 
         vad T9 = va_set1(pp->phi_095);
         T0 = T9 - Vbseff - va_set1(0.001);
@@ -1241,21 +1488,27 @@ bsim4_apple_p1_vth_mob(
 
     vad Phis = va_set1(pp->phi) - Vbseff;
     vad sqrtPhis = va_sqrt(Phis);
-    vad dsqrtPhis_dVb = va_set1(-0.5) / sqrtPhis;
+    vad invSqrtPhis = one / sqrtPhis;
+    vad dsqrtPhis_dVb = va_set1(-0.5) * invSqrtPhis;
     vad Xdep = va_set1(pp->xdep0OverSqrtPhi) * sqrtPhis;
     vad dXdep_dVb = va_set1(pp->xdep0OverSqrtPhi) * dsqrtPhis_dVb;
 
     vad sqrtXdep = va_sqrt(Xdep);
     vad invSqrtXdep = one / sqrtXdep;
+    vad invXdep = invSqrtXdep * invSqrtXdep;
 
     /* lt1 */
     vad lt1, dlt1_dVb;
     {
         vad T0 = va_set1(pp->dvt2) * Vbseff;
         vam m_ge = va_ge(T0, va_set1(-0.5));
-        vad T4 = one / (va_set1(3.0) + va_set1(8.0) * T0);
-        vad T1 = va_sel(m_ge, one + T0, (one + va_set1(3.0) * T0) * T4);
-        vad T2 = va_sel(m_ge, va_set1(pp->dvt2), va_set1(pp->dvt2) * T4 * T4);
+        vad T1 = one + T0;
+        vad T2 = va_set1(pp->dvt2);
+        if (__builtin_expect(!va_all(m_ge), 0)) {
+            vad T4 = one / (va_set1(3.0) + va_set1(8.0) * T0);
+            T1 = va_sel(m_ge, T1, (one + va_set1(3.0) * T0) * T4);
+            T2 = va_sel(m_ge, T2, va_set1(pp->dvt2) * T4 * T4);
+        }
         lt1 = va_set1(pp->factor1) * sqrtXdep * T1;
         dlt1_dVb = va_set1(pp->factor1) * (half * invSqrtXdep * T1 * dXdep_dVb + sqrtXdep * T2);
     }
@@ -1263,7 +1516,8 @@ bsim4_apple_p1_vth_mob(
     /* Theta0 */
     vad Theta0, dTheta0_dVb;
     {
-        vad T0 = va_set1(pp->dvt1_leff) / lt1;
+        vad inv_lt1 = one / lt1;
+        vad T0 = va_set1(pp->dvt1_leff) * inv_lt1;
         vam m_lt = va_lt(T0, exp_th);
         vad th_hi = va_set1(1.0 / (B4V_MAX_EXP - 2.0));
         if (va_any(m_lt)) {
@@ -1272,7 +1526,7 @@ bsim4_apple_p1_vth_mob(
             vad T4 = T2 * T2 + two * T1 * min_exp;
             vad invT4 = one / T4;
             vad th = T1 * invT4;
-            vad dT1 = -T0 * T1 * dlt1_dVb / lt1;
+            vad dT1 = -T0 * T1 * dlt1_dVb * inv_lt1;
             vad dth = dT1 * (T4 - two * T1 * (T2 + min_exp)) * (invT4 * invT4);
             Theta0 = va_sel(m_lt, th, th_hi);
             dTheta0_dVb = va_sel(m_lt, dth, z0);
@@ -1289,13 +1543,18 @@ bsim4_apple_p1_vth_mob(
     if (pp->f_dvt0w) {
         vad T0w = va_set1(pp->dvt2w) * Vbseff;
         vam m_ge = va_ge(T0w, va_set1(-0.5));
-        vad T4w = one / (va_set1(3.0) + va_set1(8.0) * T0w);
-        vad T1w = va_sel(m_ge, one + T0w, (one + va_set1(3.0) * T0w) * T4w);
-        vad T2w = va_sel(m_ge, va_set1(pp->dvt2w), va_set1(pp->dvt2w) * T4w * T4w);
+        vad T1w = one + T0w;
+        vad T2w = va_set1(pp->dvt2w);
+        if (__builtin_expect(!va_all(m_ge), 0)) {
+            vad T4w = one / (va_set1(3.0) + va_set1(8.0) * T0w);
+            T1w = va_sel(m_ge, T1w, (one + va_set1(3.0) * T0w) * T4w);
+            T2w = va_sel(m_ge, T2w, va_set1(pp->dvt2w) * T4w * T4w);
+        }
         vad ltw = va_set1(pp->factor1) * sqrtXdep * T1w;
         vad dltw_dVb = va_set1(pp->factor1) * (half * invSqrtXdep * T1w * dXdep_dVb + sqrtXdep * T2w);
-        vad T0 = va_set1(pp->dvt1w_weff_leff) / ltw;
-        vam m_lt = va_lt(T0, exp_th) & (pp->f_dvt0w ? va_mask_all() : va_mask_zero());
+        vad inv_ltw = one / ltw;
+        vad T0 = va_set1(pp->dvt1w_weff_leff) * inv_ltw;
+        vam m_lt = va_lt(T0, exp_th);
         vad t5_hi = va_set1(1.0 / (B4V_MAX_EXP - 2.0));
         vad T5 = t5_hi, dT5_dVb = z0;
         if (va_any(m_lt)) {
@@ -1303,12 +1562,12 @@ bsim4_apple_p1_vth_mob(
             vad T2 = T1 - one;
             vad T4 = T2 * T2 + two * T1 * min_exp;
             vad invT4 = one / T4;
-            vad dT1 = -T0 * T1 * dltw_dVb / ltw;
+            vad dT1 = -T0 * T1 * dltw_dVb * inv_ltw;
             T5 = va_sel(m_lt, T1 * invT4, t5_hi);
             dT5_dVb = va_sel(m_lt, dT1 * (T4 - two * T1 * (T2 + min_exp)) * (invT4 * invT4), z0);
         }
-        T2_dvt0w = va_sel((pp->f_dvt0w ? va_mask_all() : va_mask_zero()), va_set1(pp->dvt0w) * T5 * va_set1(pp->V0), z0);
-        dT2_dvt0w_dVb = va_sel((pp->f_dvt0w ? va_mask_all() : va_mask_zero()), va_set1(pp->dvt0w) * dT5_dVb * va_set1(pp->V0), z0);
+        T2_dvt0w = va_set1(pp->dvt0w * pp->V0) * T5;
+        dT2_dvt0w_dVb = va_set1(pp->dvt0w * pp->V0) * dT5_dVb;
     }
 
     /* DIBL shift */
@@ -1316,9 +1575,12 @@ bsim4_apple_p1_vth_mob(
     {
         vad T3 = va_set1(pp->eta0) + va_set1(pp->etab) * Vbseff;
         vam m_lt = va_lt(T3, va_set1(1.0e-4));
-        vad T9 = one / (va_set1(3.0) - va_set1(2.0e4) * T3);
-        T3 = va_sel(m_lt, (va_set1(2.0e-4) - T3) * T9, T3);
-        T4_dibl = va_sel(m_lt, T9 * T9, one);
+        T4_dibl = one;
+        if (__builtin_expect(va_any(m_lt), 0)) {
+            vad T9 = one / (va_set1(3.0) - va_set1(2.0e4) * T3);
+            T3 = va_sel(m_lt, (va_set1(2.0e-4) - T3) * T9, T3);
+            T4_dibl = va_sel(m_lt, T9 * T9, one);
+        }
         dDIBL_Sft_dVd = T3 * va_set1(pp->theta0vb0);
         DIBL_Sft = dDIBL_Sft_dVd * Vds;
     }
@@ -1335,18 +1597,23 @@ bsim4_apple_p1_vth_mob(
     /* Subthreshold swing n */
     vad n, dn_dVb, dn_dVd;
     {
-        vad tmp1 = epssi / Xdep;
+        vad tmp1 = epssi * invXdep;
         vad tmp2 = va_set1(pp->nfactor) * tmp1;
         vad tmp3 = va_set1(pp->cdsc) + va_set1(pp->cdscb) * Vbseff + va_set1(pp->cdscd) * Vds;
         vad tmp4 = (tmp2 + tmp3 * Theta0 + va_set1(pp->cit)) * va_set1(pp->invCoxe);
-        vad base_dVb = (-tmp2 / Xdep * dXdep_dVb + tmp3 * dTheta0_dVb + va_set1(pp->cdscb) * Theta0) * va_set1(pp->invCoxe);
+        vad base_dVb = (-tmp2 * invXdep * dXdep_dVb + tmp3 * dTheta0_dVb + va_set1(pp->cdscb) * Theta0) * va_set1(pp->invCoxe);
         vad base_dVd = va_set1(pp->cdscd) * Theta0 * va_set1(pp->invCoxe);
         vam m_ge = va_ge(tmp4, va_set1(-0.5));
-        vad T0 = one / (va_set1(3.0) + va_set1(8.0) * tmp4);
-        vad T0sq = T0 * T0;
-        n = va_sel(m_ge, one + tmp4, (one + va_set1(3.0) * tmp4) * T0);
-        dn_dVb = va_sel(m_ge, base_dVb, base_dVb * T0sq);
-        dn_dVd = va_sel(m_ge, base_dVd, base_dVd * T0sq);
+        n = one + tmp4;
+        dn_dVb = base_dVb;
+        dn_dVd = base_dVd;
+        if (__builtin_expect(!va_all(m_ge), 0)) {
+            vad T0 = one / (va_set1(3.0) + va_set1(8.0) * tmp4);
+            vad T0sq = T0 * T0;
+            n = va_sel(m_ge, n, (one + va_set1(3.0) * tmp4) * T0);
+            dn_dVb = va_sel(m_ge, dn_dVb, base_dVb * T0sq);
+            dn_dVd = va_sel(m_ge, dn_dVd, base_dVd * T0sq);
+        }
     }
 
     /* Pocket implant Vth correction (dvtp0 > 0) */
@@ -1374,9 +1641,13 @@ bsim4_apple_p1_vth_mob(
     /* ===================================================================== */
     /* 4. Poly Depletion & Vgsteff                                           */
     /* ===================================================================== */
-    vad vgs_eff, dvgs_eff_dvg, vgd_eff, dvgd_eff_dvg;
-    va_poly_depletion(va_set1(pp->vfb_plus_phi), va_set1(pp->polyT1), (pp->f_ngate_valid ? va_mask_all() : va_mask_zero()), vgs, &vgs_eff, &dvgs_eff_dvg);
-    va_poly_depletion(va_set1(pp->vfb_plus_phi), va_set1(pp->polyT1), (pp->f_ngate_valid ? va_mask_all() : va_mask_zero()), vgd, &vgd_eff, &dvgd_eff_dvg);
+    vad vgs_eff = vgs, dvgs_eff_dvg = one, vgd_eff = vgd, dvgd_eff_dvg = one;
+    if (pp->f_ngate_valid) {
+        if (va_any(m_fwd) || pp->f_gidl_en)
+            va_poly_depletion(va_set1(pp->vfb_plus_phi), va_set1(pp->polyT1), va_mask_all(), vgs, &vgs_eff, &dvgs_eff_dvg);
+        if (!va_all(m_fwd) || pp->f_gisl_en)
+            va_poly_depletion(va_set1(pp->vfb_plus_phi), va_set1(pp->polyT1), va_mask_all(), vgd, &vgd_eff, &dvgd_eff_dvg);
+    }
     vad Vgs_eff = va_sel(m_fwd, vgs_eff, vgd_eff);
     vad dVgs_eff_dVg = va_sel(m_fwd, dvgs_eff_dvg, dvgd_eff_dvg);
 
@@ -1384,9 +1655,11 @@ bsim4_apple_p1_vth_mob(
 
     vad Vgsteff, dVgsteff_dVg, dVgsteff_dVd, dVgsteff_dVb;
     {
-        vad T0 = n * va_set1(pp->vtm);
+        vad inv_vtm = va_set1(1.0 / pp->vtm);
+        vad inv_n = one / n;
+        vad invT0 = inv_n * inv_vtm;
         vad T1 = va_set1(pp->mstar) * Vgst;
-        vad T2 = T1 / T0;
+        vad T2 = T1 * invT0;
         vam m_hi = va_gt(T2, exp_th);
         vam m_lo = va_lt(T2, nexp_th);
         vam m_mid = (~m_hi) & (~m_lo);
@@ -1396,7 +1669,7 @@ bsim4_apple_p1_vth_mob(
         vad dT10d_hi = -dVth_dVd * va_set1(pp->mstar);
         vad dT10b_hi = -dVth_dVb * va_set1(pp->mstar);
 
-        vad t10_base = va_set1(pp->vtm) * va_set1(B4V_LOG1P_MIN_EXP);
+        vad t10_base = va_set1(pp->vtm * B4V_LOG1P_MIN_EXP);
         vad T10_lo = t10_base * n;
         vad dT10d_lo = t10_base * dn_dVd;
         vad dT10b_lo = t10_base * dn_dVb;
@@ -1409,7 +1682,6 @@ bsim4_apple_p1_vth_mob(
             vad ex = va_exp_clamped(T2, -B4V_EXP_THRESHOLD, B4V_EXP_THRESHOLD);
             vad T3 = va_set1(pp->vtm) * va_log_pos(one + ex);
             vad dg0 = va_set1(pp->mstar) * ex / (one + ex);
-            vad inv_n = one / n;
             T10   = va_sel(m_mid, n * T3, T10);
             dT10b = va_sel(m_mid, T3 * dn_dVb - dg0 * (dVth_dVb + Vgst * dn_dVb * inv_n), dT10b);
             dT10d = va_sel(m_mid, T3 * dn_dVd - dg0 * (dVth_dVd + Vgst * dn_dVd * inv_n), dT10d);
@@ -1417,7 +1689,7 @@ bsim4_apple_p1_vth_mob(
         }
 
         vad T1b = va_set1(pp->voffcbn) - (one - va_set1(pp->mstar)) * Vgst;
-        vad T2b = T1b / T0;
+        vad T2b = T1b * invT0;
         vam m2_lo = va_lt(T2b, nexp_th);
         vam m2_hi = va_gt(T2b, exp_th);
         vam m2_mid = (~m2_lo) & (~m2_hi);
@@ -1430,8 +1702,8 @@ bsim4_apple_p1_vth_mob(
         if (va_any(m2_mid)) {
             vad ex = va_exp_clamped(T2b, -B4V_EXP_THRESHOLD, B4V_EXP_THRESHOLD);
             vad T4 = va_set1(pp->coxe_ov_cdep0) * ex;
-            vad T5 = T1b * T4 / T0;
-            vad dg0 = va_set1(pp->coxe_ov_cdep0) * (va_set1(pp->mstar) - one) * ex / va_set1(pp->vtm);
+            vad T5 = T1b * T4 * invT0;
+            vad dg0 = va_set1(pp->coxe_ov_cdep0 * (pp->mstar - 1.0) / pp->vtm) * ex;
             T9   = va_sel(m2_mid, va_set1(pp->mstar) + n * T4, T9);
             dT9b = va_sel(m2_mid, T4 * dn_dVb - dg0 * dVth_dVb - T5 * dn_dVb, dT9b);
             dT9d = va_sel(m2_mid, T4 * dn_dVd - dg0 * dVth_dVd - T5 * dn_dVd, dT9d);
@@ -1481,16 +1753,16 @@ bsim4_apple_p1_vth_mob(
 
     vad Abulk0, dAbulk0_dVb, Abulk, dAbulk_dVg, dAbulk_dVb;
     {
-        vad T9 = half * va_set1(pp->k1ox) * va_set1(pp->lpebFactor) / sqrtPhis;
-        vad T1 = T9 + va_set1(pp->k2ox) - va_set1(pp->k3b) * va_set1(pp->vthNarrowW);
-        vad dT1_dVb = -T9 / sqrtPhis * dsqrtPhis_dVb;
+        vad T9 = va_set1(0.5 * pp->k1ox * pp->lpebFactor) * invSqrtPhis;
+        vad T1 = T9 + va_set1(pp->k2ox - pp->k3b * pp->vthNarrowW);
+        vad dT1_dVb = -T9 * invSqrtPhis * dsqrtPhis_dVb;
 
         vad T9x = va_sqrt(va_set1(pp->xj) * Xdep);
-        vad tmp1 = va_set1(pp->leff) + two * T9x;
-        vad T5 = va_set1(pp->leff) / tmp1;
+        vad inv_tmp1 = one / (va_set1(pp->leff) + two * T9x);
+        vad T5 = va_set1(pp->leff) * inv_tmp1;
         vad tmp2 = va_set1(pp->a0) * T5;
         vad T2 = tmp2 + va_set1(pp->b0_ov_wb1);
-        vad dT2_dVb = -T9x / (tmp1 * Xdep) * dXdep_dVb;
+        vad dT2_dVb = -T9x * inv_tmp1 * invXdep * dXdep_dVb;
         vad T7 = T5 * T5 * T5;
 
         Abulk0 = one + T1 * T2;
@@ -1502,13 +1774,13 @@ bsim4_apple_p1_vth_mob(
         dAbulk_dVb = dAbulk0_dVb - T8 * Vgsteff * (dT1_dVb + va_set1(3.0) * T1 * dT2_dVb);
 
         vam m_a0 = va_lt(Abulk0, va_set1(0.1));
-        if (va_any(m_a0)) {
+        if (__builtin_expect(va_any(m_a0), 0)) {
             vad Ta = one / (va_set1(3.0) - va_set1(20.0) * Abulk0);
             Abulk0 = va_sel(m_a0, (va_set1(0.2) - Abulk0) * Ta, Abulk0);
             dAbulk0_dVb = va_sel(m_a0, dAbulk0_dVb * Ta * Ta, dAbulk0_dVb);
         }
         vam m_ab = va_lt(Abulk, va_set1(0.1));
-        if (va_any(m_ab)) {
+        if (__builtin_expect(va_any(m_ab), 0)) {
             vad Ta = one / (va_set1(3.0) - va_set1(20.0) * Abulk);
             vad Tasq = Ta * Ta;
             Abulk = va_sel(m_ab, (va_set1(0.2) - Abulk) * Ta, Abulk);
@@ -1518,10 +1790,13 @@ bsim4_apple_p1_vth_mob(
 
         vad Tk = va_set1(pp->keta) * Vbseff;
         vam m_k = va_ge(Tk, va_set1(-0.9));
-        vad T0k = one / (one + Tk);
-        vad T1k = one / (va_set1(0.8) + Tk);
-        vad T0 = va_sel(m_k, T0k, (va_set1(17.0) + va_set1(20.0) * Tk) * T1k);
-        vad dT0_dVb = va_sel(m_k, -va_set1(pp->keta) * T0k * T0k, -va_set1(pp->keta) * T1k * T1k);
+        vad T0 = one / (one + Tk);
+        vad dT0_dVb = -va_set1(pp->keta) * T0 * T0;
+        if (__builtin_expect(!va_all(m_k), 0)) {
+            vad T1k = one / (va_set1(0.8) + Tk);
+            T0 = va_sel(m_k, T0, (va_set1(17.0) + va_set1(20.0) * Tk) * T1k);
+            dT0_dVb = va_sel(m_k, dT0_dVb, -va_set1(pp->keta) * T1k * T1k);
+        }
         dAbulk_dVg = dAbulk_dVg * T0;
         dAbulk_dVb = dAbulk_dVb * T0 + Abulk * dT0_dVb;
         dAbulk0_dVb = dAbulk0_dVb * T0 + Abulk0 * dT0_dVb;
@@ -1532,7 +1807,7 @@ bsim4_apple_p1_vth_mob(
     /* ===================================================================== */
     /* 6. Mobility (mobMod == 0), EsatL, Vdsat, Vdseff                       */
     /* ===================================================================== */
-    vad ueff, dueff_dVg, dueff_dVd, dueff_dVb;
+    vad ueff, inv_ueff, dueff_dVg, dueff_dVd, dueff_dVb;
     {
         vad T0 = Vgsteff + Vth + Vth;
         vad T2 = va_set1(pp->ua) + va_set1(pp->uc) * Vbseff;
@@ -1568,27 +1843,31 @@ bsim4_apple_p1_vth_mob(
         }
 
         vam m_den = va_ge(T5, va_set1(-0.8));
-        vad T9 = one / (va_set1(7.0) + va_set1(10.0) * T5);
-        vad Denomi = va_sel(m_den, one + T5, (va_set1(0.6) + T5) * T9);
-        vad T9sq = T9 * T9;
-        dDen_dVg = va_sel(m_den, dDen_dVg, dDen_dVg * T9sq);
-        dDen_dVd = va_sel(m_den, dDen_dVd, dDen_dVd * T9sq);
-        dDen_dVb = va_sel(m_den, dDen_dVb, dDen_dVb * T9sq);
+        vad Denomi = one + T5;
+        if (__builtin_expect(!va_all(m_den), 0)) {
+            vad T9 = one / (va_set1(7.0) + va_set1(10.0) * T5);
+            vad T9sq = T9 * T9;
+            Denomi = va_sel(m_den, Denomi, (va_set1(0.6) + T5) * T9);
+            dDen_dVg = va_sel(m_den, dDen_dVg, dDen_dVg * T9sq);
+            dDen_dVd = va_sel(m_den, dDen_dVd, dDen_dVd * T9sq);
+            dDen_dVb = va_sel(m_den, dDen_dVb, dDen_dVb * T9sq);
+        }
 
         vad invDen = one / Denomi;
         ueff = va_set1(pp->u0temp) * invDen;
+        inv_ueff = Denomi * va_set1(1.0 / pp->u0temp);
         vad m_u_inv = -ueff * invDen;
         dueff_dVg = m_u_inv * dDen_dVg;
         dueff_dVd = m_u_inv * dDen_dVd;
         dueff_dVb = m_u_inv * dDen_dVb;
     }
 
-    vad WVCox = Weff * va_set1(pp->vsattemp) * va_set1(pp->coxe);
+    vad WVCox = Weff * va_set1(pp->vsattemp * pp->coxe);
     vad WVCoxRds = WVCox * Rds;
 
-    vad Esat = two * va_set1(pp->vsattemp) / ueff;
+    vad Esat = va_set1(2.0 * pp->vsattemp) * inv_ueff;
     vad EsatL = Esat * va_set1(pp->leff);
-    vad T0_es = -EsatL / ueff;
+    vad T0_es = -EsatL * inv_ueff;
     vad dEsatL_dVg = T0_es * dueff_dVg;
     vad dEsatL_dVd = T0_es * dueff_dVd;
     vad dEsatL_dVb = T0_es * dueff_dVb;
@@ -1646,7 +1925,7 @@ bsim4_apple_p1_vth_mob(
             vad T6 = Vgst2Vtm * WVCoxRds;
             vad T0 = two * Abulk * (T9 - one + invLam);
             vad dT0_dVg = two * (T8 * tmp2_rw - Abulk * tmp1_lam + (two * T9 + invLamM1) * dAbulk_dVg);
-            vad dT0_dVb = two * (T8 * (two / Abulk * dAbulk_dVb + tmp3_rw) + invLamM1 * dAbulk_dVb);
+            vad dT0_dVb = two * (two * T9 * dAbulk_dVb + T8 * tmp3_rw + invLamM1 * dAbulk_dVb);
             vad T1 = Vgst2Vtm * twoInvLamM1 + Abulk * EsatL + va_set1(3.0) * T7;
             vad dT1_dVg = twoInvLamM1 - two * Vgst2Vtm * tmp1_lam
                         + Abulk * dEsatL_dVg + EsatL * dAbulk_dVg
@@ -1699,24 +1978,21 @@ bsim4_apple_p1_vth_mob(
         vad dT2_dVb = T0 * dT1_dVb + T3 * dVdsat_dVb;
 
         vam m_ge = va_ge(T1, z0);
-        vad ve_p = Vdsat - half * (T1 + T2);
-        vad dg_p = dVdsat_dVg - half * (dT1_dVg + dT2_dVg);
-        vad dd_p = dVdsat_dVd - half * (dT1_dVd + dT2_dVd);
-        vad db_p = dVdsat_dVb - half * (dT1_dVb + dT2_dVb);
+        Vdseff      = Vdsat - half * (T1 + T2);
+        dVdseff_dVg = dVdsat_dVg - half * (dT1_dVg + dT2_dVg);
+        dVdseff_dVd = dVdsat_dVd - half * (dT1_dVd + dT2_dVd);
+        dVdseff_dVb = dVdsat_dVb - half * (dT1_dVb + dT2_dVb);
 
-        vad inv_diff = one / (T2 - T1);
-        vad T4 = T9 * inv_diff;
-        vad T5 = one - T4;
-        vad T6 = Vdsat * T4 * inv_diff;
-        vad ve_n = Vdsat * T5;
-        vad dg_n = dVdsat_dVg * T5 + T6 * (dT2_dVg - dT1_dVg);
-        vad dd_n = dVdsat_dVd * T5 + T6 * (dT2_dVd - dT1_dVd);
-        vad db_n = dVdsat_dVb * T5 + T6 * (dT2_dVb - dT1_dVb);
-
-        Vdseff      = va_sel(m_ge, ve_p, ve_n);
-        dVdseff_dVg = va_sel(m_ge, dg_p, dg_n);
-        dVdseff_dVd = va_sel(m_ge, dd_p, dd_n);
-        dVdseff_dVb = va_sel(m_ge, db_p, db_n);
+        if (__builtin_expect(!va_all(m_ge), 0)) {
+            vad inv_diff = one / (T2 - T1);
+            vad T4 = T9 * inv_diff;
+            vad T5 = one - T4;
+            vad T6 = Vdsat * T4 * inv_diff;
+            Vdseff      = va_sel(m_ge, Vdseff, Vdsat * T5);
+            dVdseff_dVg = va_sel(m_ge, dVdseff_dVg, dVdsat_dVg * T5 + T6 * (dT2_dVg - dT1_dVg));
+            dVdseff_dVd = va_sel(m_ge, dVdseff_dVd, dVdsat_dVd * T5 + T6 * (dT2_dVd - dT1_dVd));
+            dVdseff_dVb = va_sel(m_ge, dVdseff_dVb, dVdsat_dVb * T5 + T6 * (dT2_dVb - dT1_dVb));
+        }
 
         vam m_vds0 = va_eq(Vds, z0);
         Vdseff      = va_sel(m_vds0, z0, Vdseff);
@@ -1917,9 +2193,10 @@ bsim4_apple_p2_ids_diode(
 
     /* 7. Vasat, Idl, CLM, DIBL, DITS, SCBE, Isub, Ids, Fsevl                */
     /* ===================================================================== */
+    const vad invVgst2Vtm = one / Vgst2Vtm;
+    const vad invEsatL = one / EsatL;
     vad Vasat, dVasat_dVg, dVasat_dVb, dVasat_dVd;
     {
-        vad invVgst2Vtm = one / Vgst2Vtm;
         vad tmp4 = one - half * Abulk * Vdsat * invVgst2Vtm;
         vad T9 = WVCoxRds * Vgsteff;
         vad T8 = T9 * invVgst2Vtm;
@@ -1960,7 +2237,6 @@ bsim4_apple_p2_ids_diode(
         vad dbeta_dVd = CoxeffWovL * dueff_dVd;
         vad dbeta_dVb = CoxeffWovL * dueff_dVb + T3 * Coxeff * dWeff_dVb;
 
-        vad invVgst2Vtm = one / Vgst2Vtm;
         vad T0a = one - half * Vdseff * Abulk * invVgst2Vtm;
         vad dT0a_dVg = -half * (Abulk * dVdseff_dVg - Abulk * Vdseff * invVgst2Vtm + Vdseff * dAbulk_dVg) * invVgst2Vtm;
         vad dT0a_dVd = -half * Abulk * dVdseff_dVd * invVgst2Vtm;
@@ -1971,7 +2247,6 @@ bsim4_apple_p2_ids_diode(
         vad dfgche1_dVd = Vgsteff * dT0a_dVd;
         vad dfgche1_dVb = Vgsteff * dT0a_dVb;
 
-        vad invEsatL = one / EsatL;
         vad T9 = Vdseff * invEsatL;
         vad fgche2 = one + T9;
         vad invFg2 = one / fgche2;
@@ -1997,23 +2272,25 @@ bsim4_apple_p2_ids_diode(
     /* FP (pocket degradation) */
     vad FP = one, dFP_dVg = z0;
     if (pp->f_fprout) {
-        vad T9 = va_set1(pp->fprout) * va_set1(pp->sqrtLeff) / Vgst2Vtm;
+        vad T9 = va_set1(pp->fprout * pp->sqrtLeff) * invVgst2Vtm;
         vad fp = one / (one + T9);
-        FP = va_sel((pp->f_fprout ? va_mask_all() : va_mask_zero()), fp, one);
-        dFP_dVg = va_sel((pp->f_fprout ? va_mask_all() : va_mask_zero()), fp * fp * T9 / Vgst2Vtm, z0);
+        FP = fp;
+        dFP_dVg = fp * fp * T9 * invVgst2Vtm;
     }
 
     /* PvagTerm */
-    vad PvagTerm, dPvagTerm_dVg, dPvagTerm_dVb, dPvagTerm_dVd;
-    {
-        vad invEsatL = one / EsatL;
+    vad PvagTerm = one, dPvagTerm_dVg = z0, dPvagTerm_dVb = z0, dPvagTerm_dVd = z0;
+    if (pp->pvag != 0.0) {
         vad T8 = va_set1(pp->pvag) * invEsatL;
         vad T9 = T8 * Vgsteff;
         vam m_gt = va_gt(T9, va_set1(-0.9));
-        vad T4 = one / (va_set1(17.0) + va_set1(20.0) * T9);
-        vad T4sq = T4 * T4;
-        vad scale_d = va_sel(m_gt, one, T4sq);
-        PvagTerm = va_sel(m_gt, one + T9, (va_set1(0.8) + T9) * T4);
+        PvagTerm = one + T9;
+        vad scale_d = one;
+        if (__builtin_expect(!va_all(m_gt), 0)) {
+            vad T4 = one / (va_set1(17.0) + va_set1(20.0) * T9);
+            PvagTerm = va_sel(m_gt, PvagTerm, (va_set1(0.8) + T9) * T4);
+            scale_d = va_sel(m_gt, one, T4 * T4);
+        }
         dPvagTerm_dVg = T8 * (one - Vgsteff * dEsatL_dVg * invEsatL) * scale_d;
         vad f_bd = -T9 * invEsatL * scale_d;
         dPvagTerm_dVb = f_bd * dEsatL_dVb;
@@ -2023,24 +2300,32 @@ bsim4_apple_p2_ids_diode(
     /* VACLM & Cclm */
     vad Cclm = max_exp, dCclm_dVg = z0, dCclm_dVb = z0, dCclm_dVd = z0;
     vad VACLM = max_exp, dVACLM_dVg = z0, dVACLM_dVb = z0, dVACLM_dVd = z0;
-    {
-        vam m_clm = (pp->f_pclm ? va_mask_all() : va_mask_zero()) & va_gt(diffVds, va_set1(1.0e-10));
+    if (pp->f_pclm) {
+        vam m_clm = va_gt(diffVds, va_set1(1.0e-10));
         if (va_any(m_clm)) {
             vad T0 = one + Rds * Idl;
             vad dT0_dVg = dRds_dVg * Idl + Rds * dIdl_dVg;
             vad dT0_dVd = Rds * dIdl_dVd;
             vad dT0_dVb = dRds_dVb * Idl + Rds * dIdl_dVb;
-            vad invEsat = one / Esat;
+            vad invEsat = (pp->f_lambda && !pp->is_v6) ? (one / Esat) : (va_set1(pp->leff) * invEsatL);
             vad T2 = Vdsat * invEsat;
             vad T1 = va_set1(pp->leff) + T2;
             vad dT1_dVg = (dVdsat_dVg - T2 * dEsatL_dVg * va_set1(pp->invLeff)) * invEsat;
             vad dT1_dVd = (dVdsat_dVd - T2 * dEsatL_dVd * va_set1(pp->invLeff)) * invEsat;
             vad dT1_dVb = (dVdsat_dVb - T2 * dEsatL_dVb * va_set1(pp->invLeff)) * invEsat;
             vad cc = FP * PvagTerm * T0 * T1 * va_set1(pp->inv_pclm_litl);
-            vad invPv = one / PvagTerm, invT0 = one / T0, invT1 = one / T1;
-            vad dcc_g = cc * (dFP_dVg / FP + dPvagTerm_dVg * invPv + dT0_dVg * invT0 + dT1_dVg * invT1);
-            vad dcc_b = cc * (dPvagTerm_dVb * invPv + dT0_dVb * invT0 + dT1_dVb * invT1);
-            vad dcc_d = cc * (dPvagTerm_dVd * invPv + dT0_dVd * invT0 + dT1_dVd * invT1);
+            vad invT0 = one / T0, invT1 = one / T1;
+            vad d_fp_g = pp->f_fprout ? (dFP_dVg / FP) : z0;
+            vad d_pv_g = z0, d_pv_b = z0, d_pv_d = z0;
+            if (pp->pvag != 0.0) {
+                vad invPv = one / PvagTerm;
+                d_pv_g = dPvagTerm_dVg * invPv;
+                d_pv_b = dPvagTerm_dVb * invPv;
+                d_pv_d = dPvagTerm_dVd * invPv;
+            }
+            vad dcc_g = cc * (d_fp_g + d_pv_g + dT0_dVg * invT0 + dT1_dVg * invT1);
+            vad dcc_b = cc * (d_pv_b + dT0_dVb * invT0 + dT1_dVb * invT1);
+            vad dcc_d = cc * (d_pv_d + dT0_dVd * invT0 + dT1_dVd * invT1);
             Cclm = va_sel(m_clm, cc, max_exp);
             dCclm_dVg = va_sel(m_clm, dcc_g, z0);
             dCclm_dVb = va_sel(m_clm, dcc_b, z0);
@@ -2071,29 +2356,38 @@ bsim4_apple_p2_ids_diode(
         vad dva_b = (-dT0_dVb * invT1 + T0 * dT1_dVb * invT1sq) * va_set1(pp->inv_thetaRout);
         vad dva_d = (-dT0_dVd * invT1 + T0 * dT1_dVd * invT1sq) * va_set1(pp->inv_thetaRout);
 
-        vad T7 = va_set1(pp->pdiblb) * Vbseff;
-        vam m_ge = va_ge(T7, va_set1(-0.9));
-        vad T3_p = one / (one + T7);
-        vad T4_n = one / (va_set1(0.8) + T7);
-        vad T3_n = (va_set1(17.0) + va_set1(20.0) * T7) * T4_n;
-        vad T3 = va_sel(m_ge, T3_p, T3_n);
-        vad va_p = va * T3_p;
-        vad dvab_p = (dva_b - va_p * va_set1(pp->pdiblb)) * T3_p;
-        vad dvab_n = dva_b * T3_n - va * va_set1(pp->pdiblb) * T4_n * T4_n;
-        va = va * T3;
-        dva_g = dva_g * T3;
-        dva_d = dva_d * T3;
-        dva_b = va_sel(m_ge, dvab_p, dvab_n);
+        if (pp->pdiblb != 0.0) {
+            vad T7 = va_set1(pp->pdiblb) * Vbseff;
+            vam m_ge = va_ge(T7, va_set1(-0.9));
+            vad T3_p = one / (one + T7);
+            vad va_p = va * T3_p;
+            vad dvab_p = (dva_b - va_p * va_set1(pp->pdiblb)) * T3_p;
+            vad T3 = T3_p;
+            vad dvab = dvab_p;
+            if (__builtin_expect(!va_all(m_ge), 0)) {
+                vad T4_n = one / (va_set1(0.8) + T7);
+                vad T3_n = (va_set1(17.0) + va_set1(20.0) * T7) * T4_n;
+                vad dvab_n = dva_b * T3_n - va * va_set1(pp->pdiblb) * T4_n * T4_n;
+                T3 = va_sel(m_ge, T3_p, T3_n);
+                dvab = va_sel(m_ge, dvab_p, dvab_n);
+            }
+            va = va * T3;
+            dva_g = dva_g * T3;
+            dva_d = dva_d * T3;
+            dva_b = dvab;
+        }
 
-        dva_g = dva_g * PvagTerm + va * dPvagTerm_dVg;
-        dva_b = dva_b * PvagTerm + va * dPvagTerm_dVb;
-        dva_d = dva_d * PvagTerm + va * dPvagTerm_dVd;
-        va = va * PvagTerm;
+        if (pp->pvag != 0.0) {
+            dva_g = dva_g * PvagTerm + va * dPvagTerm_dVg;
+            dva_b = dva_b * PvagTerm + va * dPvagTerm_dVb;
+            dva_d = dva_d * PvagTerm + va * dPvagTerm_dVd;
+            va = va * PvagTerm;
+        }
 
-        VADIBL      = va_sel((pp->f_thetaRout ? va_mask_all() : va_mask_zero()), va, max_exp);
-        dVADIBL_dVg = va_sel((pp->f_thetaRout ? va_mask_all() : va_mask_zero()), dva_g, z0);
-        dVADIBL_dVb = va_sel((pp->f_thetaRout ? va_mask_all() : va_mask_zero()), dva_b, z0);
-        dVADIBL_dVd = va_sel((pp->f_thetaRout ? va_mask_all() : va_mask_zero()), dva_d, z0);
+        VADIBL      = va;
+        dVADIBL_dVg = dva_g;
+        dVADIBL_dVb = dva_b;
+        dVADIBL_dVd = dva_d;
     }
 
     vad Va = Vasat + VACLM;
@@ -2461,11 +2755,15 @@ bsim4_apple_p2_ids_diode(
         vad Ggisld = -ggisl_sum;
         vad id_f = cdrain + Isub - cbd + Igidl;
         vad id_r = cdrain + cbd - Igidl;
-        B4A_SCATTER(cpts, Idtot, va_sel(m_fwd, id_f, id_r));
+        vad id_tot_v = va_sel(m_fwd, id_f, id_r);
+        vad ib_tot_v = cbs + cbd - Igidl - Igisl - Isub;
+        B4A_SCATTER(cpts, Idtot, id_tot_v);
+        B4A_SCATTER(l2pts, base_Idtot, id_tot_v);
         B4A_SCATTER(cpts, cd_g,  va_sel(m_fwd, Gm + Gbg + Ggidlg, Gm - Ggidlg));
         B4A_SCATTER(cpts, cd_b,  va_sel(m_fwd, Gmb + Gbb + Ggidlb - gbd, gbd + Gmb - Ggidlb));
         B4A_SCATTER(cpts, cd_d,  va_sel(m_fwd, Gds + Gbd + Ggidld + gbd, -(gbd + Gmb + Gm + Gds + Ggidls)));
-        B4A_SCATTER(cpts, Ibtot, cbs + cbd - Igidl - Igisl - Isub);
+        B4A_SCATTER(cpts, Ibtot, ib_tot_v);
+        B4A_SCATTER(l2pts, base_Ibtot, ib_tot_v);
         B4A_SCATTER(cpts, cb_g,  -(Gbg + Ggidlg + Ggislg));
         B4A_SCATTER(cpts, cb_b,  gbd + gbs - (Gbb + Ggidlb + Ggislb));
         vad cbd_f = -gbd - (Gbd + Ggidld) + Ggislg + Ggislb + Ggisls;
@@ -2568,14 +2866,14 @@ bsim4_apple_p3_cv_jct(
         vad dnoff_dVd = va_set1(pp->noff) * dn_dVd;
         vad dnoff_dVb = va_set1(pp->noff) * dn_dVb;
         vad T0 = va_set1(pp->vtm) * noff;
+        vad inv_noff = one / noff;
         vad dVg_off = Vgst - va_set1(pp->voffcv);
-        vad VgstNVt = dVg_off / T0;
+        vad VgstNVt = dVg_off * inv_noff * va_set1(1.0 / pp->vtm);
         vam m_hi = va_gt(VgstNVt, exp_th);
         vam m_lo = va_lt(VgstNVt, nexp_th);
         vam m_mid = (~m_hi) & (~m_lo);
 
         vad vg_lo = T0 * va_set1(B4V_LOG1P_MIN_EXP);
-        vad inv_noff = one / noff;
         vad ratio_lo = vg_lo * inv_noff;
         VgsteffCV = va_sel(m_hi, dVg_off, vg_lo);
         dVgCV_dVg = va_sel(m_hi, dVgs_eff_dVg, z0);
@@ -2627,38 +2925,41 @@ bsim4_apple_p3_cv_jct(
         dTcen_dVg = dTcen_dVg * T1l;
         dTcen_dVb = dTcen_dVb * T1l;
 
-        vad Ccen = epssi / Tcen;
-        vad T2c = va_set1(pp->coxp) / (va_set1(pp->coxp) + Ccen);
-        vad Coxeff = T2c * Ccen;
-        vad dCox_base = T2c * T2c * (-Ccen / Tcen);
+        vad Coxeff = va_set1(B4V_EPSSI * pp->coxp) / (epssi + va_set1(pp->coxp) * Tcen);
+        vad dCox_base = -Coxeff * Coxeff * va_set1(1.0 / B4V_EPSSI);
         vad dCoxeff_dVg = dCox_base * dTcen_dVg;
         vad dCoxeff_dVb = dCox_base * dTcen_dVb;
-        vad CoxWLcen = va_set1(pp->CoxWL_ov_coxe) * Coxeff;
+        vad CoxWL_c = va_set1(pp->CoxWL_ov_coxe);
+        vad CoxWLcen = CoxWL_c * Coxeff;
 
-        vad Qac0 = CoxWLcen * (Vfbeff - va_set1(pp->vfbzb));
-        vad QovCox_ac = Qac0 / Coxeff;
+        vad QovCox_ac = CoxWL_c * (Vfbeff - va_set1(pp->vfbzb));
+        vad Qac0 = QovCox_ac * Coxeff;
         vad dQac0_dVg = CoxWLcen * dVfbeff_dVg + QovCox_ac * dCoxeff_dVg;
         vad dQac0_dVb = CoxWLcen * dVfbeff_dVb + QovCox_ac * dCoxeff_dVb;
 
-        vad T0s = half * va_set1(pp->k1ox);
-        vad T3s = Vgs_eff - Vfbeff - VbseffCV - VgsteffCV;
-        vam m_t3neg = va_lt(T3s, z0);
-        vad T1_pos = va_sqrt(va_max(T0s * T0s + T3s, va_set1(1.0e-300)));
-        vad T1_neg = T0s + T3s / va_sel((pp->f_k1ox_zero ? va_mask_all() : va_mask_zero()), one, va_set1(pp->k1ox));
-        vad T1s = va_sel((pp->f_k1ox_zero ? va_mask_all() : va_mask_zero()), z0, va_sel(m_t3neg, T1_neg, T1_pos));
-        vad T2s = va_sel((pp->f_k1ox_zero ? va_mask_all() : va_mask_zero()), z0, va_sel(m_t3neg, CoxWLcen, CoxWLcen * T0s / T1_pos));
-        vad Qsub0 = CoxWLcen * va_set1(pp->k1ox) * (T1s - T0s);
-        vad QovCox_sub = Qsub0 / Coxeff;
-        vad dQsub0_dVg = T2s * (dVgs_eff_dVg - dVfbeff_dVg - dVgCV_dVg) + QovCox_sub * dCoxeff_dVg;
-        vad dQsub0_dVd = -T2s * dVgCV_dVd;
-        vad dQsub0_dVb = -T2s * (dVfbeff_dVb + one + dVgCV_dVb) + QovCox_sub * dCoxeff_dVb;
+        vad Qsub0 = z0, dQsub0_dVg = z0, dQsub0_dVd = z0, dQsub0_dVb = z0;
+        if (!pp->f_k1ox_zero) {
+            vad T0s = va_set1(0.5 * pp->k1ox);
+            vad T3s = Vgs_eff - Vfbeff - VbseffCV - VgsteffCV;
+            vam m_t3neg = va_lt(T3s, z0);
+            vad T1_pos = va_sqrt(va_max(T0s * T0s + T3s, va_set1(1.0e-300)));
+            vad T1_neg = T0s + T3s * va_set1(1.0 / pp->k1ox);
+            vad T1s = va_sel(m_t3neg, T1_neg, T1_pos);
+            vad T2s = va_sel(m_t3neg, CoxWLcen, CoxWLcen * T0s / T1_pos);
+            vad QovCox_sub = CoxWL_c * va_set1(pp->k1ox) * (T1s - T0s);
+            Qsub0 = QovCox_sub * Coxeff;
+            dQsub0_dVg = T2s * (dVgs_eff_dVg - dVfbeff_dVg - dVgCV_dVg) + QovCox_sub * dCoxeff_dVg;
+            dQsub0_dVd = -T2s * dVgCV_dVd;
+            dQsub0_dVb = -T2s * (dVfbeff_dVb + one + dVgCV_dVb) + QovCox_sub * dCoxeff_dVb;
+        }
 
         /* DeltaPhi & VgDP */
-        vad Den_dp = va_sel((pp->f_k1ox_le0 ? va_mask_all() : va_mask_zero()), va_set1(0.25) * va_set1(pp->moin) * va_set1(pp->vtm),
-                            va_set1(pp->moin) * va_set1(pp->vtm) * va_set1(pp->k1ox) * va_set1(pp->k1ox));
-        vad T0_dp = va_sel((pp->f_k1ox_le0 ? va_mask_all() : va_mask_zero()), half * va_set1(pp->sqrtPhi), va_set1(pp->k1ox) * va_set1(pp->sqrtPhi));
+        double Den_dp_s = pp->f_k1ox_le0 ? (0.25 * pp->moin * pp->vtm)
+                                         : (pp->moin * pp->vtm * pp->k1ox * pp->k1ox);
+        vad Den_dp = va_set1(Den_dp_s);
+        vad T0_dp = va_set1(pp->f_k1ox_le0 ? (0.5 * pp->sqrtPhi) : (pp->k1ox * pp->sqrtPhi));
         vad T1_dp = two * T0_dp + VgsteffCV;
-        vad DeltaPhi = va_set1(pp->vtm) * va_log_pos(one + T1_dp * VgsteffCV / Den_dp);
+        vad DeltaPhi = va_set1(pp->vtm) * va_log_pos(one + T1_dp * VgsteffCV * va_set1(1.0 / Den_dp_s));
         vad dDeltaPhi_dVg = two * va_set1(pp->vtm) * (T1_dp - T0_dp) / (Den_dp + T1_dp * VgsteffCV);
 
         vad T0_vg = VgsteffCV - DeltaPhi - va_set1(0.001);
@@ -2679,14 +2980,12 @@ bsim4_apple_p3_cv_jct(
         vad dTcen_ib = dTcen_i0 * dVgCV_dVb;
         vad dTcen_ig = dTcen_i0 * dVgCV_dVg;
 
-        vad Ccen_i = epssi / Tcen_i;
-        vad T0_ci = va_set1(pp->coxp) / (va_set1(pp->coxp) + Ccen_i);
-        vad Coxeff_i = T0_ci * Ccen_i;
-        vad dCox_i0 = T0_ci * T0_ci * (-Ccen_i / Tcen_i);
+        vad Coxeff_i = va_set1(B4V_EPSSI * pp->coxp) / (epssi + va_set1(pp->coxp) * Tcen_i);
+        vad dCox_i0 = -Coxeff_i * Coxeff_i * va_set1(1.0 / B4V_EPSSI);
         vad dCoxeff_id = dCox_i0 * dTcen_id;
         vad dCoxeff_ib = dCox_i0 * dTcen_ib;
         vad dCoxeff_ig = dCox_i0 * dTcen_ig;
-        vad CoxWLcen_i = va_set1(pp->CoxWL_ov_coxe) * Coxeff_i;
+        vad CoxWLcen_i = CoxWL_c * Coxeff_i;
 
         /* VdsatCV & VdseffCV */
         vad AbulkCV = Abulk0 * va_set1(pp->abulkCVfactor);
@@ -2705,16 +3004,22 @@ bsim4_apple_p3_cv_jct(
         vad dT1_vg_cv = dT1_base * dT0_vg_cv;
 
         vam m_ge = va_ge(T0_v, z0);
-        vad inv_diff_v = one / (T1_v - T0_v);
-        vad T3_v = va_set1(2.0 * B4V_DELTA_4) * inv_diff_v;
-        vad T4_v = one - T3_v;
-        vad T5_v = VdsatCV * T3_v * inv_diff_v;
+        vad VdseffCV      = VdsatCV - half * (T0_v + T1_v);
+        vad dVdseffCV_dVg = half * (dT0_vg_cv - dT1_vg_cv);
+        vad dVdseffCV_dVd = half * (one - dT1_vd_cv);
+        vad dVdseffCV_dVb = half * (dT0_vb_cv - dT1_vb_cv);
 
-        vad VdseffCV     = va_sel(m_ge, VdsatCV - half * (T0_v + T1_v), VdsatCV * T4_v);
-        vad dVdseffCV_dVg = va_sel(m_ge, half * (dT0_vg_cv - dT1_vg_cv), dT0_vg_cv * T4_v + T5_v * (dT1_vg_cv - dT0_vg_cv));
-        vad dVdseffCV_dVd = va_sel(m_ge, half * (one - dT1_vd_cv), T5_v * (dT1_vd_cv + one));
-        vad vb_fac = pp->is_v6 ? (T4_v - T5_v) : (one - T5_v);
-        vad dVdseffCV_dVb = va_sel(m_ge, half * (dT0_vb_cv - dT1_vb_cv), dT0_vb_cv * vb_fac + T5_v * dT1_vb_cv);
+        if (__builtin_expect(!va_all(m_ge), 0)) {
+            vad inv_diff_v = one / (T1_v - T0_v);
+            vad T3_v = va_set1(2.0 * B4V_DELTA_4) * inv_diff_v;
+            vad T4_v = one - T3_v;
+            vad T5_v = VdsatCV * T3_v * inv_diff_v;
+            vad vb_fac = pp->is_v6 ? (T4_v - T5_v) : (one - T5_v);
+            VdseffCV      = va_sel(m_ge, VdseffCV, VdsatCV * T4_v);
+            dVdseffCV_dVg = va_sel(m_ge, dVdseffCV_dVg, dT0_vg_cv * T4_v + T5_v * (dT1_vg_cv - dT0_vg_cv));
+            dVdseffCV_dVd = va_sel(m_ge, dVdseffCV_dVd, T5_v * (dT1_vd_cv + one));
+            dVdseffCV_dVb = va_sel(m_ge, dVdseffCV_dVb, dT0_vb_cv * vb_fac + T5_v * dT1_vb_cv);
+        }
 
         vam m_vds0 = va_eq(Vds, z0);
         VdseffCV      = va_sel(m_vds0, z0, VdseffCV);
@@ -2855,47 +3160,35 @@ bsim4_apple_p3_cv_jct(
         capbs = va_jct_gather(jpts, jctS_sum) + T1_f;
         if (va_any(m_neg)) {
             vad q_n = z0, c_n = z0;
-            if ((jct_any_flags & B4A_JF_CZBS) && va_any(va_jct_mask(jpts, B4A_JF_CZBS) & m_neg)) {
+            if (jct_any_flags & B4A_JF_CZBS) {
                 vam m = va_jct_mask(jpts, B4A_JF_CZBS) & m_neg;
-                vad arg = va_sel(m, one - vbs * va_set1(pp->invPhiBS), one);
-                vad sarg;
-                if (!va_any((~(pp->f_mjs_half ? va_mask_all() : va_mask_zero())) & m))
-                    sarg = one / va_sqrt(arg);
-                else {
-                    sarg = va_exp(-va_set1(pp->MJS) * va_log(arg));
-                    if (pp->f_mjs_half && va_any((pp->f_mjs_half ? va_mask_all() : va_mask_zero()) & m))
-                        sarg = va_sel((pp->f_mjs_half ? va_mask_all() : va_mask_zero()) & m, one / va_sqrt(arg), sarg);
+                if (va_any(m)) {
+                    vad arg = va_sel(m, one - vbs * va_set1(pp->invPhiBS), one);
+                    vad sarg = pp->f_mjs_half ? (one / va_sqrt(arg)) : va_exp(-va_set1(pp->MJS) * va_log(arg));
+                    vad cz = va_jct_gather(jpts, czbs);
+                    q_n = va_sel(m, q_n + va_set1(pp->PhiBS * pp->inv1mMJS) * cz * (one - arg * sarg), q_n);
+                    c_n = va_sel(m, c_n + cz * sarg, c_n);
                 }
-                q_n = va_sel(m, q_n + va_set1(pp->PhiBS) * va_jct_gather(jpts, czbs) * (one - arg * sarg) * va_set1(pp->inv1mMJS), q_n);
-                c_n = va_sel(m, c_n + va_jct_gather(jpts, czbs) * sarg, c_n);
             }
-            if ((jct_any_flags & B4A_JF_CZBSSW) && va_any(va_jct_mask(jpts, B4A_JF_CZBSSW) & m_neg)) {
+            if (jct_any_flags & B4A_JF_CZBSSW) {
                 vam m = va_jct_mask(jpts, B4A_JF_CZBSSW) & m_neg;
-                vad arg = va_sel(m, one - vbs * va_set1(pp->invPhiBSWS), one);
-                vad sarg;
-                if (!va_any((~(pp->f_mjsws_half ? va_mask_all() : va_mask_zero())) & m))
-                    sarg = one / va_sqrt(arg);
-                else {
-                    sarg = va_exp(-va_set1(pp->MJSWS) * va_log(arg));
-                    if (pp->f_mjsws_half && va_any((pp->f_mjsws_half ? va_mask_all() : va_mask_zero()) & m))
-                        sarg = va_sel((pp->f_mjsws_half ? va_mask_all() : va_mask_zero()) & m, one / va_sqrt(arg), sarg);
+                if (va_any(m)) {
+                    vad arg = va_sel(m, one - vbs * va_set1(pp->invPhiBSWS), one);
+                    vad sarg = pp->f_mjsws_half ? (one / va_sqrt(arg)) : va_exp(-va_set1(pp->MJSWS) * va_log(arg));
+                    vad cz = va_jct_gather(jpts, czbssw);
+                    q_n = va_sel(m, q_n + va_set1(pp->PhiBSWS * pp->inv1mMJSWS) * cz * (one - arg * sarg), q_n);
+                    c_n = va_sel(m, c_n + cz * sarg, c_n);
                 }
-                q_n = va_sel(m, q_n + va_set1(pp->PhiBSWS) * va_jct_gather(jpts, czbssw) * (one - arg * sarg) * va_set1(pp->inv1mMJSWS), q_n);
-                c_n = va_sel(m, c_n + va_jct_gather(jpts, czbssw) * sarg, c_n);
             }
-            if ((jct_any_flags & B4A_JF_CZBSSWG) && va_any(va_jct_mask(jpts, B4A_JF_CZBSSWG) & m_neg)) {
+            if (jct_any_flags & B4A_JF_CZBSSWG) {
                 vam m = va_jct_mask(jpts, B4A_JF_CZBSSWG) & m_neg;
-                vad arg = va_sel(m, one - vbs * va_set1(pp->invPhiBSWGS), one);
-                vad sarg;
-                if (!va_any((~(pp->f_mjswgs_half ? va_mask_all() : va_mask_zero())) & m))
-                    sarg = one / va_sqrt(arg);
-                else {
-                    sarg = va_exp(-va_set1(pp->MJSWGS) * va_log(arg));
-                    if (pp->f_mjswgs_half && va_any((pp->f_mjswgs_half ? va_mask_all() : va_mask_zero()) & m))
-                        sarg = va_sel((pp->f_mjswgs_half ? va_mask_all() : va_mask_zero()) & m, one / va_sqrt(arg), sarg);
+                if (va_any(m)) {
+                    vad arg = va_sel(m, one - vbs * va_set1(pp->invPhiBSWGS), one);
+                    vad sarg = pp->f_mjswgs_half ? (one / va_sqrt(arg)) : va_exp(-va_set1(pp->MJSWGS) * va_log(arg));
+                    vad cz = va_jct_gather(jpts, czbsswg);
+                    q_n = va_sel(m, q_n + va_set1(pp->PhiBSWGS * pp->inv1mMJSWGS) * cz * (one - arg * sarg), q_n);
+                    c_n = va_sel(m, c_n + cz * sarg, c_n);
                 }
-                q_n = va_sel(m, q_n + va_set1(pp->PhiBSWGS) * va_jct_gather(jpts, czbsswg) * (one - arg * sarg) * va_set1(pp->inv1mMJSWGS), q_n);
-                c_n = va_sel(m, c_n + va_jct_gather(jpts, czbsswg) * sarg, c_n);
             }
             qbs   = va_sel(m_neg, q_n, qbs);
             capbs = va_sel(m_neg, c_n, capbs);
@@ -2909,47 +3202,35 @@ bsim4_apple_p3_cv_jct(
         capbd = va_jct_gather(jpts, jctD_sum) + T1_f;
         if (va_any(m_neg)) {
             vad q_n = z0, c_n = z0;
-            if ((jct_any_flags & B4A_JF_CZBD) && va_any(va_jct_mask(jpts, B4A_JF_CZBD) & m_neg)) {
+            if (jct_any_flags & B4A_JF_CZBD) {
                 vam m = va_jct_mask(jpts, B4A_JF_CZBD) & m_neg;
-                vad arg = va_sel(m, one - vbd * va_set1(pp->invPhiBD), one);
-                vad sarg;
-                if (!va_any((~(pp->f_mjd_half ? va_mask_all() : va_mask_zero())) & m))
-                    sarg = one / va_sqrt(arg);
-                else {
-                    sarg = va_exp(-va_set1(pp->MJD) * va_log(arg));
-                    if (pp->f_mjd_half && va_any((pp->f_mjd_half ? va_mask_all() : va_mask_zero()) & m))
-                        sarg = va_sel((pp->f_mjd_half ? va_mask_all() : va_mask_zero()) & m, one / va_sqrt(arg), sarg);
+                if (va_any(m)) {
+                    vad arg = va_sel(m, one - vbd * va_set1(pp->invPhiBD), one);
+                    vad sarg = pp->f_mjd_half ? (one / va_sqrt(arg)) : va_exp(-va_set1(pp->MJD) * va_log(arg));
+                    vad cz = va_jct_gather(jpts, czbd);
+                    q_n = va_sel(m, q_n + va_set1(pp->PhiBD * pp->inv1mMJD) * cz * (one - arg * sarg), q_n);
+                    c_n = va_sel(m, c_n + cz * sarg, c_n);
                 }
-                q_n = va_sel(m, q_n + va_set1(pp->PhiBD) * va_jct_gather(jpts, czbd) * (one - arg * sarg) * va_set1(pp->inv1mMJD), q_n);
-                c_n = va_sel(m, c_n + va_jct_gather(jpts, czbd) * sarg, c_n);
             }
-            if ((jct_any_flags & B4A_JF_CZBDSW) && va_any(va_jct_mask(jpts, B4A_JF_CZBDSW) & m_neg)) {
+            if (jct_any_flags & B4A_JF_CZBDSW) {
                 vam m = va_jct_mask(jpts, B4A_JF_CZBDSW) & m_neg;
-                vad arg = va_sel(m, one - vbd * va_set1(pp->invPhiBSWD), one);
-                vad sarg;
-                if (!va_any((~(pp->f_mjswd_half ? va_mask_all() : va_mask_zero())) & m))
-                    sarg = one / va_sqrt(arg);
-                else {
-                    sarg = va_exp(-va_set1(pp->MJSWD) * va_log(arg));
-                    if (pp->f_mjswd_half && va_any((pp->f_mjswd_half ? va_mask_all() : va_mask_zero()) & m))
-                        sarg = va_sel((pp->f_mjswd_half ? va_mask_all() : va_mask_zero()) & m, one / va_sqrt(arg), sarg);
+                if (va_any(m)) {
+                    vad arg = va_sel(m, one - vbd * va_set1(pp->invPhiBSWD), one);
+                    vad sarg = pp->f_mjswd_half ? (one / va_sqrt(arg)) : va_exp(-va_set1(pp->MJSWD) * va_log(arg));
+                    vad cz = va_jct_gather(jpts, czbdsw);
+                    q_n = va_sel(m, q_n + va_set1(pp->PhiBSWD * pp->inv1mMJSWD) * cz * (one - arg * sarg), q_n);
+                    c_n = va_sel(m, c_n + cz * sarg, c_n);
                 }
-                q_n = va_sel(m, q_n + va_set1(pp->PhiBSWD) * va_jct_gather(jpts, czbdsw) * (one - arg * sarg) * va_set1(pp->inv1mMJSWD), q_n);
-                c_n = va_sel(m, c_n + va_jct_gather(jpts, czbdsw) * sarg, c_n);
             }
-            if ((jct_any_flags & B4A_JF_CZBDSWG) && va_any(va_jct_mask(jpts, B4A_JF_CZBDSWG) & m_neg)) {
+            if (jct_any_flags & B4A_JF_CZBDSWG) {
                 vam m = va_jct_mask(jpts, B4A_JF_CZBDSWG) & m_neg;
-                vad arg = va_sel(m, one - vbd * va_set1(pp->invPhiBSWGD), one);
-                vad sarg;
-                if (!va_any((~(pp->f_mjswgd_half ? va_mask_all() : va_mask_zero())) & m))
-                    sarg = one / va_sqrt(arg);
-                else {
-                    sarg = va_exp(-va_set1(pp->MJSWGD) * va_log(arg));
-                    if (pp->f_mjswgd_half && va_any((pp->f_mjswgd_half ? va_mask_all() : va_mask_zero()) & m))
-                        sarg = va_sel((pp->f_mjswgd_half ? va_mask_all() : va_mask_zero()) & m, one / va_sqrt(arg), sarg);
+                if (va_any(m)) {
+                    vad arg = va_sel(m, one - vbd * va_set1(pp->invPhiBSWGD), one);
+                    vad sarg = pp->f_mjswgd_half ? (one / va_sqrt(arg)) : va_exp(-va_set1(pp->MJSWGD) * va_log(arg));
+                    vad cz = va_jct_gather(jpts, czbdswg);
+                    q_n = va_sel(m, q_n + va_set1(pp->PhiBSWGD * pp->inv1mMJSWGD) * cz * (one - arg * sarg), q_n);
+                    c_n = va_sel(m, c_n + cz * sarg, c_n);
                 }
-                q_n = va_sel(m, q_n + va_set1(pp->PhiBSWGD) * va_jct_gather(jpts, czbdswg) * (one - arg * sarg) * va_set1(pp->inv1mMJSWGD), q_n);
-                c_n = va_sel(m, c_n + va_jct_gather(jpts, czbdswg) * sarg, c_n);
             }
             qbd   = va_sel(m_neg, q_n, qbd);
             capbd = va_sel(m_neg, c_n, capbd);
@@ -2961,19 +3242,28 @@ bsim4_apple_p3_cv_jct(
     /* ===================================================================== */
     vad cgdo, qgdo, cgso, qgso;
     {
-        vad T0 = vgd + va_set1(B4V_DELTA_1);
-        vad T1 = va_sqrt(T0 * T0 + va_set1(4.0 * B4V_DELTA_1));
-        vad T2 = half * (T0 - T1);
-        vad T4 = va_sqrt(one - va_set1(4.0) * T2 * va_set1(pp->inv_ckappad));
-        cgdo = va_set1(pp->cgdo) + va_set1(pp->weffCV_cgdl) - va_set1(pp->weffCV_cgdl) * (one - one / T4) * (half - half * T0 / T1);
-        qgdo = (va_set1(pp->cgdo) + va_set1(pp->weffCV_cgdl)) * vgd - va_set1(pp->weffCV_cgdl) * (T2 + half * va_set1(pp->ckappad) * (T4 - one));
-
-        vad T0s = vgs + va_set1(B4V_DELTA_1);
-        vad T1s = va_sqrt(T0s * T0s + va_set1(4.0 * B4V_DELTA_1));
-        vad T2s = half * (T0s - T1s);
-        vad T4s = va_sqrt(one - va_set1(4.0) * T2s * va_set1(pp->inv_ckappas));
-        cgso = va_set1(pp->cgso) + va_set1(pp->weffCV_cgsl) - va_set1(pp->weffCV_cgsl) * (one - one / T4s) * (half - half * T0s / T1s);
-        qgso = (va_set1(pp->cgso) + va_set1(pp->weffCV_cgsl)) * vgs - va_set1(pp->weffCV_cgsl) * (T2s + half * va_set1(pp->ckappas) * (T4s - one));
+        if (pp->weffCV_cgdl != 0.0) {
+            vad T0 = vgd + va_set1(B4V_DELTA_1);
+            vad T1 = va_sqrt(T0 * T0 + va_set1(4.0 * B4V_DELTA_1));
+            vad T2 = half * (T0 - T1);
+            vad T4 = va_sqrt(one - va_set1(4.0 * pp->inv_ckappad) * T2);
+            cgdo = va_set1(pp->cgdo + pp->weffCV_cgdl) - va_set1(pp->weffCV_cgdl) * (one - one / T4) * (half - half * T0 / T1);
+            qgdo = va_set1(pp->cgdo + pp->weffCV_cgdl) * vgd - va_set1(pp->weffCV_cgdl) * (T2 + va_set1(0.5 * pp->ckappad) * (T4 - one));
+        } else {
+            cgdo = va_set1(pp->cgdo);
+            qgdo = cgdo * vgd;
+        }
+        if (pp->weffCV_cgsl != 0.0) {
+            vad T0s = vgs + va_set1(B4V_DELTA_1);
+            vad T1s = va_sqrt(T0s * T0s + va_set1(4.0 * B4V_DELTA_1));
+            vad T2s = half * (T0s - T1s);
+            vad T4s = va_sqrt(one - va_set1(4.0 * pp->inv_ckappas) * T2s);
+            cgso = va_set1(pp->cgso + pp->weffCV_cgsl) - va_set1(pp->weffCV_cgsl) * (one - one / T4s) * (half - half * T0s / T1s);
+            qgso = va_set1(pp->cgso + pp->weffCV_cgsl) * vgs - va_set1(pp->weffCV_cgsl) * (T2s + va_set1(0.5 * pp->ckappas) * (T4s - one));
+        } else {
+            cgso = va_set1(pp->cgso);
+            qgso = cgso * vgs;
+        }
 
         if (pp->f_nf_ne1) {
             cgdo = cgdo * va_set1(pp->nf);
@@ -3155,6 +3445,869 @@ bsim4_apple_eval_batch(
             dst[18] = l2->mdc60;
             dst[19] = l2->mdc61;
         }
+    }
+}
+
+/* ========================================================================= */
+/* Derivative-Free FP64 NEON RHS-Only Kernel (for CKTloadRhsOnly / Chord)    */
+/* Mirrors bsim4_avx512_eval_block_rhs_only: skips all ~24 partial derivs!   */
+/* ========================================================================= */
+__attribute__((noinline))
+void
+bsim4_apple_eval_batch_rhs_only(
+    const BSIM4ApplePParam * restrict pp,
+    const BSIM4AppleJct * const jpts[B4A_W],
+    BSIM4AppleCheck * const cpts[B4A_W],
+    BSIM4AppleStamp * const spts[B4A_W],
+    BSIM4AppleL2 * const l2pts[B4A_W],
+    int nact,
+    const double vds_in[B4A_W],
+    const double vgs_in[B4A_W],
+    const double vbs_in[B4A_W],
+    double ckt_gmin,
+    double ag0, double ag1, double ag2, double ag3,
+    int is_gear3, int is_gear2, int is_trap2,
+    unsigned int same_mask,
+    double * restrict s0,
+    const double * restrict s1,
+    const double * restrict s2,
+    const double * restrict s3,
+    double out_rd[B4A_W],
+    double out_rg_pos[B4A_W],
+    double out_rb[B4A_W],
+    double out_rs[B4A_W])
+{
+    const vad z0 = va_set1(0.0);
+    const vad one = va_set1(1.0);
+    const vad half = va_set1(0.5);
+    const vad two = va_set1(2.0);
+    const vad max_exp = va_set1(B4V_MAX_EXP);
+    const vad min_exp = va_set1(B4V_MIN_EXP);
+    const vad exp_th = va_set1(B4V_EXP_THRESHOLD);
+    const vad nexp_th = va_set1(-B4V_EXP_THRESHOLD);
+    const vad epssi = va_set1(B4V_EPSSI);
+    const vad gmin = va_set1(ckt_gmin);
+
+    vad vds = va_load(vds_in);
+    vad vgs = va_load(vgs_in);
+    vad vbs = va_load(vbs_in);
+    vad vbd = vbs - vds;
+    vad vgd = vgs - vds;
+    vad vgb = vgs - vbs;
+
+    uint16_t jct_any_flags = 0;
+    for (int l = 0; l < nact; l++)
+        jct_any_flags |= jpts[l]->flags;
+
+    /* 1. Forward / Reverse mode swap */
+    vam m_fwd = va_ge(vds, z0);
+    vad Vds = va_sel(m_fwd, vds, -vds);
+    vad Vbs = va_sel(m_fwd, vbs, vbd);
+
+    /* 2. Source/Drain Diodes (cbs, cbd currents only) */
+    vad cbs = gmin * vbs, cbd = gmin * vbd;
+    if (jct_any_flags & B4A_JF_SRC_SAT) {
+        vam m_sat = va_jct_mask(jpts, B4A_JF_SRC_SAT);
+        vad T2 = vbs * va_set1(pp->invNvtms);
+        vad ssat = va_jct_gather(jpts, SourceSatCurrent);
+        vad vjsm = va_jct_gather(jpts, vjsmFwd);
+        vad ivjsm = va_jct_gather(jpts, IVjsmFwd);
+        vam m_low = va_lt(T2, nexp_th);
+        vam m_mid = (~m_low) & va_le(vbs, vjsm) & m_sat;
+        vam m_exp = m_mid & (~va_eq(vbs, z0));
+        vad evbs = one;
+        if (va_any(m_exp))
+            evbs = va_sel(m_exp, va_exp_clamped(T2, -B4V_EXP_THRESHOLD, 100.0), one);
+        vad c_low = ssat * (min_exp - one) + cbs;
+        vad c_mid = ssat * (evbs - one) + cbs;
+        vad c_hi  = ivjsm - ssat + (ivjsm * va_set1(pp->invNvtms)) * (vbs - vjsm) + cbs;
+        cbs = va_sel(m_sat, va_sel(m_low, c_low, va_sel(m_mid, c_mid, c_hi)), cbs);
+    }
+    if (jct_any_flags & B4A_JF_DRN_SAT) {
+        vam m_sat = va_jct_mask(jpts, B4A_JF_DRN_SAT);
+        vad T2 = vbd * va_set1(pp->invNvtmd);
+        vad dsat = va_jct_gather(jpts, DrainSatCurrent);
+        vad vjdm = va_jct_gather(jpts, vjdmFwd);
+        vad ivjdm = va_jct_gather(jpts, IVjdmFwd);
+        vam m_low = va_lt(T2, nexp_th);
+        vam m_mid = (~m_low) & va_le(vbd, vjdm) & m_sat;
+        vam m_exp = m_mid & (~va_eq(vbd, z0));
+        vad evbd = one;
+        if (va_any(m_exp))
+            evbd = va_sel(m_exp, va_exp_clamped(T2, -B4V_EXP_THRESHOLD, 100.0), one);
+        vad c_low = dsat * (min_exp - one) + cbd;
+        vad c_mid = dsat * (evbd - one) + cbd;
+        vad c_hi  = ivjdm - dsat + (ivjdm * va_set1(pp->invNvtmd)) * (vbd - vjdm) + cbd;
+        cbd = va_sel(m_sat, va_sel(m_low, c_low, va_sel(m_mid, c_mid, c_hi)), cbd);
+    }
+    if (pp->has_trap_tunnel) {
+        if (jct_any_flags & B4A_JF_TT_S)
+            va_trap_tunnel_cur_only(va_jct_mask(jpts, B4A_JF_TT_S), vbs, va_set1(pp->vtss), va_set1(pp->invNvtmrs_s), va_jct_gather(jpts, SjctRevSat), &cbs);
+        if (jct_any_flags & B4A_JF_TT_D)
+            va_trap_tunnel_cur_only(va_jct_mask(jpts, B4A_JF_TT_D), vbd, va_set1(pp->vtsd), va_set1(pp->invNvtmrs_d), va_jct_gather(jpts, DjctRevSat), &cbd);
+        if (jct_any_flags & B4A_JF_TT_SSW)
+            va_trap_tunnel_cur_only(va_jct_mask(jpts, B4A_JF_TT_SSW), vbs, va_set1(pp->vtssws), va_set1(pp->invNvtmrssw_s), va_jct_gather(jpts, SswRevSat), &cbs);
+        if (jct_any_flags & B4A_JF_TT_DSW)
+            va_trap_tunnel_cur_only(va_jct_mask(jpts, B4A_JF_TT_DSW), vbd, va_set1(pp->vtsswd), va_set1(pp->invNvtmrssw_d), va_jct_gather(jpts, DswRevSat), &cbd);
+        if (jct_any_flags & B4A_JF_TT_SSWG)
+            va_trap_tunnel_cur_only(va_jct_mask(jpts, B4A_JF_TT_SSWG), vbs, va_set1(pp->vtsswgs), va_set1(pp->invNvtmrsswg_s), va_jct_gather(jpts, SswgRevSat), &cbs);
+        if (jct_any_flags & B4A_JF_TT_DSWG)
+            va_trap_tunnel_cur_only(va_jct_mask(jpts, B4A_JF_TT_DSWG), vbd, va_set1(pp->vtsswgd), va_set1(pp->invNvtmrsswg_d), va_jct_gather(jpts, DswgRevSat), &cbd);
+    }
+
+    /* 3. Vbseff, Phis, Xdep, Vth, n (values only) */
+    vad Vbseff;
+    {
+        vad T0 = Vbs - va_set1(pp->vbsc) - va_set1(0.001);
+        vad T1 = va_sqrt(va_max(T0 * T0 - va_set1(0.004 * pp->vbsc), va_set1(1.0e-300)));
+        vam m_ge0 = va_ge(T0, z0);
+        Vbseff = va_set1(pp->vbsc) + half * (T0 + T1);
+        if (__builtin_expect(!va_all(m_ge0), 0)) {
+            vad T2 = va_set1(-0.002) / (T1 - T0);
+            Vbseff = va_sel(m_ge0, Vbseff, va_set1(pp->vbsc) * (one + T2));
+        }
+        vad T9 = va_set1(pp->phi_095);
+        T0 = T9 - Vbseff - va_set1(0.001);
+        T1 = va_sqrt(va_max(T0 * T0 + va_set1(0.004 * pp->phi_095), va_set1(1.0e-300)));
+        Vbseff = T9 - half * (T0 + T1);
+    }
+
+    vad Phis = va_set1(pp->phi) - Vbseff;
+    vad sqrtPhis = va_sqrt(va_max(Phis, va_set1(1.0e-300)));
+    vad invSqrtPhis = one / sqrtPhis;
+    vad Xdep = va_set1(pp->xdep0OverSqrtPhi) * sqrtPhis;
+    vad sqrtXdep = va_sqrt(va_max(Xdep, va_set1(1.0e-300)));
+    vad invXdep = va_set1(1.0 / pp->xdep0OverSqrtPhi) * invSqrtPhis;
+
+    vad lt1;
+    {
+        vad T0 = va_set1(pp->dvt2) * Vbseff;
+        vam m_ge = va_ge(T0, va_set1(-0.5));
+        vad T1 = one + T0;
+        if (__builtin_expect(!va_all(m_ge), 0))
+            T1 = va_sel(m_ge, T1, (one + va_set1(3.0) * T0) / (va_set1(3.0) + va_set1(8.0) * T0));
+        lt1 = va_set1(pp->factor1) * sqrtXdep * T1;
+    }
+
+    vad Theta0;
+    {
+        vad T0 = va_set1(pp->dvt1_leff) / lt1;
+        vam m_lt = va_lt(T0, exp_th);
+        vad th_hi = va_set1(1.0 / (B4V_MAX_EXP - 2.0));
+        if (va_any(m_lt)) {
+            vad T1 = va_exp_clamped(T0, -100.0, B4V_EXP_THRESHOLD);
+            vad T2 = T1 - one;
+            vad T4 = T2 * T2 + two * T1 * min_exp;
+            Theta0 = va_sel(m_lt, T1 / T4, th_hi);
+        } else {
+            Theta0 = th_hi;
+        }
+    }
+    vad Delt_vth = va_set1(pp->dvt0 * pp->V0) * Theta0;
+
+    vad T2_dvt0w = z0;
+    if (pp->f_dvt0w) {
+        vad T0w = va_set1(pp->dvt2w) * Vbseff;
+        vam m_ge = va_ge(T0w, va_set1(-0.5));
+        vad T1w = one + T0w;
+        if (__builtin_expect(!va_all(m_ge), 0))
+            T1w = va_sel(m_ge, T1w, (one + va_set1(3.0) * T0w) / (va_set1(3.0) + va_set1(8.0) * T0w));
+        vad ltw = va_set1(pp->factor1) * sqrtXdep * T1w;
+        vad T0 = va_set1(pp->dvt1w_weff_leff) / ltw;
+        vam m_lt = va_lt(T0, exp_th);
+        vad t5_hi = va_set1(1.0 / (B4V_MAX_EXP - 2.0));
+        vad T5 = t5_hi;
+        if (va_any(m_lt)) {
+            vad T1 = va_exp_clamped(T0, -100.0, B4V_EXP_THRESHOLD);
+            vad T2 = T1 - one;
+            vad T4 = T2 * T2 + two * T1 * min_exp;
+            T5 = va_sel(m_lt, T1 / T4, t5_hi);
+        }
+        T2_dvt0w = va_set1(pp->dvt0w * pp->V0) * T5;
+    }
+
+    vad DIBL_Sft;
+    {
+        vad T3 = va_set1(pp->eta0) + va_set1(pp->etab) * Vbseff;
+        vam m_lt = va_lt(T3, va_set1(1.0e-4));
+        if (__builtin_expect(va_any(m_lt), 0))
+            T3 = va_sel(m_lt, (va_set1(2.0e-4) - T3) / (va_set1(3.0) - va_set1(2.0e4) * T3), T3);
+        DIBL_Sft = T3 * va_set1(pp->theta0vb0) * Vds;
+    }
+
+    vad Vth = va_set1(pp->vth_const_T1) + va_set1(pp->k1ox * pp->lpebFactor) * sqrtPhis
+            + va_set1(-pp->k2ox + pp->k3b * pp->vthNarrowW + pp->kt2_TempRatio) * Vbseff
+            - Delt_vth - T2_dvt0w - DIBL_Sft;
+
+    vad n;
+    {
+        vad tmp2 = va_set1(pp->nfactor * B4V_EPSSI) * invXdep;
+        vad tmp3 = va_set1(pp->cdsc) + va_set1(pp->cdscb) * Vbseff + va_set1(pp->cdscd) * Vds;
+        vad tmp4 = (tmp2 + tmp3 * Theta0 + va_set1(pp->cit)) * va_set1(pp->invCoxe);
+        vam m_ge = va_ge(tmp4, va_set1(-0.5));
+        n = one + tmp4;
+        if (__builtin_expect(!va_all(m_ge), 0))
+            n = va_sel(m_ge, n, (one + va_set1(3.0) * tmp4) / (va_set1(3.0) + va_set1(8.0) * tmp4));
+    }
+
+    if (pp->f_dvtp0) {
+        vad T0 = -va_set1(pp->dvtp1) * Vds;
+        vam m_ge = va_ge(T0, nexp_th);
+        vad T2 = min_exp;
+        if (va_any(m_ge))
+            T2 = va_sel(m_ge, va_exp_clamped(T0, -B4V_EXP_THRESHOLD, 100.0), min_exp);
+        vad T4 = va_set1(pp->vtm) * va_log_pos(va_set1(pp->leff) / (va_set1(pp->leff) + va_set1(pp->dvtp0) * (one + T2)));
+        Vth = Vth - n * T4;
+    }
+
+    /* 4. Poly Depletion & Vgsteff */
+    vad V_pri = va_sel(m_fwd, vgs, vgd);
+    vad Vgs_eff = pp->f_ngate_valid ? va_poly_depletion_val(pp->vfb_plus_phi, pp->polyT1, V_pri) : V_pri;
+    vad Vgst = Vgs_eff - Vth;
+    vad inv_n = one / n;
+    vad inv_nvtm = inv_n * va_set1(1.0 / pp->vtm);
+
+    vad Vgsteff;
+    {
+        vad T1 = va_set1(pp->mstar) * Vgst;
+        vad T2 = T1 * inv_nvtm;
+        vam m_hi = va_gt(T2, exp_th);
+        vam m_lo = va_lt(T2, nexp_th);
+        vam m_mid = (~m_hi) & (~m_lo);
+        vad T10 = va_sel(m_hi, T1, va_set1(pp->vtm * B4V_LOG1P_MIN_EXP) * n);
+        if (va_any(m_mid)) {
+            vad ex = va_exp_clamped(T2, -B4V_EXP_THRESHOLD, B4V_EXP_THRESHOLD);
+            T10 = va_sel(m_mid, n * va_set1(pp->vtm) * va_log_pos(one + ex), T10);
+        }
+
+        vad T2b = (va_set1(pp->voffcbn) - va_set1(1.0 - pp->mstar) * Vgst) * inv_nvtm;
+        vam m2_lo = va_lt(T2b, nexp_th);
+        vam m2_hi = va_gt(T2b, exp_th);
+        vam m2_mid = (~m2_lo) & (~m2_hi);
+        vad T9 = va_set1(pp->mstar) + va_set1(pp->coxe_ov_cdep0) * va_sel(m2_lo, min_exp, max_exp) * n;
+        if (va_any(m2_mid)) {
+            vad ex = va_exp_clamped(T2b, -B4V_EXP_THRESHOLD, B4V_EXP_THRESHOLD);
+            T9 = va_sel(m2_mid, va_set1(pp->mstar) + n * va_set1(pp->coxe_ov_cdep0) * ex, T9);
+        }
+        Vgsteff = T10 / T9;
+    }
+
+    /* 5. Weff, Rds, Abulk */
+    vad T9_phi = sqrtPhis - va_set1(pp->sqrtPhi);
+    vad Weff = va_set1(pp->weff) - two * (va_set1(pp->dwg) * Vgsteff + va_set1(pp->dwb) * T9_phi);
+    {
+        vam m_w = va_lt(Weff, va_set1(2.0e-8));
+        if (__builtin_expect(va_any(m_w), 0))
+            Weff = va_sel(m_w, va_set1(2.0e-8) * (va_set1(4.0e-8) - Weff) / (va_set1(6.0e-8) - two * Weff), Weff);
+    }
+
+    vad Rds;
+    {
+        vad T2 = one / (one + va_set1(pp->prwg) * Vgsteff) + va_set1(pp->prwb) * T9_phi;
+        Rds = va_set1(pp->rdswmin) + (T2 + va_sqrt(T2 * T2 + va_set1(0.01))) * va_set1(pp->rds0_half);
+    }
+
+    vad Abulk0, Abulk;
+    {
+        vad T1 = va_set1(0.5 * pp->k1ox * pp->lpebFactor) * invSqrtPhis + va_set1(pp->k2ox - pp->k3b * pp->vthNarrowW);
+        vad T9x = va_sqrt(va_max(va_set1(pp->xj) * Xdep, z0));
+        vad T5 = va_set1(pp->leff) / (va_set1(pp->leff) + two * T9x);
+        vad T2 = va_set1(pp->a0) * T5 + va_set1(pp->b0_ov_wb1);
+        Abulk0 = one + T1 * T2;
+        Abulk  = Abulk0 - T1 * va_set1(pp->ags_a0) * (T5 * T5 * T5) * Vgsteff;
+
+        vam m_a0 = va_lt(Abulk0, va_set1(0.1));
+        if (__builtin_expect(va_any(m_a0), 0))
+            Abulk0 = va_sel(m_a0, (va_set1(0.2) - Abulk0) / (va_set1(3.0) - va_set1(20.0) * Abulk0), Abulk0);
+        vam m_ab = va_lt(Abulk, va_set1(0.1));
+        if (__builtin_expect(va_any(m_ab), 0))
+            Abulk = va_sel(m_ab, (va_set1(0.2) - Abulk) / (va_set1(3.0) - va_set1(20.0) * Abulk), Abulk);
+
+        vad Tk = va_set1(pp->keta) * Vbseff;
+        vam m_k = va_ge(Tk, va_set1(-0.9));
+        vad T0 = one / (one + Tk);
+        if (__builtin_expect(!va_all(m_k), 0))
+            T0 = va_sel(m_k, T0, (va_set1(17.0) + va_set1(20.0) * Tk) / (va_set1(0.8) + Tk));
+        Abulk  = Abulk * T0;
+        Abulk0 = Abulk0 * T0;
+    }
+
+    /* 6. Mobility, EsatL, Vdsat, Vdseff */
+    vad ueff, inv_ueff;
+    {
+        vad T0 = Vgsteff + Vth + Vth;
+        vad T2 = va_set1(pp->ua) + va_set1(pp->uc) * Vbseff;
+        vad T3 = T0 * va_set1(pp->invToxe);
+        vad T5;
+        if (!pp->has_ud) {
+            T5 = T3 * (T2 + va_set1(pp->ub) * T3);
+        } else if (!pp->is_v6) {
+            vad invT3 = one / T3;
+            T5 = T3 * (T2 + va_set1(pp->ub) * T3) + va_set1(pp->ud) * invT3 * invT3 * Vth * Vth;
+        } else {
+            vad T12 = va_sqrt(Vth * Vth + va_set1(0.0001));
+            vad T10 = va_set1(pp->toxe) / (Vgsteff + two * T12);
+            T5 = T3 * (T2 + va_set1(pp->ub) * T3) + va_set1(pp->ud) * T10 * T10 * Vth * Vth;
+        }
+        vam m_den = va_ge(T5, va_set1(-0.8));
+        vad Denomi = one + T5;
+        if (__builtin_expect(!va_all(m_den), 0))
+            Denomi = va_sel(m_den, Denomi, (va_set1(0.6) + T5) / (va_set1(7.0) + va_set1(10.0) * T5));
+        ueff = va_set1(pp->u0temp) / Denomi;
+        inv_ueff = Denomi * va_set1(1.0 / pp->u0temp);
+    }
+
+    vad WVCoxRds = Weff * va_set1(pp->vsattemp * pp->coxe) * Rds;
+    vad Esat = va_set1(2.0 * pp->vsattemp) * inv_ueff;
+    vad EsatL = Esat * va_set1(pp->leff);
+
+    vad Lambda = va_set1(pp->a2), invLam = va_set1(1.0 / pp->a2);
+    if (pp->f_has_a1) {
+        if (pp->a1 > 0.0) {
+            double T0_s = 1.0 - pp->a2;
+            vad T1 = va_set1(T0_s - 0.0001) - va_set1(pp->a1) * Vgsteff;
+            vad T2 = va_sqrt(va_max(T1 * T1 + va_set1(0.0004 * T0_s), va_set1(1.0e-300)));
+            Lambda = one - half * (T1 + T2);
+        } else if (pp->a1 < 0.0) {
+            vad T1 = va_set1(pp->a2 - 0.0001) + va_set1(pp->a1) * Vgsteff;
+            vad T2 = va_sqrt(va_max(T1 * T1 + va_set1(0.0004 * pp->a2), va_set1(1.0e-300)));
+            Lambda = half * (T1 + T2);
+        }
+        invLam = one / Lambda;
+    }
+
+    vad Vgst2Vtm = Vgsteff + va_set1(2.0 * pp->vtm);
+    vad invVgst2Vtm = one / Vgst2Vtm;
+
+    vad Vdsat;
+    {
+        vam m_simple = va_eq(Rds, z0) & va_eq(Lambda, one);
+        if (va_all(m_simple)) {
+            Vdsat = (EsatL * Vgst2Vtm) / (Abulk * EsatL + Vgst2Vtm);
+        } else {
+            vad T9 = Abulk * WVCoxRds;
+            vad T6 = Vgst2Vtm * WVCoxRds;
+            vad T0 = two * Abulk * (T9 - one + invLam);
+            vad T1 = Vgst2Vtm * (two * invLam - one) + Abulk * EsatL + va_set1(3.0) * Vgst2Vtm * T9;
+            vad T2 = Vgst2Vtm * (EsatL + two * T6);
+            vad T3 = va_sqrt(va_max(T1 * T1 - two * T0 * T2, va_set1(1.0e-300)));
+            Vdsat = (T1 - T3) / va_sel(m_simple, one, T0);
+            if (va_any(m_simple))
+                Vdsat = va_sel(m_simple, (EsatL * Vgst2Vtm) / (Abulk * EsatL + Vgst2Vtm), Vdsat);
+        }
+    }
+
+    vad Vdseff, dvdseff_dvd;
+    {
+        vad T1 = Vdsat - Vds - va_set1(pp->delta);
+        vad T2 = va_sqrt(va_max(T1 * T1 + va_set1(4.0 * pp->delta) * Vdsat, va_set1(1.0e-300)));
+        vad invT2 = one / T2;
+        vam m_ge = va_ge(T1, z0);
+        Vdseff = Vdsat - half * (T1 + T2);
+        dvdseff_dvd = half * (one + T1 * invT2);
+        if (__builtin_expect(!va_all(m_ge), 0)) {
+            vad T4 = va_set1(2.0 * pp->delta) / (T2 - T1);
+            Vdseff = va_sel(m_ge, Vdseff, Vdsat * (one - T4));
+            dvdseff_dvd = va_sel(m_ge, dvdseff_dvd, Vdsat * T4 * invT2);
+        }
+        Vdseff = va_min(va_sel(va_eq(Vds, z0), z0, Vdseff), Vds);
+    }
+    vad diffVds = Vds - Vdseff;
+
+    if (pp->f_lambda) {
+        vad T2 = va_set1(pp->lambda * pp->invLeff) * inv_ueff;
+        vad T6 = one + diffVds / (Esat * va_set1(pp->litl));
+        vad T8 = one - two / (T6 * T6 + one);
+        EsatL = EsatL * (one + T2 * T8);
+        if (pp->is_v6)
+            Esat = EsatL * va_set1(pp->invLeff);
+    }
+
+    /* 7. Vasat, Idl, CLM, DIBL, DITS, Isub, SCBE, cdrain */
+    vad invEsatL = one / EsatL;
+    vad Vasat;
+    {
+        vad tmp4 = one - half * Abulk * Vdsat * invVgst2Vtm;
+        vad T0 = EsatL + Vdsat + two * WVCoxRds * Vgsteff * tmp4;
+        vad T1 = two * invLam - one + WVCoxRds * Abulk;
+        Vasat = T0 / T1;
+    }
+
+    vad CoxeffWovL, Idl;
+    {
+        vad T0 = (Vgsteff + va_set1(pp->vtfbphi2)) * va_set1(pp->inv_2e8_toxp);
+        vad tmp3 = va_exp(va_set1(pp->bdos0p7) * va_log_pos(T0));
+        vad Tcen = va_set1(pp->ados1p9) / (one + tmp3);
+        vad Coxeff = va_set1(B4V_EPSSI * pp->coxp) / (epssi + va_set1(pp->coxp) * Tcen);
+        CoxeffWovL = Coxeff * Weff * va_set1(pp->invLeff);
+        vad beta = ueff * CoxeffWovL;
+        vad fgche1 = Vgsteff * (one - half * Vdseff * Abulk * invVgst2Vtm);
+        vad fgche2 = one + Vdseff * invEsatL;
+        vad gche = (beta * fgche1) / fgche2;
+        Idl = gche / (one + gche * Rds);
+    }
+
+    vad FP = pp->f_fprout ? (one / (one + va_set1(pp->fprout * pp->sqrtLeff) * invVgst2Vtm)) : one;
+
+    vad PvagTerm = one;
+    if (pp->pvag != 0.0) {
+        vad T9 = va_set1(pp->pvag) * invEsatL * Vgsteff;
+        vam m_gt = va_gt(T9, va_set1(-0.9));
+        PvagTerm = one + T9;
+        if (__builtin_expect(!va_all(m_gt), 0))
+            PvagTerm = va_sel(m_gt, PvagTerm, (va_set1(0.8) + T9) / (va_set1(17.0) + va_set1(20.0) * T9));
+    }
+
+    vad Cclm = max_exp, VACLM = max_exp;
+    if (pp->f_pclm) {
+        vam m_clm = va_gt(diffVds, va_set1(1.0e-10));
+        if (va_any(m_clm)) {
+            vad T0 = one + Rds * Idl;
+            vad invEsat = (pp->f_lambda && !pp->is_v6) ? (one / Esat) : (va_set1(pp->leff) * invEsatL);
+            vad T1 = va_set1(pp->leff) + Vdsat * invEsat;
+            vad cc = FP * PvagTerm * T0 * T1 * va_set1(pp->inv_pclm_litl);
+            Cclm  = va_sel(m_clm, cc, max_exp);
+            VACLM = va_sel(m_clm, cc * diffVds, max_exp);
+        }
+    }
+
+    vad Idsa = Idl;
+    if (pp->f_thetaRout) {
+        vad T8 = Abulk * Vdsat;
+        vad va = (Vgst2Vtm - (Vgst2Vtm * T8) / (Vgst2Vtm + T8)) * va_set1(pp->inv_thetaRout);
+        if (pp->pdiblb != 0.0) {
+            vad T7 = va_set1(pp->pdiblb) * Vbseff;
+            vam m_ge = va_ge(T7, va_set1(-0.9));
+            vad T3 = one / (one + T7);
+            if (__builtin_expect(!va_all(m_ge), 0))
+                T3 = va_sel(m_ge, T3, (va_set1(17.0) + va_set1(20.0) * T7) / (va_set1(0.8) + T7));
+            va = va * T3;
+        }
+        if (pp->pvag != 0.0)
+            va = va * PvagTerm;
+        Idsa = Idl * (one + diffVds / va);
+    }
+
+    vad Va = Vasat + VACLM;
+
+    if (pp->f_pdits) {
+        vad T1 = one;
+        if (pp->pditsd != 0.0) {
+            vad T0 = va_set1(pp->pditsd) * Vds;
+            vam m_le = va_le(T0, exp_th);
+            T1 = max_exp;
+            if (va_any(m_le))
+                T1 = va_sel(m_le, va_exp_clamped(T0, -100.0, B4V_EXP_THRESHOLD), max_exp);
+        }
+        vad VADITS = (one + va_set1(pp->pditsl_term) * T1) * va_set1(pp->inv_pdits) * FP;
+        Idsa = Idsa * (one + diffVds / VADITS);
+    }
+
+    Idsa = Idsa * (one + va_log_pos(Va / Vasat) / Cclm);
+
+    vad Isub = z0;
+    if (pp->f_isub) {
+        vad thr = va_set1(pp->beta0 / B4V_EXP_THRESHOLD);
+        vam m_exp = va_gt(diffVds, thr);
+        vad T1 = va_set1(pp->alpha_ov_leff * B4V_MIN_EXP) * diffVds;
+        if (va_any(m_exp)) {
+            vad diff_safe = va_max(diffVds, va_set1(1.0e-30));
+            vad T0 = va_set1(-pp->beta0) / diff_safe;
+            T1 = va_sel(m_exp, va_set1(pp->alpha_ov_leff) * diff_safe * va_exp_clamped(T0, -B4V_EXP_THRESHOLD, 0.0), T1);
+        }
+        Isub = T1 * Idsa * Vdseff;
+    }
+
+    vad Ids = Idsa;
+    if (pp->f_pscbe) {
+        vad scbe_hi = va_set1(B4V_MAX_EXP * pp->leff * pp->inv_pscbe2);
+        vad thr = va_set1(pp->pscbe1_litl / B4V_EXP_THRESHOLD);
+        vam m_act = va_gt(diffVds, thr);
+        vad VASCBE = scbe_hi;
+        if (va_any(m_act)) {
+            vad T0 = va_set1(pp->pscbe1_litl) / va_max(diffVds, va_set1(1.0e-30));
+            VASCBE = va_sel(m_act, va_set1(pp->leff * pp->inv_pscbe2) * va_exp_clamped(T0, -100.0, B4V_EXP_THRESHOLD), scbe_hi);
+        }
+        Ids = Idsa * (one + diffVds / VASCBE);
+    }
+    vad cdrain = Ids * Vdseff;
+
+    if (pp->f_vtl) {
+        vad vs = (cdrain * va_set1(pp->invLeff)) / (CoxeffWovL * Vgsteff);
+        vad T1 = vs * va_set1(pp->inv_vtl_tfactor);
+        vam m_act = va_gt(T1, z0);
+        if (va_any(m_act)) {
+            vad s2 = T1 * T1;
+            vad T2 = one + s2 * s2 * s2;
+            vad Fsevl = va_exp(va_set1(-1.0 / 6.0) * va_log_pos(T2));
+            cdrain = va_sel(m_act, cdrain * Fsevl, cdrain);
+        }
+    }
+
+    /* 8. GIDL / GISL currents only */
+    vad Igidl = z0;
+    if (pp->f_gidl_en) {
+        vad Vgs_gidl = pp->f_ngate_valid
+            ? va_sel(m_fwd, Vgs_eff, va_poly_depletion_val(pp->vfb_plus_phi, pp->polyT1, vgs))
+            : vgs;
+        vad T1 = (vds - Vgs_gidl - va_set1(pp->egidl)) * va_set1(pp->inv_3toxe);
+        vam m_act = va_gt(T1, z0) & va_le(vbd, z0);
+        if (va_any(m_act)) {
+            vad T1s = va_max(T1, va_set1(1.0e-30));
+            vad T2 = va_set1(pp->bgidl) / T1s;
+            vam m_e = m_act & va_lt(T2, va_set1(100.0));
+            vad ig = va_set1(pp->agidl_weffCJ * 3.720075976e-44) * T1s;
+            if (va_any(m_e))
+                ig = va_sel(m_e, va_set1(pp->agidl_weffCJ) * T1s * va_exp_clamped(-T2, -100.0, 0.0), ig);
+            vad T5 = -vbd * vbd * vbd;
+            Igidl = va_sel(m_act, (ig * T5) / (va_set1(pp->cgidl) + T5), z0);
+        }
+    }
+
+    vad Igisl = z0;
+    if (pp->f_gisl_en) {
+        vad Vgd_gisl = pp->f_ngate_valid
+            ? va_sel(m_fwd, va_poly_depletion_val(pp->vfb_plus_phi, pp->polyT1, vgd), Vgs_eff)
+            : vgd;
+        vad T1 = (-vds - Vgd_gisl - va_set1(pp->egisl)) * va_set1(pp->inv_3toxe);
+        vam m_act = va_gt(T1, z0) & va_le(vbs, z0);
+        if (va_any(m_act)) {
+            vad T1s = va_max(T1, va_set1(1.0e-30));
+            vad T2 = va_set1(pp->bgisl) / T1s;
+            vam m_e = m_act & va_lt(T2, va_set1(100.0));
+            vad ig = va_set1(pp->agisl_weffCJ * 3.720075976e-44) * T1s;
+            if (va_any(m_e))
+                ig = va_sel(m_e, va_set1(pp->agisl_weffCJ) * T1s * va_exp_clamped(-T2, -100.0, 0.0), ig);
+            vad T5 = -vbs * vbs * vbs;
+            Igisl = va_sel(m_act, (ig * T5) / (va_set1(pp->cgisl) + T5), z0);
+        }
+    }
+
+    if (pp->f_nf_ne1) {
+        vad vnf = va_set1(pp->nf);
+        cdrain = cdrain * vnf;
+        Isub   = Isub   * vnf;
+        Igidl  = Igidl  * vnf;
+        Igisl  = Igisl  * vnf;
+    }
+
+    /* 9. Intrinsic C-V charges ONLY (qgate, qbulk, qdrn — zero Cij!) */
+    vad VgsteffCV;
+    {
+        vad T0 = va_set1(pp->vtm * pp->noff) * n;
+        vad dVg_off = Vgst - va_set1(pp->voffcv);
+        vad VgstNVt = dVg_off / T0;
+        vam m_hi = va_gt(VgstNVt, exp_th);
+        vam m_lo = va_lt(VgstNVt, nexp_th);
+        vam m_mid = (~m_hi) & (~m_lo);
+        VgsteffCV = va_sel(m_hi, dVg_off, T0 * va_set1(B4V_LOG1P_MIN_EXP));
+        if (va_any(m_mid)) {
+            vad ex = va_exp_clamped(VgstNVt, -B4V_EXP_THRESHOLD, B4V_EXP_THRESHOLD);
+            VgsteffCV = va_sel(m_mid, T0 * va_log_pos(one + ex), VgsteffCV);
+        }
+    }
+
+    vad qgate, qbulk, qdrn;
+    {
+        vad VbseffCV = Vbseff;
+        vad V3 = va_set1(pp->vfbzb - B4V_DELTA_3) - Vgs_eff + VbseffCV;
+        double f4_s = pp->f_vfbzb_le0 ? (-4.0 * B4V_DELTA_3 * pp->vfbzb) : (4.0 * B4V_DELTA_3 * pp->vfbzb);
+        vad T0_fb = va_sqrt(va_max(V3 * V3 + va_set1(f4_s), va_set1(1.0e-300)));
+        vad Vfbeff = va_set1(pp->vfbzb) - half * (V3 + T0_fb);
+
+        vad tmp_ac = (Vgs_eff - VbseffCV - va_set1(pp->vfbzb)) * va_set1(pp->inv_tox_ctm * pp->acde);
+        vam m_ac_lo = va_le(tmp_ac, nexp_th);
+        vam m_ac_hi = va_ge(tmp_ac, exp_th);
+        vam m_ac_mid = (~m_ac_lo) & (~m_ac_hi);
+        vad Tcen = va_set1(pp->ldeb) * va_sel(m_ac_lo, min_exp, max_exp);
+        if (va_any(m_ac_mid))
+            Tcen = va_sel(m_ac_mid, va_set1(pp->ldeb) * va_exp_clamped(tmp_ac, -B4V_EXP_THRESHOLD, B4V_EXP_THRESHOLD), Tcen);
+
+        vad V3l = va_set1(pp->ldeb - pp->link_ctm) - Tcen;
+        vad V4l = va_sqrt(va_max(V3l * V3l + va_set1(4.0 * pp->link_ctm * pp->ldeb), va_set1(1.0e-300)));
+        Tcen = va_set1(pp->ldeb) - half * (V3l + V4l);
+
+        vad Coxeff = va_set1(B4V_EPSSI * pp->coxp) / (epssi + va_set1(pp->coxp) * Tcen);
+        vad CoxWLcen = va_set1(pp->CoxWL_ov_coxe) * Coxeff;
+        vad Qac0 = CoxWLcen * (Vfbeff - va_set1(pp->vfbzb));
+
+        vad Qsub0 = z0;
+        if (!pp->f_k1ox_zero) {
+            vad T0s = va_set1(0.5 * pp->k1ox);
+            vad T3s = Vgs_eff - Vfbeff - VbseffCV - VgsteffCV;
+            vam m_t3neg = va_lt(T3s, z0);
+            vad T1_pos = va_sqrt(va_max(T0s * T0s + T3s, va_set1(1.0e-300)));
+            vad T1_neg = T0s + T3s * va_set1(1.0 / pp->k1ox);
+            vad T1s = va_sel(m_t3neg, T1_neg, T1_pos);
+            Qsub0 = CoxWLcen * va_set1(pp->k1ox) * (T1s - T0s);
+        }
+
+        double Den_dp_s = pp->f_k1ox_le0 ? (0.25 * pp->moin * pp->vtm)
+                                         : (pp->moin * pp->vtm * pp->k1ox * pp->k1ox);
+        double T0_dp_s  = pp->f_k1ox_le0 ? (0.5 * pp->sqrtPhi) : (pp->k1ox * pp->sqrtPhi);
+        vad prod_dp = (va_set1(2.0 * T0_dp_s) + VgsteffCV) * VgsteffCV;
+        vad DeltaPhi = va_set1(pp->vtm) * va_log_pos(one + prod_dp * va_set1(1.0 / Den_dp_s));
+        vad T0_vg = VgsteffCV - DeltaPhi - va_set1(0.001);
+        vad T1_vg = va_sqrt(va_max(T0_vg * T0_vg + VgsteffCV * va_set1(0.004), va_set1(1.0e-300)));
+        vad VgDP = half * (T0_vg + T1_vg);
+
+        vad T0_i = (VgsteffCV + va_set1(pp->vtfbphi2)) * va_set1(pp->inv_2e8_toxp);
+        vad tmp_i = va_exp(va_set1(pp->bdos0p7) * va_log_pos(T0_i));
+        vad Tcen_i = va_set1(pp->ados1p9) / (one + tmp_i);
+        vad Coxeff_i = va_set1(B4V_EPSSI * pp->coxp) / (epssi + va_set1(pp->coxp) * Tcen_i);
+        vad CoxWLcen_i = va_set1(pp->CoxWL_ov_coxe) * Coxeff_i;
+
+        vad AbulkCV = Abulk0 * va_set1(pp->abulkCVfactor);
+        vad VdsatCV = VgDP / AbulkCV;
+        vad T0_v = VdsatCV - Vds - va_set1(B4V_DELTA_4);
+        vad T1_v = va_sqrt(va_max(T0_v * T0_v + va_set1(4.0 * B4V_DELTA_4) * VdsatCV, va_set1(1.0e-300)));
+        vam m_ge = va_ge(T0_v, z0);
+        vad VdseffCV = VdsatCV - half * (T0_v + T1_v);
+        if (__builtin_expect(!va_all(m_ge), 0))
+            VdseffCV = va_sel(m_ge, VdseffCV, VdsatCV * (one - va_set1(2.0 * B4V_DELTA_4) / (T1_v - T0_v)));
+        VdseffCV = va_sel(va_eq(Vds, z0), z0, VdseffCV);
+
+        vad T0_q = AbulkCV * VdseffCV;
+        vad T1_q = VgDP;
+        vad T2p = T1_q - half * T0_q + va_set1(1.0e-20);
+        vad invT2p = one / T2p;
+        vad invT2_q = invT2p * va_set1(1.0 / 12.0);
+        vad T3_q = T0_q * invT2_q;
+
+        qgate = CoxWLcen_i * (T1_q - T0_q * (half - T3_q));
+        qbulk = CoxWLcen_i * (one - AbulkCV) * (half * VdseffCV - T0_q * VdseffCV * invT2_q);
+
+        vad qsrc;
+        if (pp->xpart_mode == 0) {
+            vad T3p = half * CoxWLcen_i * (invT2p * invT2p);
+            vad T4p = T1_q * (va_set1(2.0 / 3.0) * T0_q * T0_q + T1_q * (T1_q - va_set1(4.0 / 3.0) * T0_q))
+                    - va_set1(2.0 / 15.0) * T0_q * T0_q * T0_q;
+            qsrc = -T3p * T4p;
+        } else if (pp->xpart_mode == 2) {
+            qsrc = -half * qgate;
+        } else {
+            qsrc = -half * qgate;
+            if (pp->f_xpart_gt05)
+                qsrc = -CoxWLcen_i * (half * T1_q + va_set1(0.25) * T0_q - half * T0_q * T0_q * invT2_q);
+            else if (pp->f_xpart_lt05) {
+                vad T3p = half * CoxWLcen_i * (invT2p * invT2p);
+                vad T4p = T1_q * (va_set1(2.0 / 3.0) * T0_q * T0_q + T1_q * (T1_q - va_set1(4.0 / 3.0) * T0_q))
+                        - va_set1(2.0 / 15.0) * T0_q * T0_q * T0_q;
+                qsrc = -T3p * T4p;
+            }
+        }
+
+        qgate = qgate + Qac0 + Qsub0 - qbulk;
+        qbulk = qbulk - (Qac0 + Qsub0);
+        qdrn  = -(qgate + qbulk + qsrc);
+    }
+
+    /* 10. Junction Depletion Charges ONLY (qbs, qbd) */
+    vad qbs, qbd;
+    {
+        vam m_neg = va_lt(vbs, z0);
+        qbs = vbs * (va_jct_gather(jpts, jctS_sum) + half * vbs * va_jct_gather(jpts, jctS_lin));
+        if (va_any(m_neg)) {
+            vad q_n = z0;
+            if ((jct_any_flags & B4A_JF_CZBS) && va_any(va_jct_mask(jpts, B4A_JF_CZBS) & m_neg)) {
+                vam m = va_jct_mask(jpts, B4A_JF_CZBS) & m_neg;
+                vad arg = va_sel(m, one - vbs * va_set1(pp->invPhiBS), one);
+                vad sarg = pp->f_mjs_half ? (one / va_sqrt(arg)) : va_exp(-va_set1(pp->MJS) * va_log(arg));
+                q_n = va_sel(m, q_n + va_set1(pp->PhiBS * pp->inv1mMJS) * va_jct_gather(jpts, czbs) * (one - arg * sarg), q_n);
+            }
+            if ((jct_any_flags & B4A_JF_CZBSSW) && va_any(va_jct_mask(jpts, B4A_JF_CZBSSW) & m_neg)) {
+                vam m = va_jct_mask(jpts, B4A_JF_CZBSSW) & m_neg;
+                vad arg = va_sel(m, one - vbs * va_set1(pp->invPhiBSWS), one);
+                vad sarg = pp->f_mjsws_half ? (one / va_sqrt(arg)) : va_exp(-va_set1(pp->MJSWS) * va_log(arg));
+                q_n = va_sel(m, q_n + va_set1(pp->PhiBSWS * pp->inv1mMJSWS) * va_jct_gather(jpts, czbssw) * (one - arg * sarg), q_n);
+            }
+            if ((jct_any_flags & B4A_JF_CZBSSWG) && va_any(va_jct_mask(jpts, B4A_JF_CZBSSWG) & m_neg)) {
+                vam m = va_jct_mask(jpts, B4A_JF_CZBSSWG) & m_neg;
+                vad arg = va_sel(m, one - vbs * va_set1(pp->invPhiBSWGS), one);
+                vad sarg = pp->f_mjswgs_half ? (one / va_sqrt(arg)) : va_exp(-va_set1(pp->MJSWGS) * va_log(arg));
+                q_n = va_sel(m, q_n + va_set1(pp->PhiBSWGS * pp->inv1mMJSWGS) * va_jct_gather(jpts, czbsswg) * (one - arg * sarg), q_n);
+            }
+            qbs = va_sel(m_neg, q_n, qbs);
+        }
+    }
+    {
+        vam m_neg = va_lt(vbd, z0);
+        qbd = vbd * (va_jct_gather(jpts, jctD_sum) + half * vbd * va_jct_gather(jpts, jctD_lin));
+        if (va_any(m_neg)) {
+            vad q_n = z0;
+            if ((jct_any_flags & B4A_JF_CZBD) && va_any(va_jct_mask(jpts, B4A_JF_CZBD) & m_neg)) {
+                vam m = va_jct_mask(jpts, B4A_JF_CZBD) & m_neg;
+                vad arg = va_sel(m, one - vbd * va_set1(pp->invPhiBD), one);
+                vad sarg = pp->f_mjd_half ? (one / va_sqrt(arg)) : va_exp(-va_set1(pp->MJD) * va_log(arg));
+                q_n = va_sel(m, q_n + va_set1(pp->PhiBD * pp->inv1mMJD) * va_jct_gather(jpts, czbd) * (one - arg * sarg), q_n);
+            }
+            if ((jct_any_flags & B4A_JF_CZBDSW) && va_any(va_jct_mask(jpts, B4A_JF_CZBDSW) & m_neg)) {
+                vam m = va_jct_mask(jpts, B4A_JF_CZBDSW) & m_neg;
+                vad arg = va_sel(m, one - vbd * va_set1(pp->invPhiBSWD), one);
+                vad sarg = pp->f_mjswd_half ? (one / va_sqrt(arg)) : va_exp(-va_set1(pp->MJSWD) * va_log(arg));
+                q_n = va_sel(m, q_n + va_set1(pp->PhiBSWD * pp->inv1mMJSWD) * va_jct_gather(jpts, czbdsw) * (one - arg * sarg), q_n);
+            }
+            if ((jct_any_flags & B4A_JF_CZBDSWG) && va_any(va_jct_mask(jpts, B4A_JF_CZBDSWG) & m_neg)) {
+                vam m = va_jct_mask(jpts, B4A_JF_CZBDSWG) & m_neg;
+                vad arg = va_sel(m, one - vbd * va_set1(pp->invPhiBSWGD), one);
+                vad sarg = pp->f_mjswgd_half ? (one / va_sqrt(arg)) : va_exp(-va_set1(pp->MJSWGD) * va_log(arg));
+                q_n = va_sel(m, q_n + va_set1(pp->PhiBSWGD * pp->inv1mMJSWGD) * va_jct_gather(jpts, czbdswg) * (one - arg * sarg), q_n);
+            }
+            qbd = va_sel(m_neg, q_n, qbd);
+        }
+    }
+
+    /* 11. Overlap Charges (qgdo, qgso, qgb only) & Terminal Charge Assembly */
+    vad qgdo, qgso;
+    {
+        if (pp->weffCV_cgdl != 0.0) {
+            vad T0 = vgd + va_set1(B4V_DELTA_1);
+            vad T1 = va_sqrt(T0 * T0 + va_set1(4.0 * B4V_DELTA_1));
+            vad T2 = half * (T0 - T1);
+            vad T4 = va_sqrt(va_max(one - va_set1(4.0 * pp->inv_ckappad) * T2, va_set1(1.0e-300)));
+            qgdo = va_set1(pp->cgdo + pp->weffCV_cgdl) * vgd - va_set1(pp->weffCV_cgdl) * (T2 + va_set1(0.5 * pp->ckappad) * (T4 - one));
+        } else {
+            qgdo = va_set1(pp->cgdo) * vgd;
+        }
+        if (pp->weffCV_cgsl != 0.0) {
+            vad T0s = vgs + va_set1(B4V_DELTA_1);
+            vad T1s = va_sqrt(T0s * T0s + va_set1(4.0 * B4V_DELTA_1));
+            vad T2s = half * (T0s - T1s);
+            vad T4s = va_sqrt(va_max(one - va_set1(4.0 * pp->inv_ckappas) * T2s, va_set1(1.0e-300)));
+            qgso = va_set1(pp->cgso + pp->weffCV_cgsl) * vgs - va_set1(pp->weffCV_cgsl) * (T2s + va_set1(0.5 * pp->ckappas) * (T4s - one));
+        } else {
+            qgso = va_set1(pp->cgso) * vgs;
+        }
+        if (pp->f_nf_ne1) {
+            vad vnf = va_set1(pp->nf);
+            qgdo = qgdo * vnf;
+            qgso = qgso * vnf;
+        }
+    }
+
+    vad qgb = va_set1(pp->cgbo) * vgb;
+    vad qgate_tot = qgate + qgdo + qgso + qgb;
+    vad qbulk_tot = qbulk - qgb;
+    vad qdrn_fwd  = qdrn - qgdo;
+    vad qsrc_rev  = qdrn - qgso;
+    vad qdrn_rev  = -(qgate_tot + qbulk_tot + qsrc_rev);
+    vad qdrn_tot  = va_sel(m_fwd, qdrn_fwd, qdrn_rev);
+
+    vad qg_st = qgate_tot;
+    vad qd_st = qdrn_tot - qbd;
+    vad qb_st = qbulk_tot + qbd + qbs;
+
+    /* 12. Nodal DC Currents & convTest Slope Estimates */
+    vad id_f = cdrain + Isub - cbd + Igidl;
+    vad id_r = cdrain + cbd - Igidl;
+    vad id_tot = va_sel(m_fwd, id_f, id_r);
+    vad ib_tot = cbs + cbd - Igidl - Igisl - Isub;
+    vad id_dc_leave = va_sel(m_fwd, id_f, -id_r);
+
+    vad vge_den = va_max(Vgsteff, n * va_set1(pp->vtm));
+    vad inv_vge = one / vge_den;
+    vad gm_est  = cdrain * inv_vge;
+    vad gmb_est = va_max(n - one, z0) * gm_est;
+    vad ids_nf  = pp->f_nf_ne1 ? (Ids * va_set1(pp->nf)) : Ids;
+    vad gds_est = ids_nf * dvdseff_dvd + cdrain / Va + gmin;
+    vad gbs_est = va_abs(cbs - gmin * vbs) * va_set1(pp->invNvtms) + gmin;
+    vad gbd_est = va_abs(cbd - gmin * vbd) * va_set1(pp->invNvtmd) + gmin;
+    vad gsub_g  = Isub * inv_vge;
+
+    vad cd_g_v = gm_est + va_sel(m_fwd, gsub_g, z0);
+    vad cd_b_v = va_sel(m_fwd, gmb_est - gbd_est, gmb_est + gbd_est);
+    vad cd_d_v = va_sel(m_fwd, gds_est + gbd_est, -(gds_est + gm_est + gmb_est + gbd_est));
+    vad cb_g_v = -gsub_g;
+    vad cb_b_v = gbd_est + gbs_est;
+    vad cb_d_v = -gbd_est;
+
+    double a_von[B4A_W], a_qb[B4A_W], a_qg[B4A_W], a_qd[B4A_W];
+    double a_idtot[B4A_W], a_ibtot[B4A_W], a_idleave[B4A_W];
+    double a_cdg[B4A_W], a_cdb[B4A_W], a_cdd[B4A_W];
+    double a_cbg[B4A_W], a_cbb[B4A_W], a_cbd[B4A_W];
+    va_store(a_von, Vth);
+    va_store(a_qb, qb_st); va_store(a_qg, qg_st); va_store(a_qd, qd_st);
+    va_store(a_idtot, id_tot); va_store(a_ibtot, ib_tot); va_store(a_idleave, id_dc_leave);
+    va_store(a_cdg, cd_g_v); va_store(a_cdb, cd_b_v); va_store(a_cdd, cd_d_v);
+    va_store(a_cbg, cb_g_v); va_store(a_cbb, cb_b_v); va_store(a_cbd, cb_d_v);
+
+    for (int l = 0; l < nact; l++) {
+        BSIM4AppleCheck * restrict c  = cpts[l];
+        BSIM4AppleStamp * restrict sp = spts[l];
+        BSIM4AppleL2    * restrict l2 = l2pts[l];
+        int st = c->stateBase;
+        double vd = vds_in[l], vg = vgs_in[l], vb = vbs_in[l], vbd_l = vb - vd;
+        double qb_l = a_qb[l], qg_l = a_qg[l], qd_l = a_qd[l];
+
+        double cqbody, cqgate, cqdrn;
+        if (same_mask & (1u << l)) {
+            cqbody = l2->base_cqb + ag0 * (qb_l - l2->qb_st);
+            cqgate = l2->base_cqg + ag0 * (qg_l - l2->qg_st);
+            cqdrn  = l2->base_cqd + ag0 * (qd_l - l2->qd_st);
+        } else if (is_gear3) {
+            cqbody = ag3 * s3[st + 11] + ag2 * s2[st + 11] + ag1 * s1[st + 11] + ag0 * qb_l;
+            cqgate = ag3 * s3[st + 13] + ag2 * s2[st + 13] + ag1 * s1[st + 13] + ag0 * qg_l;
+            cqdrn  = ag3 * s3[st + 15] + ag2 * s2[st + 15] + ag1 * s1[st + 15] + ag0 * qd_l;
+        } else if (is_gear2) {
+            cqbody = ag2 * s2[st + 11] + ag1 * s1[st + 11] + ag0 * qb_l;
+            cqgate = ag2 * s2[st + 13] + ag1 * s1[st + 13] + ag0 * qg_l;
+            cqdrn  = ag2 * s2[st + 15] + ag1 * s1[st + 15] + ag0 * qd_l;
+        } else if (is_trap2) {
+            cqbody = -s1[st + 12] * ag1 + ag0 * (qb_l - s1[st + 11]);
+            cqgate = -s1[st + 14] * ag1 + ag0 * (qg_l - s1[st + 13]);
+            cqdrn  = -s1[st + 16] * ag1 + ag0 * (qd_l - s1[st + 15]);
+        } else {
+            cqbody = ag0 * qb_l + ag1 * s1[st + 11];
+            cqgate = ag0 * qg_l + ag1 * s1[st + 13];
+            cqdrn  = ag0 * qd_l + ag1 * s1[st + 15];
+        }
+
+        s0[st + 0]  = vbd_l;
+        s0[st + 1]  = vb;
+        s0[st + 2]  = vg;
+        s0[st + 3]  = vd;
+        s0[st + 11] = qb_l;
+        s0[st + 12] = cqbody;
+        s0[st + 13] = qg_l;
+        s0[st + 14] = cqgate;
+        s0[st + 15] = qd_l;
+        s0[st + 16] = cqdrn;
+
+        sp->von       = a_von[l];
+        l2->a_vds     = vd;
+        l2->a_vgs     = vg;
+        l2->a_vbs     = vb;
+        l2->a_vbd     = vbd_l;
+        l2->qb_st     = qb_l;
+        l2->qg_st     = qg_l;
+        l2->qd_st     = qd_l;
+        l2->base_cqb  = cqbody;
+        l2->base_cqg  = cqgate;
+        l2->base_cqd  = cqdrn;
+        l2->base_Idtot = a_idtot[l];
+        l2->base_Ibtot = a_ibtot[l];
+
+        c->last_vds = vd;
+        c->last_vgs = vg;
+        c->last_vbs = vb;
+        c->Idtot    = a_idtot[l];
+        c->Ibtot    = a_ibtot[l];
+        c->cd_g     = a_cdg[l];
+        c->cd_b     = a_cdb[l];
+        c->cd_d     = a_cdd[l];
+        c->cb_g     = a_cbg[l];
+        c->cb_b     = a_cbb[l];
+        c->cb_d     = a_cbd[l];
+
+        double mtype = l2->mtype;
+        double r_g_pos = cqgate * mtype;
+        double r_d     = -(a_idleave[l] + cqdrn) * mtype;
+        double r_b     = -(a_ibtot[l] + cqbody) * mtype;
+        double r_s     = r_g_pos - (r_d + r_b);
+        out_rd[l]     = r_d;
+        out_rg_pos[l] = r_g_pos;
+        out_rb[l]     = r_b;
+        out_rs[l]     = r_s;
     }
 }
 

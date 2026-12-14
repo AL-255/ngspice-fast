@@ -25,6 +25,9 @@ Modified: 2001 AlansFixes
 #ifdef USE_OMP
 #include <omp.h>
 #endif
+#if NGSPICE_OPT_APPLE && defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #endif
 
 /* Limit the number of 'singular matrix' warnings */
@@ -142,6 +145,66 @@ ni_save_super_lu_x(const CKTcircuit *ckt)
     s_super_lu_valid = (s_super_lu_uid != 0) ? 1 : 0;
 }
 
+#if NGSPICE_OPT_APPLE && defined(__aarch64__) && defined(__ARM_NEON)
+/* 4-wide NEON max |a[k] - b[k]| over [start, end), skipping non-voltage nodes when isVolt != NULL.
+ * Uses vmaxq_f64 (IEEE-754 NaN-propagating) so !isfinite(mx) catches both NaN and +/-Inf. */
+static inline double
+ni_max_abs_diff_neon(const double * restrict a, const double * restrict b,
+                     const unsigned char * restrict isVolt,
+                     int start, int end, int *has_nonfinite_out)
+{
+    float64x2_t acc0 = vdupq_n_f64(0.0);
+    float64x2_t acc1 = vdupq_n_f64(0.0);
+    int k = start;
+    if (!isVolt) {
+        for (; k + 3 < end; k += 4) {
+            float64x2_t d0 = vabsq_f64(vsubq_f64(vld1q_f64(a + k),     vld1q_f64(b + k)));
+            float64x2_t d1 = vabsq_f64(vsubq_f64(vld1q_f64(a + k + 2), vld1q_f64(b + k + 2)));
+            acc0 = vmaxq_f64(acc0, d0);
+            acc1 = vmaxq_f64(acc1, d1);
+        }
+    } else {
+        for (; k + 3 < end; k += 4) {
+            if ((isVolt[k] & isVolt[k + 1] & isVolt[k + 2] & isVolt[k + 3]) != 0) {
+                float64x2_t d0 = vabsq_f64(vsubq_f64(vld1q_f64(a + k),     vld1q_f64(b + k)));
+                float64x2_t d1 = vabsq_f64(vsubq_f64(vld1q_f64(a + k + 2), vld1q_f64(b + k + 2)));
+                acc0 = vmaxq_f64(acc0, d0);
+                acc1 = vmaxq_f64(acc1, d1);
+            } else {
+                for (int j = k; j < k + 4; j++) {
+                    if (!isVolt[j]) continue;
+                    double d = fabs(a[j] - b[j]);
+                    if (!isfinite(d)) {
+                        if (has_nonfinite_out) *has_nonfinite_out = 1;
+                        return 1.0e300;
+                    }
+                    float64x2_t dv = vdupq_n_f64(d);
+                    acc0 = vmaxq_f64(acc0, dv);
+                }
+            }
+        }
+    }
+    float64x2_t acc = vmaxq_f64(acc0, acc1);
+    double mx0 = vgetq_lane_f64(acc, 0);
+    double mx1 = vgetq_lane_f64(acc, 1);
+    double mx = (!isfinite(mx0) || !isfinite(mx1)) ? mx0 + mx1 : (mx0 > mx1 ? mx0 : mx1);
+    if (!isfinite(mx)) {
+        if (has_nonfinite_out) *has_nonfinite_out = 1;
+        return 1.0e300;
+    }
+    for (; k < end; k++) {
+        if (isVolt && !isVolt[k]) continue;
+        double d = fabs(a[k] - b[k]);
+        if (!isfinite(d)) {
+            if (has_nonfinite_out) *has_nonfinite_out = 1;
+            return 1.0e300;
+        }
+        if (d > mx) mx = d;
+    }
+    return mx;
+}
+#endif
+
 static double
 ni_max_drift_from_lu(const CKTcircuit *ckt)
 {
@@ -160,6 +223,17 @@ ni_max_drift_from_lu(const CKTcircuit *ckt)
     int max_t = omp_get_max_threads();
     int eff = (max_t < 16) ? max_t : 16;
     if (eff > 1 && nmax >= 16384 && !omp_in_parallel()) {
+#if defined(__aarch64__) && defined(__linux__)
+        if (eff > 10) {
+            #pragma omp parallel for schedule(guided, 2048) num_threads(eff) reduction(max:mx)
+            for (int k = 1; k < nmax; k++) {
+                if (isVolt && !isVolt[k]) continue;
+                double d = fabs(ro[k] - lx[k]);
+                if (d > mx) mx = d;
+            }
+            return mx;
+        }
+#endif
         #pragma omp parallel for schedule(static) num_threads(eff) reduction(max:mx)
         for (int k = 1; k < nmax; k++) {
             if (isVolt && !isVolt[k]) continue;
@@ -169,12 +243,16 @@ ni_max_drift_from_lu(const CKTcircuit *ckt)
         return mx;
     }
 #endif
+#if NGSPICE_OPT_APPLE && defined(__aarch64__) && defined(__ARM_NEON)
+    return ni_max_abs_diff_neon(ro, lx, isVolt, 1, nmax, NULL);
+#else
     for (int k = 1; k < nmax; k++) {
         if (isVolt && !isVolt[k]) continue;
         double d = fabs(ro[k] - lx[k]);
         if (d > mx) mx = d;
     }
     return mx;
+#endif
 }
 
 static void
@@ -241,6 +319,17 @@ ni_max_ckt_drift_from_lu(const CKTcircuit *ckt)
     int max_t = omp_get_max_threads();
     int eff = (max_t < 16) ? max_t : 16;
     if (eff > 1 && nmax >= 16384 && !omp_in_parallel()) {
+#if defined(__aarch64__) && defined(__linux__)
+        if (eff > 10) {
+            #pragma omp parallel for schedule(guided, 2048) num_threads(eff) reduction(max:mx)
+            for (int k = 1; k < nmax; k++) {
+                if (isVolt && !isVolt[k]) continue;
+                double d = fabs(ro[k] - lx[k]);
+                if (d > mx) mx = d;
+            }
+            return mx;
+        }
+#endif
         #pragma omp parallel for schedule(static) num_threads(eff) reduction(max:mx)
         for (int k = 1; k < nmax; k++) {
             if (isVolt && !isVolt[k]) continue;
@@ -250,12 +339,16 @@ ni_max_ckt_drift_from_lu(const CKTcircuit *ckt)
         return mx;
     }
 #endif
+#if NGSPICE_OPT_APPLE && defined(__aarch64__) && defined(__ARM_NEON)
+    return ni_max_abs_diff_neon(ro, lx, isVolt, 1, nmax, NULL);
+#else
     for (int k = 1; k < nmax; k++) {
         if (isVolt && !isVolt[k]) continue;
         double d = fabs(ro[k] - lx[k]);
         if (d > mx) mx = d;
     }
     return mx;
+#endif
 }
 
 static double
@@ -1432,30 +1525,51 @@ NIiter(CKTcircuit *ckt, int maxIter)
                         int max_t = omp_get_max_threads();
                         int eff = (max_t < 16) ? max_t : 16;
                         if (eff > 1) {
-                            #pragma omp parallel for schedule(static) num_threads(eff) reduction(max:mx) reduction(|:has_nonfinite)
-                            for (int k = 1; k < nmax; k++) {
-                                if (isVolt && !isVolt[k]) continue;
-                                double d = fabs(rn[k] - ro[k]);
-                                if (!isfinite(d)) has_nonfinite = 1;
-                                else if (d > mx) mx = d;
+#if defined(__aarch64__) && defined(__linux__)
+                            if (eff > 10) {
+                                #pragma omp parallel for schedule(guided, 2048) num_threads(eff) reduction(max:mx) reduction(|:has_nonfinite)
+                                for (int k = 1; k < nmax; k++) {
+                                    if (isVolt && !isVolt[k]) continue;
+                                    double d = fabs(rn[k] - ro[k]);
+                                    if (!isfinite(d)) has_nonfinite = 1;
+                                    else if (d > mx) mx = d;
+                                }
+                            } else
+#endif
+                            {
+                                #pragma omp parallel for schedule(static) num_threads(eff) reduction(max:mx) reduction(|:has_nonfinite)
+                                for (int k = 1; k < nmax; k++) {
+                                    if (isVolt && !isVolt[k]) continue;
+                                    double d = fabs(rn[k] - ro[k]);
+                                    if (!isfinite(d)) has_nonfinite = 1;
+                                    else if (d > mx) mx = d;
+                                }
                             }
                         } else {
+#if NGSPICE_OPT_APPLE && defined(__aarch64__) && defined(__ARM_NEON)
+                            mx = ni_max_abs_diff_neon(rn, ro, isVolt, 1, nmax, &has_nonfinite);
+#else
                             for (int k = 1; k < nmax; k++) {
                                 if (isVolt && !isVolt[k]) continue;
                                 double d = fabs(rn[k] - ro[k]);
                                 if (!isfinite(d)) has_nonfinite = 1;
                                 else if (d > mx) mx = d;
                             }
+#endif
                         }
                     } else
 #endif
                     {
+#if NGSPICE_OPT_APPLE && defined(__aarch64__) && defined(__ARM_NEON)
+                        mx = ni_max_abs_diff_neon(rn, ro, isVolt, 1, nmax, &has_nonfinite);
+#else
                         for (int k = 1; k < nmax; k++) {
                             if (isVolt && !isVolt[k]) continue;
                             double d = fabs(rn[k] - ro[k]);
                             if (!isfinite(d)) has_nonfinite = 1;
                             else if (d > mx) mx = d;
                         }
+#endif
                     }
                     if (has_nonfinite)
                         mx = 1.0e300;

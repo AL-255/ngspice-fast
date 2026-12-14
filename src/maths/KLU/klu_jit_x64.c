@@ -36,7 +36,19 @@
 #include <math.h>
 #include <limits.h>
 #include <sys/mman.h>
+#if defined(__x86_64__)
 #include <immintrin.h>
+#define KLU_JIT_AVX512_FMA __attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+#define KLU_JIT_AVX512     __attribute__((target("avx512f,avx512vl,avx512dq")))
+#define KLU_JIT_AVX2_FMA   __attribute__((target("avx2,fma")))
+#define KLU_JIT_AVX2       __attribute__((target("avx2")))
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#define KLU_JIT_AVX512_FMA
+#define KLU_JIT_AVX512
+#define KLU_JIT_AVX2_FMA
+#define KLU_JIT_AVX2
+#endif
 #ifdef USE_OMP
 #include <omp.h>
 #endif
@@ -50,12 +62,14 @@ extern __thread int klu_amd_nl_bias ;
 #define KLU_JIT_HEADER_DOUBLES   8    /* 64-byte header before lu_val[0] */
 #define KLU_JIT_HEADER_FLOATS    16   /* 64-byte header before lu_val_f32[0] */
 
+#if defined(__x86_64__)
 /* x86-64 GP register encodings (< 8, none rsp=4 or rbp=5!) */
 #define GP_RAX 0
 #define GP_RCX 1
 #define GP_RDX 2
 #define GP_RSI 6
 #define GP_RDI 7
+#endif
 
 typedef uint64_t (*klu_jit_unit_fn_t)
 (
@@ -123,6 +137,7 @@ static inline int jb_ensure (JitBuf *b, size_t extra)
     return 1 ;
 }
 
+#if defined(__x86_64__)
 static inline void jb_put (JitBuf *b, uint8_t v)
 {
     if (!jb_ensure (b, 1)) return ;
@@ -398,6 +413,9 @@ static inline void anchor_resolve
     *out_base = a->src_gp ;
     *out_disp = byte_off ;
 }
+#elif defined(__aarch64__)
+#include "klu_jit_arm64_emit.h"
+#endif /* defined(__x86_64__) / defined(__aarch64__) */
 
 /* -------------------------------------------------------------------------- */
 /* Per-KLUmatrix Linear-First Symbolic Re-Order & Mode Tracker                */
@@ -641,14 +659,24 @@ static int g_jit_env_exp_fast  = 0 ;
 static double g_jit_az_rel_ov  = -1.0 ;
 static double g_jit_lx_rel_ov  = -1.0 ;
 static size_t g_jit_flat_lu_b  = ((size_t) 3600u << 10) ;
+#if defined(__aarch64__)
+static size_t g_jit_flat_slv_b = ((size_t) 450u << 10) ;
+#else
 static size_t g_jit_flat_slv_b = ((size_t) 1200u << 10) ;
+#endif
 static int g_jit_cpu_ok        = 0 ;
 static int g_jit_avx512_ok     = 0 ;
 
 static inline void klu_jit_spin_lock (void)
 {
     while (__atomic_test_and_set (&g_jit_lock, __ATOMIC_ACQUIRE))
+    {
+#if defined(__x86_64__)
         __builtin_ia32_pause () ;
+#elif defined(__aarch64__)
+        __asm__ __volatile__ ("isb" ::: "memory") ;
+#endif
+    }
 }
 
 static inline void klu_jit_spin_unlock (void)
@@ -692,11 +720,16 @@ static void klu_jit_init_env (void)
             long kb = strtol (fs, NULL, 10) ;
             if (kb >= 0) g_jit_flat_slv_b = (size_t) kb << 10 ;
         }
+#if defined(__x86_64__)
         __builtin_cpu_init () ;
         g_jit_cpu_ok    = (__builtin_cpu_supports ("avx2") && __builtin_cpu_supports ("fma")) ? 1 : 0 ;
         g_jit_avx512_ok = (__builtin_cpu_supports ("avx512f") &&
                            __builtin_cpu_supports ("avx512vl") &&
                            __builtin_cpu_supports ("avx512dq")) ? 1 : 0 ;
+#elif defined(__aarch64__)
+        g_jit_cpu_ok    = 1 ;
+        g_jit_avx512_ok = 1 ; /* ARM64 NEON Contiguous-CSC Flat-LU/SpTRSV always available */
+#endif
         g_jit_env_init = 1 ;
     }
     klu_jit_spin_unlock () ;
@@ -1424,10 +1457,10 @@ static inline int lower_bound_int (const int *arr, int n, int key)
 }
 
 /* -------------------------------------------------------------------------- */
-/* AVX-512 Contiguous Supernode + 8-Way Alias-Free Sparse Scatter Kernels     */
+/* AVX-512 / ARM64 NEON Contiguous Supernode + Alias-Free Sparse Scatter      */
 /* -------------------------------------------------------------------------- */
 
-__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+KLU_JIT_AVX512_FMA
 static inline void flat_scatter_f32
 (
     float * restrict X,
@@ -1438,6 +1471,7 @@ static inline void flat_scatter_f32
 )
 {
     int p = 0 ;
+#if defined(__x86_64__)
     if (len >= 8)
     {
         __m512 vm512 = _mm512_set1_ps (mult) ;
@@ -1503,11 +1537,66 @@ static inline void flat_scatter_f32
             X [i0] = x0 ; X [i1] = x1 ; X [i2] = x2 ; X [i3] = x3 ;
         }
     }
+#elif defined(__aarch64__)
+    if (len >= 4)
+    {
+        float32x4_t vm = vdupq_n_f32 (mult) ;
+        while (p + 7 < len)
+        {
+            int r0 = rows [p] ;
+            if (rows [p + 7] == r0 + 7)
+            {
+                do
+                {
+                    float32x4_t vx0 = vld1q_f32 (X + r0) ;
+                    float32x4_t vl0 = vld1q_f32 (lx + p) ;
+                    float32x4_t vx1 = vld1q_f32 (X + r0 + 4) ;
+                    float32x4_t vl1 = vld1q_f32 (lx + p + 4) ;
+                    vst1q_f32 (X + r0,     vfmsq_f32 (vx0, vm, vl0)) ;
+                    vst1q_f32 (X + r0 + 4, vfmsq_f32 (vx1, vm, vl1)) ;
+                    p += 8 ;
+                    if (p + 7 >= len) break ;
+                    r0 = rows [p] ;
+                } while (rows [p + 7] == r0 + 7) ;
+                continue ;
+            }
+            if (rows [p + 3] == r0 + 3)
+            {
+                float32x4_t vx = vld1q_f32 (X + r0) ;
+                float32x4_t vl = vld1q_f32 (lx + p) ;
+                vst1q_f32 (X + r0, vfmsq_f32 (vx, vm, vl)) ;
+                p += 4 ;
+                continue ;
+            }
+            int i0 = r0, i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
+            float x0 = X [i0] - mult * lx [p],     x1 = X [i1] - mult * lx [p + 1] ;
+            float x2 = X [i2] - mult * lx [p + 2], x3 = X [i3] - mult * lx [p + 3] ;
+            X [i0] = x0 ; X [i1] = x1 ; X [i2] = x2 ; X [i3] = x3 ;
+            p += 4 ;
+        }
+        for ( ; p + 3 < len ; p += 4)
+        {
+            int i0 = rows [p], i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
+            if (i3 == i0 + 3)
+            {
+                float32x4_t vx = vld1q_f32 (X + i0) ;
+                float32x4_t vl = vld1q_f32 (lx + p) ;
+                vst1q_f32 (X + i0, vfmsq_f32 (vx, vm, vl)) ;
+            }
+            else
+            {
+                float x0 = X [i0] - mult * lx [p],     x1 = X [i1] - mult * lx [p + 1] ;
+                float x2 = X [i2] - mult * lx [p + 2], x3 = X [i3] - mult * lx [p + 3] ;
+                X [i0] = x0 ; X [i1] = x1 ; X [i2] = x2 ; X [i3] = x3 ;
+            }
+        }
+    }
+#endif
     for ( ; p < len ; p++)
         X [rows [p]] -= mult * lx [p] ;
 }
 
-__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+KLU_JIT_AVX512_FMA
 static inline void flat_scatter_delta_f32
 (
     float * restrict X,
@@ -1520,6 +1609,7 @@ static inline void flat_scatter_delta_f32
 )
 {
     int p = 0 ;
+#if defined(__x86_64__)
     if (len >= 16)
     {
         __m512 vun = _mm512_set1_ps (u_new) ;
@@ -1535,6 +1625,23 @@ static inline void flat_scatter_delta_f32
             p += 16 ;
         }
     }
+#elif defined(__aarch64__)
+    if (len >= 4)
+    {
+        float32x4_t vun = vdupq_n_f32 (u_new) ;
+        float32x4_t vuo = vdupq_n_f32 (u_old) ;
+        while (p + 3 < len && rows [p + 3] == rows [p] + 3)
+        {
+            int r0 = rows [p] ;
+            float32x4_t vx  = vld1q_f32 (X + r0) ;
+            float32x4_t vln = vld1q_f32 (lx_new + p) ;
+            float32x4_t vlo = vld1q_f32 (lx_old + p) ;
+            float32x4_t vd  = vfmsq_f32 (vmulq_f32 (vun, vln), vuo, vlo) ;
+            vst1q_f32 (X + r0, vsubq_f32 (vx, vd)) ;
+            p += 4 ;
+        }
+    }
+#endif
     for ( ; p + 3 < len ; p += 4)
     {
         int i0 = rows [p], i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
@@ -1548,7 +1655,7 @@ static inline void flat_scatter_delta_f32
         X [rows [p]] -= (u_new * lx_new [p] - u_old * lx_old [p]) ;
 }
 
-__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+KLU_JIT_AVX512_FMA
 static inline void flat_scatter_f64
 (
     double * restrict X,
@@ -1559,6 +1666,7 @@ static inline void flat_scatter_f64
 )
 {
     int p = 0 ;
+#if defined(__x86_64__)
     if (len >= 8)
     {
         __m512d vm512 = _mm512_set1_pd (mult) ;
@@ -1606,11 +1714,50 @@ static inline void flat_scatter_f64
             X [i0] = x0 ; X [i1] = x1 ; X [i2] = x2 ; X [i3] = x3 ;
         }
     }
+#elif defined(__aarch64__)
+    if (len >= 2)
+    {
+        float64x2_t vm = vdupq_n_f64 (mult) ;
+        while (p + 3 < len)
+        {
+            int r0 = rows [p] ;
+            if (rows [p + 3] == r0 + 3)
+            {
+                do
+                {
+                    float64x2_t vx0 = vld1q_f64 (X + r0) ;
+                    float64x2_t vl0 = vld1q_f64 (lx + p) ;
+                    float64x2_t vx1 = vld1q_f64 (X + r0 + 2) ;
+                    float64x2_t vl1 = vld1q_f64 (lx + p + 2) ;
+                    vst1q_f64 (X + r0,     vfmsq_f64 (vx0, vm, vl0)) ;
+                    vst1q_f64 (X + r0 + 2, vfmsq_f64 (vx1, vm, vl1)) ;
+                    p += 4 ;
+                    if (p + 3 >= len) break ;
+                    r0 = rows [p] ;
+                } while (rows [p + 3] == r0 + 3) ;
+                continue ;
+            }
+            int i0 = r0, i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
+            double x0 = X [i0] - mult * lx [p],     x1 = X [i1] - mult * lx [p + 1] ;
+            double x2 = X [i2] - mult * lx [p + 2], x3 = X [i3] - mult * lx [p + 3] ;
+            X [i0] = x0 ; X [i1] = x1 ; X [i2] = x2 ; X [i3] = x3 ;
+            p += 4 ;
+        }
+        if (p + 1 < len && rows [p + 1] == rows [p] + 1)
+        {
+            int r0 = rows [p] ;
+            float64x2_t vx = vld1q_f64 (X + r0) ;
+            float64x2_t vl = vld1q_f64 (lx + p) ;
+            vst1q_f64 (X + r0, vfmsq_f64 (vx, vm, vl)) ;
+            p += 2 ;
+        }
+    }
+#endif
     for ( ; p < len ; p++)
         X [rows [p]] -= mult * lx [p] ;
 }
 
-__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+KLU_JIT_AVX512_FMA
 static inline void flat_scatter_delta_f64
 (
     double * restrict X,
@@ -1623,6 +1770,7 @@ static inline void flat_scatter_delta_f64
 )
 {
     int p = 0 ;
+#if defined(__x86_64__)
     if (len >= 8)
     {
         __m512d vun = _mm512_set1_pd (u_new) ;
@@ -1638,6 +1786,23 @@ static inline void flat_scatter_delta_f64
             p += 8 ;
         }
     }
+#elif defined(__aarch64__)
+    if (len >= 2)
+    {
+        float64x2_t vun = vdupq_n_f64 (u_new) ;
+        float64x2_t vuo = vdupq_n_f64 (u_old) ;
+        while (p + 1 < len && rows [p + 1] == rows [p] + 1)
+        {
+            int r0 = rows [p] ;
+            float64x2_t vx  = vld1q_f64 (X + r0) ;
+            float64x2_t vln = vld1q_f64 (lx_new + p) ;
+            float64x2_t vlo = vld1q_f64 (lx_old + p) ;
+            float64x2_t vd  = vfmsq_f64 (vmulq_f64 (vun, vln), vuo, vlo) ;
+            vst1q_f64 (X + r0, vsubq_f64 (vx, vd)) ;
+            p += 2 ;
+        }
+    }
+#endif
     for ( ; p + 3 < len ; p += 4)
     {
         int i0 = rows [p], i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
@@ -1652,10 +1817,10 @@ static inline void flat_scatter_delta_f64
 }
 
 /* -------------------------------------------------------------------------- */
-/* L1i-Resident Contiguous-CSC AVX-512 Full & Per-Column Incremental Flat-LU  */
+/* L1i-Resident Contiguous-CSC AVX-512/NEON Full & Incremental Flat-LU        */
 /* -------------------------------------------------------------------------- */
 
-__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+KLU_JIT_AVX512_FMA
 static uint64_t klu_jit_flat_lu_full_f32 (KluJitState *st)
 {
     float * restrict lv               = st->lu_val_f32 ;
@@ -1725,6 +1890,7 @@ static uint64_t klu_jit_flat_lu_full_f32 (KluJitState *st)
             const int * restrict l_rows = l_pool + cm [kg].l_list_off ;
             float * restrict lx         = lv     + cm [kg].l_slot ;
             int lp = 0 ;
+#if defined(__x86_64__)
             if (llen >= 16)
             {
                 __m512 vinv = _mm512_set1_ps (inv_u) ;
@@ -1738,6 +1904,21 @@ static uint64_t klu_jit_flat_lu_full_f32 (KluJitState *st)
                     lp += 16 ;
                 }
             }
+#elif defined(__aarch64__)
+            if (llen >= 4)
+            {
+                float32x4_t vinv  = vdupq_n_f32 (inv_u) ;
+                float32x4_t vzero = vdupq_n_f32 (0.0f) ;
+                while (lp + 3 < llen && l_rows [lp + 3] == l_rows [lp] + 3)
+                {
+                    int r0 = l_rows [lp] ;
+                    float32x4_t vx = vld1q_f32 (X + r0) ;
+                    vst1q_f32 (X + r0, vzero) ;
+                    vst1q_f32 (lx + lp, vmulq_f32 (vx, vinv)) ;
+                    lp += 4 ;
+                }
+            }
+#endif
             for ( ; lp < llen ; lp++)
             {
                 int rl = l_rows [lp] ;
@@ -1757,7 +1938,7 @@ static uint64_t klu_jit_flat_lu_full_f32 (KluJitState *st)
     return bad ;
 }
 
-__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+KLU_JIT_AVX512_FMA
 static uint64_t klu_jit_flat_lu_full_f64 (KluJitState *st)
 {
     double * restrict lv              = st->lu_val ;
@@ -1827,6 +2008,7 @@ static uint64_t klu_jit_flat_lu_full_f64 (KluJitState *st)
             const int * restrict l_rows = l_pool + cm [kg].l_list_off ;
             double * restrict lx        = lv     + cm [kg].l_slot ;
             int lp = 0 ;
+#if defined(__x86_64__)
             if (llen >= 8)
             {
                 __m512d vinv = _mm512_set1_pd (inv_u) ;
@@ -1840,6 +2022,21 @@ static uint64_t klu_jit_flat_lu_full_f64 (KluJitState *st)
                     lp += 8 ;
                 }
             }
+#elif defined(__aarch64__)
+            if (llen >= 2)
+            {
+                float64x2_t vinv  = vdupq_n_f64 (inv_u) ;
+                float64x2_t vzero = vdupq_n_f64 (0.0) ;
+                while (lp + 1 < llen && l_rows [lp + 1] == l_rows [lp] + 1)
+                {
+                    int r0 = l_rows [lp] ;
+                    float64x2_t vx = vld1q_f64 (X + r0) ;
+                    vst1q_f64 (X + r0, vzero) ;
+                    vst1q_f64 (lx + lp, vmulq_f64 (vx, vinv)) ;
+                    lp += 2 ;
+                }
+            }
+#endif
             for ( ; lp < llen ; lp++)
             {
                 int rl = l_rows [lp] ;
@@ -1860,7 +2057,7 @@ static uint64_t klu_jit_flat_lu_full_f64 (KluJitState *st)
 }
 
 /* Per-column incremental refactor for Contiguous-CSC Flat-LU (FP32) */
-__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+KLU_JIT_AVX512_FMA
 static uint64_t klu_jit_flat_lu_inc_f32
 (
     KluJitState *st,
@@ -2087,6 +2284,7 @@ static uint64_t klu_jit_flat_lu_inc_f32
                         int fdr = nk + 1 ;
                         uint8_t l_prop = 0 ;
                         int lp = 0 ;
+#if defined(__x86_64__)
                         if (llen >= 16)
                         {
                             __m512 vzero = _mm512_setzero_ps () ;
@@ -2121,6 +2319,47 @@ static uint64_t klu_jit_flat_lu_inc_f32
                                 lp += 16 ;
                             }
                         }
+#elif defined(__aarch64__)
+                        if (llen >= 4)
+                        {
+                            float32x4_t vzero = vdupq_n_f32 (0.0f) ;
+                            float32x4_t vrel  = vdupq_n_f32 (lx_rel) ;
+                            float32x4_t vabs  = vdupq_n_f32 (lx_abs) ;
+                            float32x4_t vinvo = vdupq_n_f32 (inv_old) ;
+                            float32x4_t vukko = vdupq_n_f32 (ukk_old) ;
+                            float32x4_t vinvn = vdupq_n_f32 (inv_new) ;
+                            while (lp + 3 < llen && l_rows [lp + 3] == l_rows [lp] + 3)
+                            {
+                                int r0 = l_rows [lp] ;
+                                float32x4_t vdx = vld1q_f32 (X + r0) ;
+                                vst1q_f32 (X + r0, vzero) ;
+                                float32x4_t vlo = vld1q_f32 (lx + lp) ;
+                                float32x4_t vnl = (dukk == 0.0f)
+                                    ? vfmaq_f32 (vlo, vdx, vinvo)
+                                    : vmulq_f32 (vfmaq_f32 (vdx, vlo, vukko), vinvn) ;
+                                vst1q_f32 (lx + lp, vnl) ;
+                                float32x4_t vpl = vld1q_f32 (lp_prev + lp) ;
+                                float32x4_t vdf = vabdq_f32 (vnl, vpl) ;
+                                float32x4_t vap = vabsq_f32 (vpl) ;
+                                uint32x4_t cmp  = vcgtq_f32 (vdf, vfmaq_f32 (vabs, vrel, vap)) ;
+                                if (vmaxvq_u32 (cmp) != 0u)
+                                {
+                                    l_prop = 1 ;
+                                    uint32_t lm [4] ;
+                                    vst1q_u32 (lm, cmp) ;
+                                    for (int k = 0 ; k < 4 ; k++)
+                                    {
+                                        if (lm [k])
+                                        {
+                                            if (r0 + k < fdr) fdr = r0 + k ;
+                                            break ;
+                                        }
+                                    }
+                                }
+                                lp += 4 ;
+                            }
+                        }
+#endif
                         for ( ; lp < llen ; lp++)
                         {
                             int rl = l_rows [lp] ;
@@ -2217,6 +2456,7 @@ static uint64_t klu_jit_flat_lu_inc_f32
             {
                 const float * restrict lp_prev = lx_prev + (cm [kg].l_slot - n) ;
                 int lp = 0 ;
+#if defined(__x86_64__)
                 if (llen >= 16)
                 {
                     __m512 vinv  = _mm512_set1_ps (inv_u) ;
@@ -2246,6 +2486,42 @@ static uint64_t klu_jit_flat_lu_inc_f32
                         lp += 16 ;
                     }
                 }
+#elif defined(__aarch64__)
+                if (llen >= 4)
+                {
+                    float32x4_t vinv  = vdupq_n_f32 (inv_u) ;
+                    float32x4_t vzero = vdupq_n_f32 (0.0f) ;
+                    float32x4_t vrel  = vdupq_n_f32 (lx_rel) ;
+                    float32x4_t vabs  = vdupq_n_f32 (lx_abs) ;
+                    while (lp + 3 < llen && l_rows [lp + 3] == l_rows [lp] + 3)
+                    {
+                        int r0 = l_rows [lp] ;
+                        float32x4_t vx  = vld1q_f32 (X + r0) ;
+                        vst1q_f32 (X + r0, vzero) ;
+                        float32x4_t vnl = vmulq_f32 (vx, vinv) ;
+                        vst1q_f32 (lx + lp, vnl) ;
+                        float32x4_t vpl = vld1q_f32 (lp_prev + lp) ;
+                        float32x4_t vdf = vabdq_f32 (vnl, vpl) ;
+                        float32x4_t vap = vabsq_f32 (vpl) ;
+                        uint32x4_t cmp  = vcgtq_f32 (vdf, vfmaq_f32 (vabs, vrel, vap)) ;
+                        if (vmaxvq_u32 (cmp) != 0u)
+                        {
+                            l_prop = 1 ;
+                            uint32_t lm [4] ;
+                            vst1q_u32 (lm, cmp) ;
+                            for (int k = 0 ; k < 4 ; k++)
+                            {
+                                if (lm [k])
+                                {
+                                    if (r0 + k < fdr) fdr = r0 + k ;
+                                    break ;
+                                }
+                            }
+                        }
+                        lp += 4 ;
+                    }
+                }
+#endif
                 for ( ; lp < llen ; lp++)
                 {
                     int rl = l_rows [lp] ;
@@ -2317,7 +2593,7 @@ static uint64_t klu_jit_flat_lu_inc_f32
 }
 
 /* Per-column incremental refactor for Contiguous-CSC Flat-LU (FP64) */
-__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+KLU_JIT_AVX512_FMA
 static uint64_t klu_jit_flat_lu_inc_f64
 (
     KluJitState *st,
@@ -2645,15 +2921,15 @@ static uint64_t klu_jit_flat_lu_inc_f64
             }
             else
             {
-                const uint64_t * restrict lx_u64 = (const uint64_t *) lx ;
                 for (int lp = 0 ; lp < llen ; lp++)
                 {
                     int rl = l_rows [lp] ;
                     double nl = X [rl] * inv_u ;
                     X [rl] = 0.0 ;
-                    uint64_t nb ;
+                    uint64_t nb, ob ;
                     memcpy (&nb, &nl, 8) ;
-                    if (nb != lx_u64 [lp])
+                    memcpy (&ob, &lx [lp], 8) ;
+                    if (nb != ob)
                     {
                         lx [lp] = nl ;
                         l_prop = 1 ;
@@ -2704,7 +2980,7 @@ static uint64_t klu_jit_flat_lu_inc_f64
 /* Contiguous-CSC Sparse-RHS Zero-Skipping AVX-512 SpTRSV (FP32 & FP64)       */
 /* -------------------------------------------------------------------------- */
 
-__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+KLU_JIT_AVX512_FMA
 static void klu_jit_flat_csc_sptrsv_f32 (const KluJitState *st, float * restrict X)
 {
     const float * restrict lv      = st->lu_val_f32 ;
@@ -2770,7 +3046,7 @@ static void klu_jit_flat_csc_sptrsv_f32 (const KluJitState *st, float * restrict
     }
 }
 
-__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+KLU_JIT_AVX512_FMA
 static void klu_jit_flat_csc_sptrsv_f64 (const KluJitState *st, double * restrict X)
 {
     const double * restrict lv     = st->lu_val ;
@@ -2838,7 +3114,7 @@ static void klu_jit_flat_csc_sptrsv_f64 (const KluJitState *st, double * restric
 /* L1i-Resident 4-Accumulator + Sparse-Prefix-Skipping Flat-CSR SpTRSV        */
 /* -------------------------------------------------------------------------- */
 
-__attribute__((target("avx2,fma")))
+KLU_JIT_AVX2_FMA
 static inline double flat_dot_seq_f64
 (
     const double * restrict X,
@@ -2866,7 +3142,7 @@ static inline double flat_dot_seq_f64
     return acc ;
 }
 
-__attribute__((target("avx2,fma")))
+KLU_JIT_AVX2_FMA
 static inline double flat_dot_terms_f64
 (
     const double * restrict X,
@@ -2894,7 +3170,7 @@ static inline double flat_dot_terms_f64
     return acc ;
 }
 
-__attribute__((target("avx2,fma")))
+KLU_JIT_AVX2_FMA
 static void klu_jit_flat_csr_sptrsv_f64 (const KluJitState *st, double * restrict X)
 {
     const double * restrict lv      = st->lu_val ;
@@ -2949,7 +3225,7 @@ static void klu_jit_flat_csr_sptrsv_f64 (const KluJitState *st, double * restric
     }
 }
 
-__attribute__((target("avx2,fma")))
+KLU_JIT_AVX2_FMA
 static inline float flat_dot_seq_f32
 (
     const float * restrict X,
@@ -2977,7 +3253,7 @@ static inline float flat_dot_seq_f32
     return acc ;
 }
 
-__attribute__((target("avx2,fma")))
+KLU_JIT_AVX2_FMA
 static inline float flat_dot_terms_f32
 (
     const float * restrict X,
@@ -3005,7 +3281,7 @@ static inline float flat_dot_terms_f32
     return acc ;
 }
 
-__attribute__((target("avx2,fma")))
+KLU_JIT_AVX2_FMA
 static void klu_jit_flat_csr_sptrsv_f32 (const KluJitState *st, float * restrict X)
 {
     const float * restrict lv       = st->lu_val_f32 ;
@@ -3131,7 +3407,7 @@ static void klu_jit_build_equilibration
     st->cached_inv_rs_hash = klu_jit_hash_inv_rs (invRs, n) ;
 }
 
-__attribute__((target("avx512f,avx512vl,avx512dq")))
+KLU_JIT_AVX512
 static void klu_jit_scale_az_avx512
 (
     KluJitState *st,
@@ -3141,6 +3417,7 @@ static void klu_jit_scale_az_avx512
 )
 {
     int nz = st->nz_a ;
+#if defined(__x86_64__)
     if (st->is_fp32)
     {
         float * restrict dst = st->az_scaled_f32 ;
@@ -3171,6 +3448,38 @@ static void klu_jit_scale_az_avx512
     {
         memcpy (st->az_scaled, Az, (size_t) nz * sizeof (double)) ;
     }
+#elif defined(__aarch64__)
+    if (st->is_fp32)
+    {
+        float * restrict dst = st->az_scaled_f32 ;
+        int p = 0 ;
+        for ( ; p + 3 < nz ; p += 4)
+        {
+            float64x2_t m0 = vmulq_f64 (vld1q_f64 (Az + p),     vld1q_f64 (sc + p)) ;
+            float64x2_t m1 = vmulq_f64 (vld1q_f64 (Az + p + 2), vld1q_f64 (sc + p + 2)) ;
+            float32x4_t f4 = vcvt_high_f32_f64 (vcvt_f32_f64 (m0), m1) ;
+            vst1q_f32 (dst + p, f4) ;
+        }
+        for ( ; p < nz ; p++)
+            dst [p] = (float) (Az [p] * sc [p]) ;
+    }
+    else if (has_inv_rs)
+    {
+        double * restrict dst = st->az_scaled ;
+        int p = 0 ;
+        for ( ; p + 3 < nz ; p += 4)
+        {
+            vst1q_f64 (dst + p,     vmulq_f64 (vld1q_f64 (Az + p),     vld1q_f64 (sc + p))) ;
+            vst1q_f64 (dst + p + 2, vmulq_f64 (vld1q_f64 (Az + p + 2), vld1q_f64 (sc + p + 2))) ;
+        }
+        for ( ; p < nz ; p++)
+            dst [p] = Az [p] * sc [p] ;
+    }
+    else
+    {
+        memcpy (st->az_scaled, Az, (size_t) nz * sizeof (double)) ;
+    }
+#endif
 }
 
 static uint64_t klu_jit_run_full_factor
@@ -3363,7 +3672,7 @@ void klu_jit_sync_numeric (klu_numeric *Numeric)
 }
 
 /* -------------------------------------------------------------------------- */
-/* Dual-Accumulator + 11-Register (`xmm4..xmm14`) Belady Optimal Row Dot      */
+/* Dual-Accumulator + 11-Register Belady Optimal Row Dot                      */
 /* -------------------------------------------------------------------------- */
 
 #define KLU_SPTRSV_CACHE_SLOTS 11
@@ -4324,6 +4633,7 @@ static int klu_jit_compile
     st->is_fp32  = klu_jit_decide_fp32 (n, st->is_submatrix, st->exp_fast, has_km, st->force_fp64) ;
     const int is_fp32 = st->is_fp32 ;
     const int esz     = is_fp32 ? 4 : 8 ;
+    (void) esz ;
 
     long long raw_lu_nnz = (long long) Numeric->lnz + (long long) Numeric->unz + (long long) Numeric->nzoff ;
     if (n <= 0 || nz_a <= 0 || raw_lu_nnz > 20000000LL)
@@ -4444,6 +4754,35 @@ static int klu_jit_compile
                 off_col_lu_slot [off_act_total + cnt] = -1 ;
                 off_sync        [off_act_total + cnt].col = k ;
                 cnt++ ;
+            }
+        }
+        /* Keep off_col_rows strictly ascending per column so contiguous supernode
+         * checks (rows[p+k] == rows[p] + k) in flat_scatter_f{32,64} are exact! */
+        if (cnt > 1)
+        {
+            int *r_arr = off_col_rows + off_act_total ;
+            int *a_arr = off_col_az   + off_act_total ;
+            int *o_arr = off_col_opos + off_act_total ;
+            static const int gaps [8] = { 701, 301, 132, 57, 23, 10, 4, 1 } ;
+            for (int gi = 0 ; gi < 8 ; gi++)
+            {
+                int gap = gaps [gi] ;
+                if (gap >= cnt) continue ;
+                for (int i = gap ; i < cnt ; i++)
+                {
+                    int rv = r_arr [i], av = a_arr [i], ov = o_arr [i] ;
+                    int j = i ;
+                    while (j >= gap && r_arr [j - gap] > rv)
+                    {
+                        r_arr [j] = r_arr [j - gap] ;
+                        a_arr [j] = a_arr [j - gap] ;
+                        o_arr [j] = o_arr [j - gap] ;
+                        j -= gap ;
+                    }
+                    r_arr [j] = rv ;
+                    a_arr [j] = av ;
+                    o_arr [j] = ov ;
+                }
             }
         }
         cols [k].off_len = cnt ;
@@ -4619,6 +4958,19 @@ static int klu_jit_compile
      *   - <10,000 matrices (pll, sar12, sdm16, ti12, opa1k): Register-Pinned Unrolled x86-64 JIT for LU,
      *     paired with L1i-resident 4-Accumulator Flat-CSR SpTRSV whenever SpTRSV code > 450 KB (sdm16, ti12)
      *     so Unrolled LU machine code stays resident in Zen 5's 1 MiB L2 cache without SpTRSV eviction! */
+#if defined(__aarch64__)
+    /* On AArch64 RISC load-store, unrolled LU averages ~14-15 B/flop (FP64) / ~10 B/flop (FP32).
+     * Keep Tier-A unrolled LU inside ~3.2 MiB (covers pll_ring, sar12, sdm16), and keep
+     * unrolled SpTRSV <= 450 KB (L1i/L2-safe, so sdm16 uses Flat-CSR SpTRSV without evicting LU!),
+     * while large >3.2 MiB LU / >=10k decks (ti12, riscv) use Tier-B Contiguous-CSC Flat-LU! */
+    size_t est_lu_bytes = (size_t) act_flops * (is_fp32 ? 10u : 14u)
+                        + ((size_t) off_act_total + pool_len + (size_t) u_act_total) * 10u
+                        + (size_t) n * 32u ;
+    size_t est_sptrsv_bytes = ((size_t) off_act_total + pool_len + (size_t) u_act_total) * (is_fp32 ? 11u : 15u)
+                            + (size_t) n * 24u ;
+    int use_flat_lu  = (g_jit_avx512_ok && (est_lu_bytes > g_jit_flat_lu_b || n >= 10000)) ? 1 : 0 ;
+    int use_flat_csr = (!use_flat_lu && est_sptrsv_bytes > g_jit_flat_slv_b) ? 1 : 0 ;
+#else
     size_t est_lu_bytes = (size_t) act_flops * (is_fp32 ? 5u : 7u)
                         + ((size_t) off_act_total + pool_len + (size_t) u_act_total) * 8u
                         + (size_t) n * 24u ;
@@ -4626,6 +4978,7 @@ static int klu_jit_compile
                             + (size_t) n * 24u ;
     int use_flat_lu  = (g_jit_avx512_ok && (est_lu_bytes > g_jit_flat_lu_b || n >= 10000)) ? 1 : 0 ;
     int use_flat_csr = (!use_flat_lu && est_sptrsv_bytes > g_jit_flat_slv_b) ? 1 : 0 ;
+#endif
     if (!use_flat_lu)
     {
         size_t need_code = est_lu_bytes + (use_flat_csr ? 0u : est_sptrsv_bytes) ;
@@ -4652,6 +5005,7 @@ static int klu_jit_compile
     CsrTerm *off_csr = NULL, *l_csr = NULL, *u_csr = NULL ;
     int *off_rp = NULL, *l_rp = NULL, *u_rp = NULL ;
     int csr_base_slot = (int) cur_lu_slot ;
+    (void) csr_base_slot ;
 
     if (use_flat_lu)
     {
@@ -5067,7 +5421,7 @@ static int klu_jit_compile
     else
     {
         /* ------------------------------------------------------------------ */
-        /* 4B. Build L2-Resident 512-Unit Unrolled x86-64 Machine-Code Tier   */
+        /* 4B. Build L2-Resident 512-Unit Unrolled Machine-Code Tier          */
         /* ------------------------------------------------------------------ */
         free (off_col_rows) ;
         int *col_to_unit = (int *) malloc ((size_t) n * sizeof (int)) ;
@@ -5300,8 +5654,12 @@ static int klu_jit_compile
                         emit_vmovsd_st (&jb, db, dd, 0) ;
                     }
                 }
+#if defined(__x86_64__)
                 jb_put (&jb, 0x31) ; jb_put (&jb, 0xC0) ;
                 emit_ret (&jb) ;
+#elif defined(__aarch64__)
+                emit_ret_zero (&jb) ;
+#endif
             }
             else if (u >= u_l0_base && u < u_l0_base + n_u0)
             {
@@ -5335,6 +5693,7 @@ static int klu_jit_compile
 
         jb_align64 (&jb) ;
         size_t factor_all_off = jb.len ;
+#if defined(__x86_64__)
         jb_put (&jb, 0x53) ;
         jb_put (&jb, 0x31) ; jb_put (&jb, 0xDB) ;
         for (int u = 0 ; u < n_units && !jb.oom ; u++)
@@ -5345,6 +5704,9 @@ static int klu_jit_compile
         jb_put (&jb, 0x48) ; jb_put (&jb, 0x89) ; jb_put (&jb, 0xD8) ;
         jb_put (&jb, 0x5B) ;
         emit_ret (&jb) ;
+#elif defined(__aarch64__)
+        emit_factor_all_a64 (&jb, unit_code_off, n_units) ;
+#endif
 
         /* Emit Unrolled Row-Major CSR `jit_sptrsv` ONLY when !use_flat_csr (compact L2-resident code) */
         size_t sptrsv_off = 0 ;
@@ -5787,6 +6149,9 @@ static int klu_jit_compile
         }
         memcpy (exec_mem, jb.data, total_code) ;
         jb_free (&jb) ;
+#if defined(__aarch64__)
+        __builtin___clear_cache ((char *) exec_mem, (char *) exec_mem + total_code) ;
+#endif
 
         if (mprotect (exec_mem, mmap_sz, PROT_READ | PROT_EXEC) != 0)
         {
@@ -6177,6 +6542,7 @@ void klu_jit_post_std_refactor
     }
 }
 
+#if defined(__x86_64__)
 /* -------------------------------------------------------------------------- */
 /* Zero-Branch Dirty-Unit Scan + Pre-Scaling for Unrolled JIT Tier            */
 /* -------------------------------------------------------------------------- */
@@ -6452,6 +6818,138 @@ static void klu_jit_scan_and_scale_units
 
     memcpy (out_w, dw, sizeof (dw)) ;
 }
+#elif defined(__aarch64__)
+static void klu_jit_scan_and_scale_units
+(
+    const double * restrict Az,
+    double * restrict az_prev,
+    const double * restrict az_scale,
+    double * restrict az_scaled,
+    float * restrict az_scaled_f32,
+    const uint16_t * restrict umap,
+    int nz,
+    int is_fp32,
+    int has_scale,
+    double rel_tol,
+    uint64_t * restrict out_w
+)
+{
+    uint64_t dw [KLU_JIT_MASK_WORDS] = { 0ULL } ;
+    const uint64_t * restrict az_u64 = (const uint64_t *) Az ;
+    uint64_t * restrict prev_u64     = (uint64_t *) az_prev ;
+    int p = 0 ;
+
+    if (rel_tol <= 0.0)
+    {
+        for ( ; p + 3 < nz ; p += 4)
+        {
+            uint64x2_t c0 = vld1q_u64 (az_u64 + p) ;
+            uint64x2_t o0 = vld1q_u64 (prev_u64 + p) ;
+            uint64x2_t c1 = vld1q_u64 (az_u64 + p + 2) ;
+            uint64x2_t o1 = vld1q_u64 (prev_u64 + p + 2) ;
+            uint64x2_t eq = vandq_u64 (vceqq_u64 (c0, o0), vceqq_u64 (c1, o1)) ;
+            if (__builtin_expect (vminvq_u32 (vreinterpretq_u32_u64 (eq)) != 0u, 1))
+                continue ;
+
+            vst1q_u64 (prev_u64 + p,     c0) ;
+            vst1q_u64 (prev_u64 + p + 2, c1) ;
+            float64x2_t d0 = vreinterpretq_f64_u64 (c0) ;
+            float64x2_t d1 = vreinterpretq_f64_u64 (c1) ;
+            if (has_scale || is_fp32)
+            {
+                d0 = vmulq_f64 (d0, vld1q_f64 (az_scale + p)) ;
+                d1 = vmulq_f64 (d1, vld1q_f64 (az_scale + p + 2)) ;
+            }
+            if (is_fp32)
+                vst1q_f32 (az_scaled_f32 + p, vcvt_high_f32_f64 (vcvt_f32_f64 (d0), d1)) ;
+            else
+            {
+                vst1q_f64 (az_scaled + p,     d0) ;
+                vst1q_f64 (az_scaled + p + 2, d1) ;
+            }
+
+            if (vgetq_lane_u64 (c0, 0) != vgetq_lane_u64 (o0, 0))
+            { uint16_t u = umap [p + 0] ; if (u < KLU_JIT_MAX_UNITS) dw [u >> 6] |= (1ULL << (u & 63)) ; }
+            if (vgetq_lane_u64 (c0, 1) != vgetq_lane_u64 (o0, 1))
+            { uint16_t u = umap [p + 1] ; if (u < KLU_JIT_MAX_UNITS) dw [u >> 6] |= (1ULL << (u & 63)) ; }
+            if (vgetq_lane_u64 (c1, 0) != vgetq_lane_u64 (o1, 0))
+            { uint16_t u = umap [p + 2] ; if (u < KLU_JIT_MAX_UNITS) dw [u >> 6] |= (1ULL << (u & 63)) ; }
+            if (vgetq_lane_u64 (c1, 1) != vgetq_lane_u64 (o1, 1))
+            { uint16_t u = umap [p + 3] ; if (u < KLU_JIT_MAX_UNITS) dw [u >> 6] |= (1ULL << (u & 63)) ; }
+        }
+        for ( ; p < nz ; p++)
+        {
+            uint64_t c = az_u64 [p] ;
+            if (c != prev_u64 [p])
+            {
+                prev_u64 [p] = c ;
+                double sv = (has_scale || is_fp32) ? (Az [p] * az_scale [p]) : Az [p] ;
+                if (is_fp32) az_scaled_f32 [p] = (float) sv ;
+                else         az_scaled [p]     = sv ;
+                uint16_t u = umap [p] ;
+                if (u < KLU_JIT_MAX_UNITS)
+                    dw [u >> 6] |= (1ULL << (u & 63)) ;
+            }
+        }
+    }
+    else
+    {
+        float64x2_t vrel = vdupq_n_f64 (rel_tol) ;
+        for ( ; p + 3 < nz ; p += 4)
+        {
+            uint64x2_t c0 = vld1q_u64 (az_u64 + p) ;
+            uint64x2_t o0 = vld1q_u64 (prev_u64 + p) ;
+            uint64x2_t c1 = vld1q_u64 (az_u64 + p + 2) ;
+            uint64x2_t o1 = vld1q_u64 (prev_u64 + p + 2) ;
+            uint64x2_t eq = vandq_u64 (vceqq_u64 (c0, o0), vceqq_u64 (c1, o1)) ;
+            if (__builtin_expect (vminvq_u32 (vreinterpretq_u32_u64 (eq)) != 0u, 1))
+                continue ;
+
+            float64x2_t cd0 = vreinterpretq_f64_u64 (c0), od0 = vreinterpretq_f64_u64 (o0) ;
+            float64x2_t cd1 = vreinterpretq_f64_u64 (c1), od1 = vreinterpretq_f64_u64 (o1) ;
+            uint64x2_t le0 = vcleq_f64 (vabdq_f64 (cd0, od0), vmulq_f64 (vabsq_f64 (od0), vrel)) ;
+            uint64x2_t le1 = vcleq_f64 (vabdq_f64 (cd1, od1), vmulq_f64 (vabsq_f64 (od1), vrel)) ;
+            uint64x2_t all_le = vandq_u64 (le0, le1) ;
+            if (vminvq_u32 (vreinterpretq_u32_u64 (all_le)) != 0u)
+                continue ;
+
+            uint64_t m0 = vgetq_lane_u64 (le0, 0), m1 = vgetq_lane_u64 (le0, 1) ;
+            uint64_t m2 = vgetq_lane_u64 (le1, 0), m3 = vgetq_lane_u64 (le1, 1) ;
+            uint64_t masks [4] = { m0, m1, m2, m3 } ;
+            for (int lane = 0 ; lane < 4 ; lane++)
+            {
+                if (!masks [lane])
+                {
+                    int idx = p + lane ;
+                    double c = Az [idx] ;
+                    az_prev [idx] = c ;
+                    double sv = (has_scale || is_fp32) ? (c * az_scale [idx]) : c ;
+                    if (is_fp32) az_scaled_f32 [idx] = (float) sv ;
+                    else         az_scaled [idx]     = sv ;
+                    uint16_t u = umap [idx] ;
+                    if (u < KLU_JIT_MAX_UNITS)
+                        dw [u >> 6] |= (1ULL << (u & 63)) ;
+                }
+            }
+        }
+        for ( ; p < nz ; p++)
+        {
+            double c = Az [p], o = az_prev [p] ;
+            if (!(fabs (c - o) <= rel_tol * fabs (o)))
+            {
+                az_prev [p] = c ;
+                double sv = (has_scale || is_fp32) ? (c * az_scale [p]) : c ;
+                if (is_fp32) az_scaled_f32 [p] = (float) sv ;
+                else         az_scaled [p]     = sv ;
+                uint16_t u = umap [p] ;
+                if (u < KLU_JIT_MAX_UNITS)
+                    dw [u >> 6] |= (1ULL << (u & 63)) ;
+            }
+        }
+    }
+    memcpy (out_w, dw, sizeof (dw)) ;
+}
+#endif /* defined(__x86_64__) / defined(__aarch64__) */
 
 /* -------------------------------------------------------------------------- */
 /* Hook 2: Fast Incremental JIT / Contiguous-CSC Refactorization              */

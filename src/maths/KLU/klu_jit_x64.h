@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#if defined(__x86_64__) && defined(__linux__) && !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL
+#if (defined(__x86_64__) || defined(__aarch64__)) && defined(__linux__) && !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL
 #define KLU_JIT_X64_AVAILABLE 1
 
 /* Observe transient passive R+C base vs nonlinear device stamps on KLUmatrix

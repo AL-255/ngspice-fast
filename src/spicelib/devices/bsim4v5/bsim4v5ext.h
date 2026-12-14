@@ -39,12 +39,10 @@ extern int BSIM4v5loadKluPar (GENmodel*, CKTcircuit*, double*, double*) ;
 extern int BSIM4v5convTestAvx(GENmodel*, CKTcircuit*);
 extern int BSIM4v5truncAvx(GENmodel*, CKTcircuit*, double*);
 extern void BSIM4v5freeAvxLatent(void*);
-extern int BSIM4v5AvxNeedAosSync;
-#if NGSPICE_OPT_ZEN4
 extern int BSIM4v5canStep0Delta(GENmodel*, CKTcircuit*);
 extern int BSIM4v5loadKluParStep0Delta(GENmodel*, CKTcircuit*, double*, double*, int*);
 extern void BSIM4v5restampAvxStep0(GENmodel*, CKTcircuit*, double*, double*);
-#endif
+extern int BSIM4v5AvxNeedAosSync;
 #if NGSPICE_OPT_APPLE
 struct sBSIM4v5model;
 extern void BSIM4v5freeApplePack(struct sBSIM4v5model*);

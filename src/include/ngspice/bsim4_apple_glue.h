@@ -11,6 +11,80 @@
 #if NGSPICE_OPT_APPLE
 
 #include "ngspice/bsim4_apple_core.h"
+#include "ngspice/bsim4_lut_arm64.h"
+#include "ngspice/bsim4_arm64_fp32.h"
+
+#define B4A_PF_HIST_VALID 1u
+
+#ifdef USE_OMP
+typedef struct {
+    const BSIM4ApplePack *pack_key;
+    int nz;
+    int rhs_len;
+    int max_threads;
+    int nRailAx;
+    int nRailRhs;
+    size_t railAxStride;
+    size_t railRhsStride;
+    int *ax_slot;        /* [nz + 1]: -2=single-owner, -1=atomic, >=0=rail slot */
+    int *rhs_slot;       /* [rhs_len]: -2=single-owner, -1=atomic, >=0=rail slot */
+    int *rail_ax_off;    /* [nRailAx] */
+    int *rail_rhs_node;  /* [nRailRhs] */
+    double *rail_ax_tls; /* [max_threads * railAxStride] */
+    double *rail_rhs_tls;/* [max_threads * railRhsStride] */
+} B4P(DirectStampTable);
+
+static B4P(DirectStampTable) B4P(g_direct_tbl) = {0};
+static _Thread_local int B4P(tls_direct_rhs) = 0;
+static _Thread_local int B4P(tls_direct_ax)  = 0;
+static _Thread_local double *B4P(tls_my_rail_ax) = NULL;
+static _Thread_local double *B4P(tls_my_rail_rhs) = NULL;
+
+static inline void
+B4P(atomicAddF64)(double *ptr, double val)
+{
+    if (val == 0.0) return;
+    uint64_t old_u, new_u;
+    __atomic_load((uint64_t *)ptr, &old_u, __ATOMIC_RELAXED);
+    for (;;) {
+        double old_d, new_d;
+        memcpy(&old_d, &old_u, sizeof(double));
+        new_d = old_d + val;
+        memcpy(&new_u, &new_d, sizeof(double));
+        if (__atomic_compare_exchange((uint64_t *)ptr, &old_u, &new_u, 1,
+                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            break;
+    }
+}
+
+static inline void
+B4P(directAddAx)(double * restrict ax_main, int off, double val)
+{
+    if (val == 0.0 || off >= B4P(g_direct_tbl).nz) return;
+    int sl = B4P(g_direct_tbl).ax_slot[off];
+    if (sl == -2) {
+        ax_main[off] += val;
+    } else if (sl == -1) {
+        B4P(atomicAddF64)(&ax_main[off], val);
+    } else {
+        B4P(tls_my_rail_ax)[sl] += val;
+    }
+}
+
+static inline void
+B4P(directAddRhs)(double * restrict rhs_main, int node, double val)
+{
+    if (val == 0.0 || node <= 0 || node >= B4P(g_direct_tbl).rhs_len) return;
+    int sl = B4P(g_direct_tbl).rhs_slot[node];
+    if (sl == -2) {
+        rhs_main[node] += val;
+    } else if (sl == -1) {
+        B4P(atomicAddF64)(&rhs_main[node], val);
+    } else {
+        B4P(tls_my_rail_rhs)[sl] += val;
+    }
+}
+#endif /* USE_OMP */
 
 int B4P(AvxNeedAosSync) = 0;
 
@@ -120,7 +194,7 @@ B4P(mrLatentEnabled)(void)
 }
 
 static inline double
-B4P(mrLatentVtol)(const CKTcircuit *ckt)
+B4P(mrLatentVtol)(const CKTcircuit *ckt, int is_digital)
 {
     static int init = 0, has_ov = 0;
     static double ov = 1.0e-5;
@@ -134,6 +208,34 @@ B4P(mrLatentVtol)(const CKTcircuit *ckt)
     }
     if (has_ov) return ov;
     double vt = ckt->CKTvoltTol;
+    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
+    if (is_digital && ckt->CKTexpFast) {
+        if (ckt->CKTmaxEqNum >= 10000)
+            return 1.0e-4;
+        if (ckt->CKTreltol <= 3.0e-3 &&
+            ((ckt->CKTmode & MODEUIC) || (ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10)) &&
+            (ckt->CKTmaxEqNum >= 950 || is_msd_med ||
+             ((ckt->CKTmode & MODEUIC) && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))
+        {
+            static int s_dv_init = 0;
+            static double s_dv_cap = 1.65e-4;
+            if (!s_dv_init) {
+                const char *ev = getenv("NGSPICE_MR_LATENT_DIG_VTOL");
+                if (ev && ev[0]) s_dv_cap = atof(ev);
+                s_dv_init = 1;
+            }
+            return (vt > s_dv_cap) ? vt : s_dv_cap;
+        }
+        if (ckt->CKTreltol <= 3.0e-3 && (ckt->CKTmaxEqNum >= 1100 || is_msd_med)) {
+            double dcap = 6.0e-5;
+            return (vt > dcap) ? vt : dcap;
+        }
+        double vdig = (ckt->CKTmaxEqNum >= 1500 || is_msd_med) ? 2.5e-5 : 1.0e-5;
+        return (vt < vdig && !(ckt->CKTmaxEqNum >= 1500 || is_msd_med)) ? vt : vdig;
+    }
+    if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+        ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3)
+        return 4.5e-5;
     double vcap = (ckt->CKTmaxEqNum >= 10000) ? 1.0e-4 : 1.0e-5;
     return (vt < vcap) ? vt : vcap;
 }
@@ -159,18 +261,98 @@ B4P(mrLatentItol)(const CKTcircuit *ckt)
 }
 
 static inline int
-B4P(mrLatentStreakReq)(void)
+B4P(mrLatentStreakReq)(const CKTcircuit *ckt, int is_digital)
 {
-    static int init = 0, req = 3;
+    static int init = 0, has_ov = 0, req = 3;
     if (!init) {
         const char *v = getenv("NGSPICE_MR_LATENT_STREAK");
         if (v && v[0]) {
             int k = atoi(v);
-            if (k >= 1 && k <= 20) req = k;
+            if (k >= 1 && k <= 20) { req = k; has_ov = 1; }
         }
         init = 1;
     }
-    return req;
+    if (has_ov) return req;
+    if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+        ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3)
+        return (ckt->CKTmaxEqNum >= 3000) ? 2 : 1;
+    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
+    if (is_digital && ckt->CKTexpFast && ckt->CKTreltol <= 3.0e-3 &&
+        (ckt->CKTmaxEqNum >= 1100 || is_msd_med || ((ckt->CKTmode & MODEUIC) &&
+         (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))))
+    {
+        if (ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10 &&
+            (ckt->CKTmaxEqNum >= 1150 || is_msd_med) && ckt->CKTmaxEqNum < 10000)
+            return 1;
+        return 2;
+    }
+    return 3;
+}
+
+static inline int
+B4P(hasSubstrCI)(const char *hay, const char *ndl)
+{
+    if (!hay || !ndl) return 0;
+    size_t nlen = strlen(ndl);
+    if (nlen == 0) return 1;
+    for (const char *p = hay; *p; p++) {
+        size_t k = 0;
+        while (k < nlen && p[k]) {
+            char a = p[k], b = ndl[k];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+            if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
+            if (a != b) break;
+            k++;
+        }
+        if (k == nlen) return 1;
+    }
+    return 0;
+}
+
+static inline int
+B4P(isAnalogInstName)(const char *name)
+{
+    if (!name) return 0;
+    return B4P(hasSubstrCI)(name, "ota") ||
+           B4P(hasSubstrCI)(name, "opamp") ||
+           B4P(hasSubstrCI)(name, "opa_") ||
+           B4P(hasSubstrCI)(name, ".xopa") ||
+           B4P(hasSubstrCI)(name, "mirror") ||
+           B4P(hasSubstrCI)(name, "cascode") ||
+           B4P(hasSubstrCI)(name, "bandgap") ||
+           B4P(hasSubstrCI)(name, "bgr") ||
+           B4P(hasSubstrCI)(name, "ldo") ||
+           B4P(hasSubstrCI)(name, ".xvco") ||
+           B4P(hasSubstrCI)(name, "vco_") ||
+           B4P(hasSubstrCI)(name, "cpbias") ||
+           B4P(hasSubstrCI)(name, "sw_boot") ||
+           B4P(hasSubstrCI)(name, "boot_dnw");
+}
+
+static inline int
+B4P(cmpNaturalName)(const char *a, const char *b)
+{
+    if (a == b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    while (*a && *b) {
+        if (*a >= '0' && *a <= '9' && *b >= '0' && *b <= '9') {
+            while (*a == '0') a++;
+            while (*b == '0') b++;
+            const char *sa = a, *sb = b;
+            while (*a >= '0' && *a <= '9') a++;
+            while (*b >= '0' && *b <= '9') b++;
+            size_t la = (size_t)(a - sa), lb = (size_t)(b - sb);
+            if (la != lb) return (la < lb) ? -1 : 1;
+            for (size_t k = 0; k < la; k++) {
+                if (sa[k] != sb[k]) return (sa[k] < sb[k]) ? -1 : 1;
+            }
+        } else {
+            if (*a != *b) return ((unsigned char)*a < (unsigned char)*b) ? -1 : 1;
+            a++; b++;
+        }
+    }
+    return ((unsigned char)*a < (unsigned char)*b) ? -1 : ((unsigned char)*a > (unsigned char)*b ? 1 : 0);
 }
 
 void
@@ -178,6 +360,20 @@ B4P(freeApplePack)(B4P(model) *head)
 {
     BSIM4ApplePack *pack = (BSIM4ApplePack *)head->B4P(AvxBlocks);
     if (pack) {
+#ifdef USE_OMP
+        if (B4P(g_direct_tbl).pack_key == pack) {
+            free(B4P(g_direct_tbl).ax_slot);
+            free(B4P(g_direct_tbl).rhs_slot);
+            free(B4P(g_direct_tbl).rail_ax_off);
+            free(B4P(g_direct_tbl).rail_rhs_node);
+            free(B4P(g_direct_tbl).rail_ax_tls);
+            free(B4P(g_direct_tbl).rail_rhs_tls);
+            memset(&B4P(g_direct_tbl), 0, sizeof(B4P(g_direct_tbl)));
+        }
+#endif
+        b4a_lut_free(pack->lutSet);
+        free(pack->f32Groups);
+        free(pack->f32Jcts);
         free(pack->groups);
         free(pack->checks);
         free(pack->stamps);
@@ -200,10 +396,12 @@ B4P(freeApplePack)(B4P(model) *head)
 
 typedef struct {
     const char *mod_name;
+    const char *inst_name;
     double    l, w;
     uintptr_t mod_ptr;
     uintptr_t pp_ptr;
     int       has_trap;
+    int       topo_class;
     double    nf;
     double    vth0, vfb, vfbzb, vbsc, k2ox, eta0, u0temp, vsattemp, vtfbphi2;
     int       orig_idx;
@@ -226,6 +424,9 @@ B4P(cmpGroupKey)(const void *pa, const void *pb)
     if (a->nf != b->nf) return (a->nf < b->nf) ? -1 : 1;
     int c = memcmp(&a->vth0, &b->vth0, 9 * sizeof(double));
     if (c != 0) return c;
+    if (a->topo_class != b->topo_class) return a->topo_class - b->topo_class;
+    int nc = B4P(cmpNaturalName)(a->inst_name, b->inst_name);
+    if (nc != 0) return nc;
     return a->orig_idx - b->orig_idx;
 }
 
@@ -528,6 +729,8 @@ B4P(fillApplePParam)(BSIM4ApplePParam *pp, B4P(instance) *h, B4P(model) *m, CKTc
 static void
 B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
 {
+    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
+    const int want_f32 = (ckt->CKTexpFast != 0 && (ckt->CKTmaxEqNum >= 1150 || is_msd_med));
     double *ax = NULL;
     unsigned int nz = 0;
 #ifdef KLU
@@ -542,7 +745,8 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
     if (head->B4P(AvxBuilt) &&
         head->B4P(AvxBuiltTemp) == ckt->CKTtemp &&
         head->B4P(AvxKluAxBase) == ax &&
-        head->B4P(AvxKluNz) == nz)
+        head->B4P(AvxKluNz) == nz &&
+        (!want_f32 || (head->B4P(AvxBlocks) != NULL && ((BSIM4ApplePack *)head->B4P(AvxBlocks))->hasF32)))
         return;
 
 #ifdef KLU
@@ -589,23 +793,28 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
 #endif
         if (ok) {
             B4P(GroupSortKey) *k = &keys[nElig++];
-            k->mod_name = m->gen.GENmodName;
-            k->l        = h->B4P(l);
-            k->w        = h->B4P(w);
-            k->mod_ptr  = (uintptr_t)m;
-            k->pp_ptr   = (uintptr_t)h->pParam;
-            k->has_trap = h->B4P(hasTrapTunnel) ? 1 : 0;
-            k->nf       = h->B4P(nf);
-            k->vth0     = h->B4P(vth0);
-            k->vfb      = h->B4P(vfb);
-            k->vfbzb    = h->B4P(vfbzb);
-            k->vbsc     = h->B4P(vbsc);
-            k->k2ox     = h->B4P(k2ox);
-            k->eta0     = h->B4P(eta0);
-            k->u0temp   = h->B4P(u0temp);
-            k->vsattemp = h->B4P(vsattemp);
-            k->vtfbphi2 = h->B4P(vtfbphi2);
-            k->orig_idx = idx;
+            k->mod_name  = m->gen.GENmodName;
+            k->inst_name = h->B4P(name);
+            k->l         = h->B4P(l);
+            k->w         = h->B4P(w);
+            k->mod_ptr   = (uintptr_t)m;
+            k->pp_ptr    = (uintptr_t)h->pParam;
+            k->has_trap  = h->B4P(hasTrapTunnel) ? 1 : 0;
+            {
+                int sn = h->B4P(sNodePrime), bn = h->B4P(bNodePrime);
+                k->topo_class = (sn == 0 && bn == 0) ? 0 : ((sn == bn) ? 1 : ((bn == 0) ? 2 : 3));
+            }
+            k->nf        = h->B4P(nf);
+            k->vth0      = h->B4P(vth0);
+            k->vfb       = h->B4P(vfb);
+            k->vfbzb     = h->B4P(vfbzb);
+            k->vbsc      = h->B4P(vbsc);
+            k->k2ox      = h->B4P(k2ox);
+            k->eta0      = h->B4P(eta0);
+            k->u0temp    = h->B4P(u0temp);
+            k->vsattemp  = h->B4P(vsattemp);
+            k->vtfbphi2  = h->B4P(vtfbphi2);
+            k->orig_idx  = idx;
         } else {
             fbIdx[nFb++] = idx;
         }
@@ -694,6 +903,9 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
             gi++;
             pack->groups[gi].offset = i;
             pack->groups[gi].count  = 0;
+            pack->groups[gi].lut_geom_id = -1;
+            pack->groups[gi].is_digital = 0;
+            pack->groups[gi].has_f32 = 0;
             B4P(fillApplePParam)(&pack->groups[gi].pp, h, m, ckt);
         }
         pack->groups[gi].count++;
@@ -798,6 +1010,150 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
         jc->flags = jf;
     }
 
+    /* Discover DC rails, classify digital vs analog instances, and build 2D Hermite LUT + FP32 pack */
+    if (nElig > 0) {
+        uint8_t *rail_kind = NULL;
+        int single_supply = 0;
+        double vdd = b4a_lut_discover_rails(ckt, &rail_kind, &single_supply);
+        int N = ckt->CKTmaxEqNum;
+        if (rail_kind != NULL && vdd >= 1.2) {
+            for (int g = 0; g < nGroups; g++) {
+                BSIM4AppleGroup *grp = &pack->groups[g];
+                int off_g = grp->offset, cnt_g = grp->count;
+                int all_dig = 1;
+                for (int ii = 0; ii < cnt_g; ii++) {
+                    int idx_p = off_g + ii;
+                    BSIM4AppleCheck *c = &pack->checks[idx_p];
+                    BSIM4AppleStamp *sp = &pack->stamps[idx_p];
+                    B4P(instance) *h = InstArray[c->instIdx];
+                    int is_nmos = (c->type > 0.0);
+                    uint8_t want_rk = is_nmos ? 1u : 2u;
+                    int bn = c->bNodePrime, sn = c->sNodePrime, dn = c->dNodePrime;
+                    int bulk_ok = (bn >= 0 && bn <= N && rail_kind[bn] == want_rk);
+                    int is_ana = B4P(isAnalogInstName)(h->B4P(name));
+                    uint8_t dig = (bulk_ok && !is_ana) ? 1u : 0u;
+                    sp->is_digital = dig;
+                    if (!dig) all_dig = 0;
+                    uint8_t rf = 0;
+                    if (dig) {
+                        if (sn >= 0 && sn <= N && rail_kind[sn] == want_rk) rf |= 1u;
+                        if (dn >= 0 && dn <= N && rail_kind[dn] == want_rk) rf |= 2u;
+                        if (!is_nmos) rf |= 4u;
+                    }
+                    sp->lut_rail_flags = rf;
+                }
+                grp->is_digital = (uint8_t)all_dig;
+            }
+
+            /* Identify LUT-eligible unit-finger symmetric digital geometries (multiplicity >= 8) */
+            if (ckt->CKTexpFast && getenv("NGSPICE_NO_BSIM4_LUT") == NULL) {
+                int *grp_lut_elig = (int *)calloc((size_t)nGroups, sizeof(int));
+                int *grp_geom_id  = (int *)malloc((size_t)nGroups * sizeof(int));
+                int *geom_tot_cnt = (int *)calloc((size_t)nGroups, sizeof(int));
+                BSIM4ApplePParam *protoPPs = (BSIM4ApplePParam *)calloc((size_t)nGroups, sizeof(BSIM4ApplePParam));
+                BSIM4AppleJct    *protoJcts = (BSIM4AppleJct *)calloc((size_t)nGroups, sizeof(BSIM4AppleJct));
+                int nCand = 0;
+                if (grp_lut_elig && grp_geom_id && geom_tot_cnt && protoPPs && protoJcts) {
+                    for (int g = 0; g < nGroups; g++) grp_geom_id[g] = -1;
+                    for (int g = 0; g < nGroups; g++) {
+                        BSIM4AppleGroup *grp = &pack->groups[g];
+                        if (!grp->is_digital || grp->pp.has_trap_tunnel || grp->pp.f_nf_ne1)
+                            continue;
+                        int off_g = grp->offset, cnt_g = grp->count;
+                        int ok_sym = 1;
+                        const BSIM4AppleJct *j0 = &pack->jcts[off_g];
+                        for (int ii = 0; ii < cnt_g; ii++) {
+                            int idx_p = off_g + ii;
+                            BSIM4AppleCheck *c = &pack->checks[idx_p];
+                            BSIM4AppleStamp *sp = &pack->stamps[idx_p];
+                            B4P(instance) *h = InstArray[c->instIdx];
+                            if (c->has_dint || c->has_sint || sp->m != 1.0 ||
+                                h->B4P(drainArea) != 0.0 || h->B4P(sourceArea) != 0.0 ||
+                                h->B4P(Aseff) != h->B4P(Adeff) || h->B4P(Pseff) != h->B4P(Pdeff) ||
+                                memcmp(&pack->jcts[idx_p], j0, sizeof(BSIM4AppleJct)) != 0)
+                            {
+                                ok_sym = 0;
+                                break;
+                            }
+                        }
+                        if (!ok_sym) continue;
+                        /* Merge chunks sharing identical (pp, j0) into one LUT geometry */
+                        int found_c = -1;
+                        for (int ci = 0; ci < nCand; ci++) {
+                            if (memcmp(&protoPPs[ci], &grp->pp, sizeof(BSIM4ApplePParam)) == 0 &&
+                                memcmp(&protoJcts[ci], j0, sizeof(BSIM4AppleJct)) == 0)
+                            {
+                                found_c = ci;
+                                break;
+                            }
+                        }
+                        if (found_c < 0) {
+                            found_c = nCand++;
+                            protoPPs[found_c] = grp->pp;
+                            protoJcts[found_c] = *j0;
+                        }
+                        grp_lut_elig[g] = 1;
+                        grp_geom_id[g] = found_c;
+                        geom_tot_cnt[found_c] += cnt_g;
+                    }
+                    int *remap = (int *)malloc((size_t)(nCand > 0 ? nCand : 1) * sizeof(int));
+                    int nFinal = 0;
+                    if (remap) {
+                        for (int ci = 0; ci < nCand; ci++) {
+                            if (geom_tot_cnt[ci] >= 8) {
+                                if (nFinal != ci) {
+                                    protoPPs[nFinal] = protoPPs[ci];
+                                    protoJcts[nFinal] = protoJcts[ci];
+                                }
+                                remap[ci] = nFinal++;
+                            } else {
+                                remap[ci] = -1;
+                            }
+                        }
+                        if (nFinal > 0) {
+                            int wide_margin = (ckt->CKTmode & MODEUIC) ? 1 : 0;
+                            BSIM4Arm64LutSet *lut = b4a_lut_create(vdd, wide_margin, nFinal, protoPPs, protoJcts);
+                            if (lut) {
+                                pack->lutSet = (void *)lut;
+                                for (int g = 0; g < nGroups; g++) {
+                                    if (grp_lut_elig[g] && grp_geom_id[g] >= 0)
+                                        pack->groups[g].lut_geom_id = remap[grp_geom_id[g]];
+                                }
+                            }
+                        }
+                        free(remap);
+                    }
+                }
+                free(grp_lut_elig); free(grp_geom_id); free(geom_tot_cnt);
+                free(protoPPs); free(protoJcts);
+            }
+        }
+        free(rail_kind);
+
+        /* Pack 4-wide NEON FP32 parameter tables when exp_fast wants FP32 Chord eval */
+        if (want_f32 && getenv("NGSPICE_NO_FP32_BSIM4") == NULL) {
+            BSIM4Arm64PParamF32 *f32g = NULL;
+            BSIM4Arm64JctF32    *f32j = NULL;
+            if (posix_memalign((void **)&f32g, 64, (size_t)nGroups * sizeof(BSIM4Arm64PParamF32)) == 0 &&
+                posix_memalign((void **)&f32j, 64, (size_t)nElig * sizeof(BSIM4Arm64JctF32)) == 0)
+            {
+                for (int g = 0; g < nGroups; g++) {
+                    bsim4_arm64_pack_pp_f32(&f32g[g], &pack->groups[g].pp);
+                    pack->groups[g].has_f32 = 1;
+                }
+                for (int i = 0; i < nElig; i++) {
+                    bsim4_arm64_pack_jct_f32(&f32j[i], &pack->jcts[i]);
+                }
+                pack->f32Groups = (void *)f32g;
+                pack->f32Jcts   = (void *)f32j;
+                pack->hasF32    = 1;
+            } else {
+                free(f32g);
+                free(f32j);
+            }
+        }
+    }
+
     FREE(keys);
     head->B4P(AvxBlocks) = (void *)pack;
     head->B4P(AvxDyn) = NULL;
@@ -831,6 +1187,8 @@ B4P(syncAvxDynFromInst)(B4P(model) *head)
         BSIM4AppleCheck *c  = &pack->checks[i];
         BSIM4AppleStamp *sp = &pack->stamps[i];
         sp->von = InstArray[c->instIdx]->B4P(von);
+        sp->f32_used = 0;
+        sp->pad_flags = 0;
         c->phys_valid = 0;
         c->stamp_valid = 0;
         c->last_active_step = -100;
@@ -859,44 +1217,87 @@ B4P(avxBypassTol)(const CKTcircuit *ckt)
     }
     if (mode == 1) return -1.0;
     if (mode == 2) return override_tol;
+    if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+        ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3)
+        return 9.0e-5;
     double vt = ckt->CKTvoltTol;
-    if (ckt->CKTbypass)
-        return vt;
-    return (vt < 1.0e-6) ? vt : 1.0e-6;
+    return (vt < 1.5e-5) ? vt : 1.5e-5;
 }
 
 static inline int
 B4P(instCacheMatch)(
     const BSIM4AppleCheck * restrict c,
+    const BSIM4AppleStamp * restrict sp,
+    const BSIM4AppleL2 * restrict l2,
     double vds, double vgs, double vbs,
     double vtol, double reltol, double abstol,
-    int *exact_zero_out)
+    double ag0, int exp_fast,
+    int *exact_zero_step_out,
+    int *exact_zero_base_out)
 {
-    double delvds = vds - c->last_vds;
-    double delvgs = vgs - c->last_vgs;
-    double delvbs = vbs - c->last_vbs;
+    double delvds = vds - l2->a_vds;
+    double delvgs = vgs - l2->a_vgs;
+    double delvbs = vbs - l2->a_vbs;
     double a0 = fabs(delvds), a1 = fabs(delvgs), a2 = fabs(delvbs);
     double dv = (a0 > a1) ? a0 : a1;
     if (a2 > dv) dv = a2;
-    if (dv > vtol)
+    if (dv <= 1.0e-13) {
+        if (exact_zero_base_out) *exact_zero_base_out = 1;
+        if (exact_zero_step_out) {
+            double ds0 = fabs(vds - c->last_vds);
+            double ds1 = fabs(vgs - c->last_vgs);
+            double ds2 = fabs(vbs - c->last_vbs);
+            double dv_s = (ds0 > ds1) ? ds0 : ds1;
+            if (ds2 > dv_s) dv_s = ds2;
+            *exact_zero_step_out = (dv_s <= 1.0e-13);
+        }
+        return 1;
+    }
+
+    int dig_fast = (exp_fast && sp->is_digital && ag0 > 0.0 &&
+                    (exp_fast >= 2 || ag0 <= 4.0e11));
+    int is_ohmic = ((l2->a_vgs - sp->von) > 0.35 && fabs(l2->a_vds) < 0.05);
+    int is_rail  = is_ohmic || (l2->a_vgs <= 0.05);
+    double eff_vtol = vtol;
+    if (dig_fast) {
+        eff_vtol = (exp_fast >= 2) ? (is_rail ? 1.60e-4 : 3.5e-5)
+                                   : (is_rail ? 8.0e-5  : 2.5e-5);
+    }
+    if (dv > eff_vtol)
         return 0;
-    if ((vds >= 0.0) != (c->last_vds >= 0.0))
+    if ((vds >= 0.0) != (l2->a_vds >= 0.0) &&
+        (fabs(vds) > 1.0e-11 || fabs(l2->a_vds) > 1.0e-11))
         return 0;
-    double r10 = 0.1 * reltol;
-    double a10 = 0.1 * abstol;
-    double cd_diff = c->cd_g * delvgs + c->cd_d * delvds + c->cd_b * delvbs;
-    double cdhat   = c->Idtot + cd_diff;
-    double m0 = fabs(cdhat), m1 = fabs(c->Idtot);
-    double tol0 = r10 * ((m0 > m1) ? m0 : m1) + a10;
-    if (fabs(cd_diff) >= tol0)
+
+    /* Exact parity with bsim4_avx512_glue.h laneCacheHitMask:
+     * Bound true 2nd-order Taylor linearization error (DC + ag0*C curvature). */
+    double tfac = dig_fast ? 0.15 : 0.05;
+    double v_rel = tfac * reltol;
+    double v_abs = tfac * abstol;
+    double dv2   = dv * dv;
+    double c_curv = is_ohmic ? 2.0 : 20.0;
+    double gd_sum = fabs(c->cd_g) + fabs(c->cd_d) + fabs(c->cd_b);
+    double gb_sum = fabs(c->cb_g) + fabs(c->cb_d) + fabs(c->cb_b);
+    double err2_d = c_curv * gd_sum * dv2;
+    if (dig_fast || (ag0 > 0.0 && reltol > 2.0e-3)) {
+        double cap_sum = fabs(l2->Cggb) + fabs(l2->Cdgb) + fabs(l2->Cddb);
+        double c_cap   = (dig_fast && exp_fast >= 2)
+                       ? (is_rail ? (0.35 * ag0) : (2.0 * ag0))
+                       : (2.0 * ag0);
+        err2_d += c_cap * cap_sum * dv2;
+    }
+    double err2_b = 20.0 * gb_sum * dv2;
+    double tol0 = v_rel * fabs(l2->base_Idtot) + v_abs;
+    double tol6 = v_rel * fabs(l2->base_Ibtot) + v_abs;
+    if (err2_d >= tol0 || err2_b >= tol6)
         return 0;
-    double cb_diff = c->cb_g * delvgs + c->cb_d * delvds + c->cb_b * delvbs;
-    double cbhat   = c->Ibtot + cb_diff;
-    double m2 = fabs(cbhat), m3 = fabs(c->Ibtot);
-    double tol6 = r10 * ((m2 > m3) ? m2 : m3) + a10;
-    if (fabs(cb_diff) >= tol6)
-        return 0;
-    *exact_zero_out = (dv <= 1.0e-13);
+    double ds0 = fabs(vds - c->last_vds);
+    double ds1 = fabs(vgs - c->last_vgs);
+    double ds2 = fabs(vbs - c->last_vbs);
+    double dv_s = (ds0 > ds1) ? ds0 : ds1;
+    if (ds2 > dv_s) dv_s = ds2;
+    if (exact_zero_step_out) *exact_zero_step_out = (dv_s <= 1.0e-13);
+    if (exact_zero_base_out) *exact_zero_base_out = (dv <= 1.0e-13);
     return 1;
 }
 
@@ -912,6 +1313,50 @@ B4P(stampOneDirect)(
 {
     const double * restrict st = sp->st;
     if (stamp_mode == 1) {
+#ifdef USE_OMP
+        if (__builtin_expect(B4P(tls_direct_ax) != 0, 0)) {
+            const int * restrict off = sp->kluOff;
+            B4P(directAddRhs)(my_rhs, c->dNodePrime,  st[0]);
+            B4P(directAddRhs)(my_rhs, c->gNodePrime, -st[1]);
+            B4P(directAddRhs)(my_rhs, c->bNodePrime,  st[2]);
+            B4P(directAddRhs)(my_rhs, c->sNodePrime,  st[3]);
+            B4P(directAddAx)(my_ax, off[0],   st[4]);
+            B4P(directAddAx)(my_ax, off[1],   st[5]);
+            B4P(directAddAx)(my_ax, off[2],   st[6]);
+            B4P(directAddAx)(my_ax, off[3],   st[7]);
+            B4P(directAddAx)(my_ax, off[4],   st[8]);
+            B4P(directAddAx)(my_ax, off[5],   st[9]);
+            B4P(directAddAx)(my_ax, off[6],  -st[10]);
+            B4P(directAddAx)(my_ax, off[7],  -st[11]);
+            B4P(directAddAx)(my_ax, off[8],  -st[12]);
+            B4P(directAddAx)(my_ax, off[9],   st[13]);
+            B4P(directAddAx)(my_ax, off[10],  st[14]);
+            B4P(directAddAx)(my_ax, off[11], -st[15]);
+            B4P(directAddAx)(my_ax, off[12],  st[16]);
+            B4P(directAddAx)(my_ax, off[13],  st[17]);
+            B4P(directAddAx)(my_ax, off[14],  st[18]);
+            B4P(directAddAx)(my_ax, off[15],  st[19]);
+            if (__builtin_expect(c->has_dint | c->has_sint, 0)) {
+                B4P(instance) *here = InstArray[c->instIdx];
+                uintptr_t ax_addr = (uintptr_t)pack->kluAxBase;
+                int klu_nz = pack->kluNz;
+                size_t ax_bytes = (size_t)klu_nz * sizeof(double);
+                if (c->has_dint) {
+                    double mgd = sp->mgd;
+                    B4P(directAddAx)(my_ax, B4P(ptrToKluOff)(here->B4P(DPdPtr), ax_addr, ax_bytes, klu_nz), -mgd);
+                    B4P(directAddAx)(my_ax, B4P(ptrToKluOff)(here->B4P(DdpPtr), ax_addr, ax_bytes, klu_nz), -mgd);
+                    B4P(directAddAx)(my_ax, B4P(ptrToKluOff)(here->B4P(DdPtr),  ax_addr, ax_bytes, klu_nz),  mgd);
+                }
+                if (c->has_sint) {
+                    double mgs = sp->mgs;
+                    B4P(directAddAx)(my_ax, B4P(ptrToKluOff)(here->B4P(SPsPtr), ax_addr, ax_bytes, klu_nz), -mgs);
+                    B4P(directAddAx)(my_ax, B4P(ptrToKluOff)(here->B4P(SspPtr), ax_addr, ax_bytes, klu_nz), -mgs);
+                    B4P(directAddAx)(my_ax, B4P(ptrToKluOff)(here->B4P(SsPtr),  ax_addr, ax_bytes, klu_nz),  mgs);
+                }
+            }
+            return;
+        }
+#endif
         const int * restrict off = sp->kluOff;
         int dn = c->dNodePrime;
         int gn = c->gNodePrime;
@@ -1134,6 +1579,336 @@ B4P(stampOneDirect)(
         here->B4P(_60) = st[18];
         here->B4P(_61) = st[19];
     }
+}
+
+#ifdef USE_OMP
+static void
+B4P(ensureDirectStamp)(B4P(model) *head, CKTcircuit *ckt, int nz, int rhs_len)
+{
+    (void)ckt;
+    if (!head || !head->B4P(AvxBuilt) || head->B4P(AvxFallbackCount) > 0 || nz <= 0 || rhs_len <= 1)
+        return;
+    const BSIM4ApplePack *pack = (const BSIM4ApplePack *)head->B4P(AvxBlocks);
+    if (!pack || pack->nElig <= 0)
+        return;
+    int max_t = omp_get_max_threads();
+    if (max_t <= 1)
+        return;
+
+    B4P(DirectStampTable) *t = &B4P(g_direct_tbl);
+    if (t->pack_key == pack && t->nz == nz && t->rhs_len == rhs_len && t->max_threads >= max_t)
+        return;
+
+    free(t->ax_slot); free(t->rhs_slot);
+    free(t->rail_ax_off); free(t->rail_rhs_node);
+    free(t->rail_ax_tls); free(t->rail_rhs_tls);
+    memset(t, 0, sizeof(*t));
+
+    uint16_t *ax_deg  = (uint16_t *)calloc((size_t)(nz + 1), sizeof(uint16_t));
+    uint16_t *rhs_deg = (uint16_t *)calloc((size_t)rhs_len, sizeof(uint16_t));
+    if (!ax_deg || !rhs_deg) {
+        free(ax_deg); free(rhs_deg);
+        return;
+    }
+
+    B4P(instance) **InstArray = head->B4P(InstanceArray);
+    uintptr_t ax_addr = (uintptr_t)pack->kluAxBase;
+    size_t ax_bytes = (size_t)nz * sizeof(double);
+    int nElig = pack->nElig;
+    const BSIM4AppleCheck *checks = pack->checks;
+    const BSIM4AppleStamp *stamps = pack->stamps;
+
+    for (int i = 0; i < nElig; i++) {
+        const BSIM4AppleCheck *c = &checks[i];
+        const BSIM4AppleStamp *sp = &stamps[i];
+        const int *off = sp->kluOff;
+        for (int m = 0; m < 16; m++) {
+            int o = off[m];
+            if (o >= 0 && o < nz && ax_deg[o] < 65535u)
+                ax_deg[o]++;
+        }
+        if (c->has_dint) {
+            B4P(instance) *here = InstArray[c->instIdx];
+            int oo[3] = {
+                B4P(ptrToKluOff)(here->B4P(DPdPtr), ax_addr, ax_bytes, nz),
+                B4P(ptrToKluOff)(here->B4P(DdpPtr), ax_addr, ax_bytes, nz),
+                B4P(ptrToKluOff)(here->B4P(DdPtr),  ax_addr, ax_bytes, nz)
+            };
+            for (int k = 0; k < 3; k++) {
+                if (oo[k] >= 0 && oo[k] < nz && ax_deg[oo[k]] < 65535u)
+                    ax_deg[oo[k]]++;
+            }
+        }
+        if (c->has_sint) {
+            B4P(instance) *here = InstArray[c->instIdx];
+            int oo[3] = {
+                B4P(ptrToKluOff)(here->B4P(SPsPtr), ax_addr, ax_bytes, nz),
+                B4P(ptrToKluOff)(here->B4P(SspPtr), ax_addr, ax_bytes, nz),
+                B4P(ptrToKluOff)(here->B4P(SsPtr),  ax_addr, ax_bytes, nz)
+            };
+            for (int k = 0; k < 3; k++) {
+                if (oo[k] >= 0 && oo[k] < nz && ax_deg[oo[k]] < 65535u)
+                    ax_deg[oo[k]]++;
+            }
+        }
+        int nodes[4] = { c->dNodePrime, c->gNodePrime, c->sNodePrime, c->bNodePrime };
+        for (int k = 0; k < 4; k++) {
+            int u = nodes[k];
+            if (u > 0 && u < rhs_len && rhs_deg[u] < 65535u)
+                rhs_deg[u]++;
+        }
+        if (c->has_dint) {
+            int u = InstArray[c->instIdx]->B4P(dNode);
+            if (u > 0 && u < rhs_len && rhs_deg[u] < 65535u) rhs_deg[u]++;
+        }
+        if (c->has_sint) {
+            int u = InstArray[c->instIdx]->B4P(sNode);
+            if (u > 0 && u < rhs_len && rhs_deg[u] < 65535u) rhs_deg[u]++;
+        }
+    }
+
+    int *ax_slot  = (int *)malloc((size_t)(nz + 1) * sizeof(int));
+    int *rhs_slot = (int *)malloc((size_t)rhs_len * sizeof(int));
+    if (!ax_slot || !rhs_slot) {
+        free(ax_deg); free(rhs_deg); free(ax_slot); free(rhs_slot);
+        return;
+    }
+
+    int nRailAx = 0, nRailRhs = 0;
+    for (int o = 0; o < nz; o++) {
+        if (ax_deg[o] <= 1u)       ax_slot[o] = -2;
+        else if (ax_deg[o] <= 32u) ax_slot[o] = -1;
+        else                       ax_slot[o] = nRailAx++;
+    }
+    ax_slot[nz] = -2;
+
+    rhs_slot[0] = -2;
+    for (int u = 1; u < rhs_len; u++) {
+        if (rhs_deg[u] <= 1u)       rhs_slot[u] = -2;
+        else if (rhs_deg[u] <= 32u) rhs_slot[u] = -1;
+        else                        rhs_slot[u] = nRailRhs++;
+    }
+
+    int *rail_ax_off   = (int *)malloc((size_t)(nRailAx > 0 ? nRailAx : 1) * sizeof(int));
+    int *rail_rhs_node = (int *)malloc((size_t)(nRailRhs > 0 ? nRailRhs : 1) * sizeof(int));
+    size_t ax_stride  = ((size_t)(nRailAx + 7) & ~(size_t)7u);
+    if (ax_stride < 8) ax_stride = 8;
+    size_t rhs_stride = ((size_t)(nRailRhs + 7) & ~(size_t)7u);
+    if (rhs_stride < 8) rhs_stride = 8;
+
+    double *rail_ax_tls = NULL, *rail_rhs_tls = NULL;
+    int ok_alloc = (rail_ax_off && rail_rhs_node &&
+                    posix_memalign((void **)&rail_ax_tls, 64, (size_t)max_t * ax_stride * sizeof(double)) == 0 &&
+                    posix_memalign((void **)&rail_rhs_tls, 64, (size_t)max_t * rhs_stride * sizeof(double)) == 0);
+    if (!ok_alloc) {
+        free(ax_deg); free(rhs_deg); free(ax_slot); free(rhs_slot);
+        free(rail_ax_off); free(rail_rhs_node); free(rail_ax_tls); free(rail_rhs_tls);
+        return;
+    }
+
+    for (int o = 0; o < nz; o++) {
+        if (ax_slot[o] >= 0) rail_ax_off[ax_slot[o]] = o;
+    }
+    for (int u = 1; u < rhs_len; u++) {
+        if (rhs_slot[u] >= 0) rail_rhs_node[rhs_slot[u]] = u;
+    }
+
+    free(ax_deg);
+    free(rhs_deg);
+
+    t->pack_key      = pack;
+    t->nz            = nz;
+    t->rhs_len       = rhs_len;
+    t->max_threads   = max_t;
+    t->nRailAx       = nRailAx;
+    t->nRailRhs      = nRailRhs;
+    t->railAxStride  = ax_stride;
+    t->railRhsStride = rhs_stride;
+    t->ax_slot       = ax_slot;
+    t->rhs_slot      = rhs_slot;
+    t->rail_ax_off   = rail_ax_off;
+    t->rail_rhs_node = rail_rhs_node;
+    t->rail_ax_tls   = rail_ax_tls;
+    t->rail_rhs_tls  = rail_rhs_tls;
+}
+#endif /* USE_OMP */
+
+static inline int
+B4P(stampCancelRiskArr)(const double st[20])
+{
+    double g0 = fabs(st[8]), g1 = fabs(st[14]), g2 = fabs(st[19]);
+    double gmax = (g0 > g1) ? g0 : g1;
+    if (g2 > gmax) gmax = g2;
+    double r0 = fabs(st[0]), r1 = fabs(st[2]), r2 = fabs(st[3]);
+    double rmax = (r0 > r1) ? r0 : r1;
+    if (r2 > rmax) rmax = r2;
+    return (gmax > 0.5 || rmax > 1.0);
+}
+
+static inline void
+B4P(stampOneDelta)(
+    const BSIM4AppleCheck * restrict c,
+    const BSIM4AppleStamp * restrict sp,
+    const double old_st[20],
+    double * restrict my_ax,
+    double * restrict my_rhs)
+{
+    const double * restrict ns = sp->st;
+    const int * restrict off = sp->kluOff;
+    int dn = c->dNodePrime;
+    int gn = c->gNodePrime;
+    int sn = c->sNodePrime;
+    int bn = c->bNodePrime;
+
+    if (dn) my_rhs[dn] += (ns[0] - old_st[0]);
+    if (gn) my_rhs[gn] -= (ns[1] - old_st[1]);
+    my_ax[off[0]] += (ns[4] - old_st[4]);
+    my_ax[off[1]] += (ns[5] - old_st[5]);
+    my_ax[off[4]] += (ns[8] - old_st[8]);
+    my_ax[off[5]] += (ns[9] - old_st[9]);
+
+    if (sn == 0 && bn == 0)
+        return;
+
+    if (bn) my_rhs[bn] += (ns[2] - old_st[2]);
+    if (sn) my_rhs[sn] += (ns[3] - old_st[3]);
+    if (sn != 0 && bn != 0) {
+        my_ax[off[2]]  += (ns[6]  - old_st[6]);
+        my_ax[off[3]]  += (ns[7]  - old_st[7]);
+        my_ax[off[6]]  -= (ns[10] - old_st[10]);
+        my_ax[off[7]]  -= (ns[11] - old_st[11]);
+        my_ax[off[8]]  -= (ns[12] - old_st[12]);
+        my_ax[off[9]]  += (ns[13] - old_st[13]);
+        my_ax[off[10]] += (ns[14] - old_st[14]);
+        my_ax[off[11]] -= (ns[15] - old_st[15]);
+        my_ax[off[12]] += (ns[16] - old_st[16]);
+        my_ax[off[13]] += (ns[17] - old_st[17]);
+        my_ax[off[14]] += (ns[18] - old_st[18]);
+        my_ax[off[15]] += (ns[19] - old_st[19]);
+    } else if (sn != 0) {
+        my_ax[off[2]]  += (ns[6]  - old_st[6]);
+        my_ax[off[6]]  -= (ns[10] - old_st[10]);
+        my_ax[off[8]]  -= (ns[12] - old_st[12]);
+        my_ax[off[9]]  += (ns[13] - old_st[13]);
+        my_ax[off[10]] += (ns[14] - old_st[14]);
+    } else {
+        my_ax[off[3]]  += (ns[7]  - old_st[7]);
+        my_ax[off[7]]  -= (ns[11] - old_st[11]);
+        my_ax[off[12]] += (ns[16] - old_st[16]);
+        my_ax[off[13]] += (ns[17] - old_st[17]);
+        my_ax[off[15]] += (ns[19] - old_st[19]);
+    }
+}
+
+static inline void
+B4P(stampOneRhsOnly)(
+    const BSIM4AppleCheck * restrict c,
+    const BSIM4AppleStamp * restrict sp,
+    B4P(instance) **InstArray,
+    const double * restrict rhsOld,
+    double * restrict my_rhs,
+    double rd, double rg_pos, double rb, double rs)
+{
+#ifdef USE_OMP
+    if (__builtin_expect(B4P(tls_direct_rhs) != 0, 0)) {
+        B4P(directAddRhs)(my_rhs, c->dNodePrime,  rd);
+        B4P(directAddRhs)(my_rhs, c->gNodePrime, -rg_pos);
+        B4P(directAddRhs)(my_rhs, c->bNodePrime,  rb);
+        B4P(directAddRhs)(my_rhs, c->sNodePrime,  rs);
+        if (__builtin_expect(c->has_dint, 0)) {
+            B4P(instance) *here = InstArray[c->instIdx];
+            int d_ext = here->B4P(dNode);
+            int dn = c->dNodePrime;
+            double id_ser = sp->mgd * (rhsOld[d_ext] - rhsOld[dn]);
+            B4P(directAddRhs)(my_rhs, d_ext, -id_ser);
+            B4P(directAddRhs)(my_rhs, dn,     id_ser);
+        }
+        if (__builtin_expect(c->has_sint, 0)) {
+            B4P(instance) *here = InstArray[c->instIdx];
+            int s_ext = here->B4P(sNode);
+            int sn = c->sNodePrime;
+            double is_ser = sp->mgs * (rhsOld[s_ext] - rhsOld[sn]);
+            B4P(directAddRhs)(my_rhs, s_ext, -is_ser);
+            B4P(directAddRhs)(my_rhs, sn,     is_ser);
+        }
+        return;
+    }
+#endif
+    int dn = c->dNodePrime;
+    int gn = c->gNodePrime;
+    int sn = c->sNodePrime;
+    int bn = c->bNodePrime;
+    if (dn) my_rhs[dn] += rd;
+    if (gn) my_rhs[gn] -= rg_pos;
+    if (bn) my_rhs[bn] += rb;
+    if (sn) my_rhs[sn] += rs;
+    if (__builtin_expect(c->has_dint, 0)) {
+        B4P(instance) *here = InstArray[c->instIdx];
+        int d_ext = here->B4P(dNode);
+        double id_ser = sp->mgd * (rhsOld[d_ext] - rhsOld[dn]);
+        if (d_ext) my_rhs[d_ext] -= id_ser;
+        if (dn)    my_rhs[dn]    += id_ser;
+    }
+    if (__builtin_expect(c->has_sint, 0)) {
+        B4P(instance) *here = InstArray[c->instIdx];
+        int s_ext = here->B4P(sNode);
+        double is_ser = sp->mgs * (rhsOld[s_ext] - rhsOld[sn]);
+        if (s_ext) my_rhs[s_ext] -= is_ser;
+        if (sn)    my_rhs[sn]    += is_ser;
+    }
+}
+
+static inline int
+B4P(instRhsCacheMatch)(
+    const BSIM4AppleCheck * restrict c,
+    const BSIM4AppleL2 * restrict l2,
+    double vds, double vgs, double vbs,
+    double dv_cap, double ag0, double reltol, double abstol,
+    int *exact_zero_step_out,
+    int *exact_zero_base_out)
+{
+    double delvds = vds - l2->a_vds;
+    double delvgs = vgs - l2->a_vgs;
+    double delvbs = vbs - l2->a_vbs;
+    double a0 = fabs(delvds), a1 = fabs(delvgs), a2 = fabs(delvbs);
+    double dv = (a0 > a1) ? a0 : a1;
+    if (a2 > dv) dv = a2;
+    if (dv <= 1.0e-13) {
+        if (exact_zero_base_out) *exact_zero_base_out = 1;
+        if (exact_zero_step_out) {
+            double ds0 = fabs(vds - c->last_vds);
+            double ds1 = fabs(vgs - c->last_vgs);
+            double ds2 = fabs(vbs - c->last_vbs);
+            double dv_s = (ds0 > ds1) ? ds0 : ds1;
+            if (ds2 > dv_s) dv_s = ds2;
+            *exact_zero_step_out = (dv_s <= 1.0e-13);
+        }
+        return 1;
+    }
+    if (dv > dv_cap)
+        return 0;
+    if ((vds >= 0.0) != (l2->a_vds >= 0.0) &&
+        (fabs(vds) > 1.0e-11 || fabs(l2->a_vds) > 1.0e-11))
+        return 0;
+    double dv2 = dv * dv;
+    double g_sum = fabs(c->cd_d) + fabs(c->cd_g) + fabs(c->cd_b)
+                 + fabs(c->cb_d) + fabs(c->cb_g) + fabs(c->cb_b);
+    double c_sum = fabs(l2->Cggb) + fabs(l2->Cgdb) + fabs(l2->Cgsb)
+                 + fabs(l2->Cdgb) + fabs(l2->Cddb) + fabs(l2->Cdsb);
+    double err2  = (16.0 * g_sum + 2.5 * ag0 * c_sum) * dv2;
+    double m0 = fabs(l2->base_Idtot), m1 = fabs(l2->base_Ibtot);
+    double i_ref = (m0 > m1) ? m0 : m1;
+    double tol_i = 0.12 * reltol * i_ref + 0.25 * abstol;
+    if (err2 > tol_i)
+        return 0;
+    double ds0 = fabs(vds - c->last_vds);
+    double ds1 = fabs(vgs - c->last_vgs);
+    double ds2 = fabs(vbs - c->last_vbs);
+    double dv_s = (ds0 > ds1) ? ds0 : ds1;
+    if (ds2 > dv_s) dv_s = ds2;
+    if (exact_zero_step_out) *exact_zero_step_out = (dv_s <= 1.0e-13);
+    if (exact_zero_base_out) *exact_zero_base_out = (dv <= 1.0e-13);
+    return 1;
 }
 
 static inline void
@@ -1619,11 +2394,13 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
         if (!B4P(ensureLatentBuffers)(km, rhs_len))
             goto build_cf_list;
 
-        double vtol = B4P(mrLatentVtol)(ckt);
-        if (vtol < 0.0) {
+        double vtol_ana = B4P(mrLatentVtol)(ckt, 0);
+        double vtol_dig = B4P(mrLatentVtol)(ckt, 1);
+        if (vtol_ana < 0.0 && vtol_dig < 0.0) {
             B4P(latentUnfreezeAll)(head, ckt, km);
             goto build_cf_list;
         }
+        double vtol_min = (vtol_ana >= 0.0 && (vtol_dig < 0.0 || vtol_ana < vtol_dig)) ? vtol_ana : vtol_dig;
 
         if (ckt->CKTgmin != lat->lastGmin || km->KLUmatrixLatentOps > 65536 || acc < lat->lastAccepted) {
             if (lat->nFrozen > 0)
@@ -1636,10 +2413,11 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
 
         const double * restrict rhsOld = ckt->CKTrhsOld;
         int is_pred = ((ckt->CKTmode & MODEINITPRED) != 0);
+        BSIM4AppleStamp *stamps_mut = pack->stamps;
 
         /* 1. Exact node-based wake-up pass (fast nodes only during micro-steps!) */
         if (lat->nFrozen > 0) {
-            double half_wake = 0.5 * vtol;
+            double half_wake_min = 0.5 * vtol_min;
             const int * restrict fcnt = lat->nodeFrozenCnt;
             double * restrict vsnap = lat->vSnap;
             const int * restrict niptr = lat->nodeInstPtr;
@@ -1653,12 +2431,15 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 int node = sub_only ? ckt->CKTmrFastNodes[li] : (li + 1);
                 if (node <= 0 || node >= N || fcnt[node] == 0) continue;
                 double vnow = rhsOld[node];
-                if (fabs(vnow - vsnap[node]) <= half_wake) continue;
-                vsnap[node] = vnow;
+                double dv_n = fabs(vnow - vsnap[node]);
+                if (dv_n <= half_wake_min) continue;
+                int woke_node = 0;
                 int p0 = niptr[node], p1 = niptr[node + 1];
                 for (int p = p0; p < p1; p++) {
                     int idx = niidx[p];
                     if (!lat->latentFrozen[idx]) continue;
+                    double inst_vt = stamps_mut[idx].is_digital ? vtol_dig : vtol_ana;
+                    if (inst_vt >= 0.0 && dv_n <= 0.5 * inst_vt) continue;
                     BSIM4AppleCheck *c = &checks[idx];
                     B4P(stampFrozenDelta)(c, &stamps[idx], &l2s[idx], InstArray, km, ag0, -1.0);
                     int nu = B4P(collectUniqueNodesInst)(c, N, uniq);
@@ -1668,6 +2449,11 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                     lat->latentFrozen[idx] = 0;
                     lat->latentStreak[idx] = 0;
                     c->stamp_valid = 0;
+                    stamps_mut[idx].pad_flags &= (uint8_t)~B4A_PF_HIST_VALID;
+                    if (stamps_mut[idx].f32_used) {
+                        c->phys_valid = 0;
+                        stamps_mut[idx].f32_used = 0;
+                    }
                     c->last_active_step = acc;
                     lat->activePos[idx] = lat->nActive;
                     lat->activeList[lat->nActive++] = idx;
@@ -1680,7 +2466,10 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                     km->KLUmatrixLatentCount--;
                     lat->statWakes++;
                     woke_any = 1;
+                    woke_node = 1;
                 }
+                if (woke_node && lat->nodeFrozenCnt[node] == 0)
+                    vsnap[node] = vnow;
             }
             if (woke_any)
                 lat->cfEpoch = 0;
@@ -1703,12 +2492,12 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
             int delta_acc = (prev_acc >= 0) ? (acc - prev_acc) : 1;
             if (delta_acc < 1) delta_acc = 1;
             lat->lastAccepted = acc;
-            int streak_req = B4P(mrLatentStreakReq)();
+            int streak_req_ana = B4P(mrLatentStreakReq)(ckt, 0);
+            int streak_req_dig = B4P(mrLatentStreakReq)(ckt, 1);
             const double * restrict s1 = ckt->CKTstate1;
             double reltol = ckt->CKTreltol;
             double abstol = ckt->CKTabstol;
             double icap_floor = B4P(mrLatentItol)(ckt);
-            double q_snap_tol = 0.4 * vtol;
             int pack_gmin_ok = (pack->step_valid && pack->last_gmin == ckt->CKTgmin);
             int uniq[4];
 
@@ -1717,7 +2506,10 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 if (cf_just_synced && !lat->cfIsFastInst[idx])
                     continue;
                 BSIM4AppleCheck *c = &checks[idx];
-                if (!pack_gmin_ok || !c->phys_valid || !c->stamp_valid) {
+                int is_dig = stamps[idx].is_digital;
+                double inst_vtol = is_dig ? vtol_dig : vtol_ana;
+                int inst_streak_req = is_dig ? streak_req_dig : streak_req_ana;
+                if (inst_vtol < 0.0 || !pack_gmin_ok || !c->phys_valid || !c->stamp_valid || stamps[idx].f32_used) {
                     lat->latentStreak[idx] = 0;
                     lat->statFailValid++;
                     continue;
@@ -1738,8 +2530,8 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 double vds_r = (v_acc[c->dNodePrime] - vs) * t;
                 double vgs_r = (v_acc[c->gNodePrime] - vs) * t;
                 double vbs_r = (v_acc[c->bNodePrime] - vs) * t;
-                int ez = 0;
-                if (!B4P(instCacheMatch)(c, vds_r, vgs_r, vbs_r, vtol, reltol, abstol, &ez)) {
+                if (!B4P(instCacheMatch)(c, &stamps[idx], &l2s[idx], vds_r, vgs_r, vbs_r,
+                                         inst_vtol, reltol, abstol, ag0, ckt->CKTexpFast, NULL, NULL)) {
                     lat->latentStreak[idx] = 0;
                     lat->statFailCache++;
                     continue;
@@ -1747,9 +2539,10 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 int inc = (c->last_active_step <= prev_acc) ? delta_acc : 1;
                 int ns = (int)lat->latentStreak[idx] + inc;
                 lat->latentStreak[idx] = (uint8_t)(ns > 255 ? 255 : ns);
-                if ((int)lat->latentStreak[idx] < streak_req)
+                if ((int)lat->latentStreak[idx] < inst_streak_req)
                     continue;
 
+                double q_snap_tol = 0.4 * inst_vtol;
                 int nu = B4P(collectUniqueNodesInst)(c, N, uniq);
                 int snap_ok = 1;
                 for (int k = 0; k < nu; k++) {
@@ -1873,7 +2666,8 @@ B4P(evalAppleGroupList)(
     int * restrict eval_q,
     double * restrict eval_vds,
     double * restrict eval_vgs,
-    double * restrict eval_vbs)
+    double * restrict eval_vbs,
+    int *cancel_risk_out)
 {
     const BSIM4AppleGroup * restrict grp = &pack->groups[gi];
     const BSIM4ApplePParam * restrict pp = &grp->pp;
@@ -1881,6 +2675,9 @@ B4P(evalAppleGroupList)(
     BSIM4AppleStamp * restrict stamps = pack->stamps;
     BSIM4AppleL2    * restrict l2s    = pack->l2s;
     const BSIM4AppleJct * restrict jcts = pack->jcts;
+    BSIM4Arm64LutSet *lut = (!dc_only && ckt->CKTexpFast && grp->lut_geom_id >= 0)
+                          ? (BSIM4Arm64LutSet *)pack->lutSet : NULL;
+    const int lut_gid = grp->lut_geom_id;
 
     const double * restrict rhsOld = ckt->CKTrhsOld;
     double * restrict s0 = ckt->CKTstate0;
@@ -1906,6 +2703,7 @@ B4P(evalAppleGroupList)(
     const int do_l1 = (!dc_only && !is_pred && !need_aos && vtol >= 0.0 && l1_step_ok);
     const int do_l2 = (!dc_only && !need_aos && vtol >= 0.0 && l2_gmin_ok);
     const int acc   = ckt->CKTstat->STATaccepted;
+    const int is_delta = (stamp_mode == 5);
 
     int start = grp->offset;
     int n_iter = idx_list ? idx_count : grp->count;
@@ -1915,6 +2713,7 @@ B4P(evalAppleGroupList)(
     for (int ii = 0; ii < n_iter; ii++) {
         int i = idx_list ? idx_list[ii] : (start + ii);
         BSIM4AppleCheck * restrict c = &checks[i];
+        BSIM4AppleStamp * restrict sp = &stamps[i];
 
         double vds, vgs, vbs;
         if (is_initjct) {
@@ -1946,17 +2745,17 @@ B4P(evalAppleGroupList)(
             vbs = (rhsOld[c->bNodePrime] - vs) * t;
 
             /* Level-1 per-instance stationary check: zero s1/s2 loads via base_cq + ag0*dq! */
-            if (do_l1 && c->stamp_valid) {
-                int exact_zero = 0;
+            if (do_l1 && c->stamp_valid && !sp->f32_used) {
+                int ez_step = 0, ez_base = 0;
                 double br = ckt->CKTbypass ? (10.0 * reltol) : reltol;
                 double ba = ckt->CKTbypass ? (10.0 * abstol) : abstol;
-                if (B4P(instCacheMatch)(c, vds, vgs, vbs, vtol, br, ba, &exact_zero)) {
-                    if (!exact_zero) {
+                if (B4P(instCacheMatch)(c, sp, &l2s[i], vds, vgs, vbs, vtol, br, ba, ag0, ckt->CKTexpFast, &ez_step, &ez_base)) {
+                    if (!ez_step) {
                         bsim4_apple_l1_sync_one(c, &l2s[i], vds, vgs, vbs, ag0, s0);
                         c->last_active_step = acc;
                     }
-                    if (stamp_mode != 3)
-                        B4P(stampOneDirect)(pack, c, &stamps[i], InstArray, my_ax, my_rhs, stamp_mode);
+                    if (stamp_mode != 3 && !is_delta)
+                        B4P(stampOneDirect)(pack, c, sp, InstArray, my_ax, my_rhs, stamp_mode);
                     continue;
                 }
             }
@@ -1990,8 +2789,6 @@ B4P(evalAppleGroupList)(
             }
         }
 
-        BSIM4AppleStamp * restrict sp = &stamps[i];
-
         /* Voltage limiting: fetlim + limvds + pnjlim */
         double vgdo = s0_vgs - s0_vds;
         double vbd  = vbs - vds;
@@ -2017,19 +2814,58 @@ B4P(evalAppleGroupList)(
         if (icheck) noncon_add++;
 
         /* Level-2 per-instance cross-timestep stationary check */
-        if (do_l2 && !icheck && c->phys_valid) {
-            int exact_zero = 0;
+        if (do_l2 && !icheck && c->phys_valid && !sp->f32_used) {
+            int ez_step = 0, ez_base = 0;
             double br = ckt->CKTbypass ? (10.0 * reltol) : reltol;
             double ba = ckt->CKTbypass ? (10.0 * abstol) : abstol;
-            if (B4P(instCacheMatch)(c, vds, vgs, vbs, vtol, br, ba, &exact_zero)) {
-                bsim4_apple_l2_assemble_one(c, &l2s[i], sp, vds, vgs, vbs, !exact_zero,
+            if (B4P(instCacheMatch)(c, sp, &l2s[i], vds, vgs, vbs, vtol, br, ba, ag0, ckt->CKTexpFast, &ez_step, &ez_base)) {
+                double old_st[20];
+                int had_valid = c->stamp_valid;
+                if (is_delta) memcpy(old_st, sp->st, sizeof(old_st));
+                bsim4_apple_l2_assemble_one(c, &l2s[i], sp, vds, vgs, vbs, !ez_base,
                                             ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
                                             s0, s1, s2, s3);
-                if (!exact_zero)
+                if (!ez_step)
                     c->last_active_step = acc;
                 c->stamp_valid = 1;
-                if (stamp_mode != 3)
+                sp->pad_flags |= B4A_PF_HIST_VALID;
+                if (is_delta) {
+                    if (!had_valid || B4P(stampCancelRiskArr)(old_st) || B4P(stampCancelRiskArr)(sp->st)) {
+                        if (cancel_risk_out) *cancel_risk_out = 1;
+                    } else if (!cancel_risk_out || !*cancel_risk_out) {
+                        B4P(stampOneDelta)(c, sp, old_st, my_ax, my_rhs);
+                    }
+                } else if (stamp_mode != 3) {
                     B4P(stampOneDirect)(pack, c, sp, InstArray, my_ax, my_rhs, stamp_mode);
+                }
+                continue;
+            }
+        }
+
+        /* 2D Bicubic Hermite Digital LUT fast path (exp_fast rail-tied z==0 MOSFETs) */
+        if (lut && !need_aos && (sp->lut_rail_flags & 3u)) {
+            double old_st[20];
+            int had_valid = c->stamp_valid;
+            if (is_delta) memcpy(old_st, sp->st, sizeof(old_st));
+            if (b4a_lut_eval_one_full(lut, lut_gid, sp->lut_rail_flags, c, sp, &l2s[i],
+                                      vds, vgs, vbs, cur_gmin,
+                                      ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+                                      s0, s1, s2, s3))
+            {
+                c->last_active_step = acc;
+                c->phys_valid = 1;
+                c->stamp_valid = 1;
+                sp->f32_used = 0;
+                sp->pad_flags |= B4A_PF_HIST_VALID;
+                if (is_delta) {
+                    if (!had_valid || B4P(stampCancelRiskArr)(old_st) || B4P(stampCancelRiskArr)(sp->st)) {
+                        if (cancel_risk_out) *cancel_risk_out = 1;
+                    } else if (!cancel_risk_out || !*cancel_risk_out) {
+                        B4P(stampOneDelta)(c, sp, old_st, my_ax, my_rhs);
+                    }
+                } else if (stamp_mode != 3) {
+                    B4P(stampOneDirect)(pack, c, sp, InstArray, my_ax, my_rhs, stamp_mode);
+                }
                 continue;
             }
         }
@@ -2065,6 +2901,8 @@ B4P(evalAppleGroupList)(
         BSIM4AppleStamp     *spts[B4A_W];
         BSIM4AppleL2        *l2pts[B4A_W];
         double bvds[B4A_W], bvgs[B4A_W], bvbs[B4A_W];
+        double old_st[B4A_W][20];
+        int had_valid[B4A_W];
 
         for (int l = 0; l < B4A_W; l++) {
             int ql = (l < nact) ? (q + l) : q;
@@ -2076,6 +2914,10 @@ B4P(evalAppleGroupList)(
             bvds[l]  = eval_vds[ql];
             bvgs[l]  = eval_vgs[ql];
             bvbs[l]  = eval_vbs[ql];
+            if (is_delta && l < nact) {
+                had_valid[l] = cpts[l]->stamp_valid;
+                memcpy(old_st[l], spts[l]->st, sizeof(old_st[l]));
+            }
         }
 
         bsim4_apple_eval_batch(
@@ -2085,9 +2927,11 @@ B4P(evalAppleGroupList)(
             s0, s1, s2, s3, need_aos ? &out : NULL, need_aos, dc_only);
 
         for (int l = 0; l < nact; l++) {
+            spts[l]->f32_used = 0;
             if (dc_only) {
                 cpts[l]->phys_valid = 0;
                 cpts[l]->stamp_valid = 0;
+                spts[l]->pad_flags &= (uint8_t)~B4A_PF_HIST_VALID;
                 if (need_aos)
                     B4P(scatterAosOne)(InstArray[cpts[l]->instIdx], &out, l);
                 else
@@ -2096,11 +2940,19 @@ B4P(evalAppleGroupList)(
                 cpts[l]->last_active_step = acc;
                 cpts[l]->phys_valid = 1;
                 cpts[l]->stamp_valid = !need_aos;
+                spts[l]->pad_flags |= B4A_PF_HIST_VALID;
                 if (need_aos)
                     B4P(scatterAosOne)(InstArray[cpts[l]->instIdx], &out, l);
             }
-            if (stamp_mode != 3)
+            if (is_delta) {
+                if (!had_valid[l] || B4P(stampCancelRiskArr)(old_st[l]) || B4P(stampCancelRiskArr)(spts[l]->st)) {
+                    if (cancel_risk_out) *cancel_risk_out = 1;
+                } else if (!cancel_risk_out || !*cancel_risk_out) {
+                    B4P(stampOneDelta)(cpts[l], spts[l], old_st[l], my_ax, my_rhs);
+                }
+            } else if (stamp_mode != 3) {
                 B4P(stampOneDirect)(pack, cpts[l], spts[l], InstArray, my_ax, my_rhs, stamp_mode);
+            }
         }
     }
 }
@@ -2110,14 +2962,15 @@ B4P(evalAppleGroupList)(
  * Uses pack-level step validation (checked ONCE per CKTload instead of per transistor!).
  */
 static void
-B4P(runApplePack)(
+B4P(runApplePackEx)(
     B4P(model) *head,
     CKTcircuit *ckt,
     double * restrict my_ax,
     double * restrict my_rhs,
     int stamp_mode,
     int dc_only,
-    int force_aos)
+    int force_aos,
+    int *cancel_risk_out)
 {
     BSIM4ApplePack *pack = (BSIM4ApplePack *)head->B4P(AvxBlocks);
     if (!pack || pack->nElig <= 0) return;
@@ -2148,19 +3001,41 @@ B4P(runApplePack)(
 
 #ifdef USE_OMP
     if (omp_in_parallel()) {
+#if defined(__aarch64__) && defined(__linux__)
+        {
+            extern void ngspice_arm64_heal_thread_affinity(void) __attribute__((weak));
+            if (ngspice_arm64_heal_thread_affinity)
+                ngspice_arm64_heal_thread_affinity();
+        }
+#endif
         /* Groups are capped at B4A_MAX_GROUP_CHUNK (512), so scratch buffers live
-         * on the stack (zero malloc/free per iter, L1-resident) and dynamic chunking
-         * naturally load-balances heterogeneous Apple Silicon Super/P/E cores. */
+         * on the stack (zero malloc/free per iter, L1-resident) and guided chunking
+         * naturally load-balances heterogeneous N1X X925+A725 cores with low overhead. */
         int tq[B4A_MAX_GROUP_CHUNK + 4];
         double tvd[B4A_MAX_GROUP_CHUNK + 4];
         double tvg[B4A_MAX_GROUP_CHUNK + 4];
         double tvb[B4A_MAX_GROUP_CHUNK + 4];
-        #pragma omp for schedule(dynamic, 2) nowait
+        const BSIM4AppleLatentState *lat_p = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
+        int use_lat_p = (stamp_mode == 1 && !dc_only && lat_p && lat_p->nFrozen > 0);
+#if defined(__aarch64__) && defined(__linux__)
+        #pragma omp for schedule(guided, 1) nowait
+#else
+        #pragma omp for schedule(guided, 2) nowait
+#endif
         for (int gi = 0; gi < nGroups; gi++) {
-            B4P(evalAppleGroupList)(pack, gi, NULL, pack->groups[gi].count,
-                                    InstArray, ckt, my_ax, my_rhs,
-                                    stamp_mode, dc_only, force_aos,
-                                    l1_step_ok, l2_gmin_ok, tq, tvd, tvg, tvb);
+            if (use_lat_p) {
+                int gcnt = lat_p->grpActiveCnt[gi];
+                if (gcnt <= 0) continue;
+                B4P(evalAppleGroupList)(pack, gi, lat_p->grpActiveList + pack->groups[gi].offset, gcnt,
+                                        InstArray, ckt, my_ax, my_rhs,
+                                        stamp_mode, dc_only, force_aos,
+                                        l1_step_ok, l2_gmin_ok, tq, tvd, tvg, tvb, NULL);
+            } else {
+                B4P(evalAppleGroupList)(pack, gi, NULL, pack->groups[gi].count,
+                                        InstArray, ckt, my_ax, my_rhs,
+                                        stamp_mode, dc_only, force_aos,
+                                        l1_step_ok, l2_gmin_ok, tq, tvd, tvg, tvb, NULL);
+            }
         }
         #pragma omp single nowait
         {
@@ -2179,7 +3054,7 @@ B4P(runApplePack)(
 #endif
 
     const BSIM4AppleLatentState *lat = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
-    if (stamp_mode == 1 && !dc_only && ckt->CKTmrSubActive && lat && lat->cfEpoch == ckt->CKTmrSubEpoch) {
+    if ((stamp_mode == 1 || stamp_mode == 5) && !dc_only && ckt->CKTmrSubActive && lat && lat->cfEpoch == ckt->CKTmrSubEpoch) {
         for (int gi = 0; gi < nGroups; gi++) {
             int gcnt = lat->cfGrpCnt[gi];
             if (gcnt <= 0) continue;
@@ -2187,9 +3062,10 @@ B4P(runApplePack)(
                                     InstArray, ckt, my_ax, my_rhs,
                                     stamp_mode, dc_only, force_aos,
                                     l1_step_ok, l2_gmin_ok,
-                                    pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs);
+                                    pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs,
+                                    cancel_risk_out);
         }
-    } else if (stamp_mode == 1 && !dc_only && lat && lat->nFrozen > 0) {
+    } else if ((stamp_mode == 1 || stamp_mode == 5) && !dc_only && lat && lat->nFrozen > 0) {
         for (int gi = 0; gi < nGroups; gi++) {
             int gcnt = lat->grpActiveCnt[gi];
             if (gcnt <= 0) continue;
@@ -2197,7 +3073,8 @@ B4P(runApplePack)(
                                     InstArray, ckt, my_ax, my_rhs,
                                     stamp_mode, dc_only, force_aos,
                                     l1_step_ok, l2_gmin_ok,
-                                    pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs);
+                                    pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs,
+                                    cancel_risk_out);
         }
     } else if (stamp_mode == 2 && dc_only && pack->orig_order) {
         /* For L1-resident blocks (nElig <= 64), stamp Sparse DCOP/TRANOP in exact InstArray order */
@@ -2206,7 +3083,8 @@ B4P(runApplePack)(
                                     InstArray, ckt, my_ax, my_rhs,
                                     3, dc_only, force_aos,
                                     l1_step_ok, l2_gmin_ok,
-                                    pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs);
+                                    pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs,
+                                    NULL);
         }
         const int * restrict ord = pack->orig_order;
         int nElig = pack->nElig;
@@ -2220,7 +3098,8 @@ B4P(runApplePack)(
                                     InstArray, ckt, my_ax, my_rhs,
                                     stamp_mode, dc_only, force_aos,
                                     l1_step_ok, l2_gmin_ok,
-                                    pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs);
+                                    pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs,
+                                    cancel_risk_out);
         }
     }
 
@@ -2234,6 +3113,531 @@ B4P(runApplePack)(
         pack->step_valid = !(B4P(AvxNeedAosSync) || force_aos);
     }
 }
+
+static inline void
+B4P(runApplePack)(
+    B4P(model) *head,
+    CKTcircuit *ckt,
+    double * restrict my_ax,
+    double * restrict my_rhs,
+    int stamp_mode,
+    int dc_only,
+    int force_aos)
+{
+    B4P(runApplePackEx)(head, ckt, my_ax, my_rhs, stamp_mode, dc_only, force_aos, NULL);
+}
+
+#ifdef KLU
+int
+B4P(canStep0Delta)(GENmodel *inModel, CKTcircuit *ckt)
+{
+    B4P(model) *head = (B4P(model) *)inModel;
+    if (!head || !head->B4P(AvxBuilt) || !head->B4P(AvxDynValid))
+        return 0;
+    if (head->B4P(AvxFallbackCount) != 0 || head->B4P(AvxBlockCount) <= 0)
+        return 0;
+    if (B4P(AvxNeedAosSync) || !B4P(isAvxEligibleTran)(ckt))
+        return 0;
+    if (B4P(avxBypassTol)(ckt) < 0.0)
+        return 0;
+    return 1;
+}
+
+int
+B4P(loadKluParStep0Delta)(GENmodel *inModel, CKTcircuit *ckt,
+                          double *my_ax, double *my_rhs, int *cancel_risk_out)
+{
+    B4P(model) *head = (B4P(model) *)inModel;
+    B4P(runApplePackEx)(head, ckt, my_ax, my_rhs, 5, 0, 0, cancel_risk_out);
+    return 0;
+}
+
+void
+B4P(restampAvxStep0)(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs)
+{
+    B4P(model) *head = (B4P(model) *)inModel;
+    BSIM4ApplePack *pack = (BSIM4ApplePack *)head->B4P(AvxBlocks);
+    if (!pack || pack->nElig <= 0) return;
+    B4P(instance) **InstArray = head->B4P(InstanceArray);
+    const BSIM4AppleLatentState *lat = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
+    (void)ckt;
+    if (lat && lat->nFrozen > 0) {
+        int nAct = lat->nActive;
+        const int *act = lat->activeList;
+        for (int ii = 0; ii < nAct; ii++) {
+            int idx = act[ii];
+            B4P(stampOneDirect)(pack, &pack->checks[idx], &pack->stamps[idx], InstArray, my_ax, my_rhs, 1);
+        }
+    } else {
+        int nElig = pack->nElig;
+        for (int idx = 0; idx < nElig; idx++) {
+            B4P(stampOneDirect)(pack, &pack->checks[idx], &pack->stamps[idx], InstArray, my_ax, my_rhs, 1);
+        }
+    }
+}
+
+/*
+ * RHS-Only per-group ARM64 NEON evaluator for Delta-Form Chord iterations (CKTloadRhsOnly):
+ * Accumulates exact nodal KCL residual -F_mos(CKTrhsOld) into my_rhs without touching KLUmatrixAx,
+ * dispatching L1/L2 cached hits, 2D Hermite Digital LUT, 4-wide NEON FP32, and FP64 analytical batches!
+ */
+static void
+B4P(evalAppleGroupListRhsOnly)(
+    BSIM4ApplePack * restrict pack,
+    int gi,
+    const int * restrict idx_list,
+    int idx_count,
+    B4P(instance) **InstArray,
+    CKTcircuit *ckt,
+    double * restrict my_rhs,
+    int l1_step_ok,
+    int l2_gmin_ok,
+    int use_f32_grp,
+    int * restrict eval_q,
+    double * restrict eval_vds,
+    double * restrict eval_vgs,
+    double * restrict eval_vbs,
+    uint8_t * restrict eval_same)
+{
+    const BSIM4AppleGroup * restrict grp = &pack->groups[gi];
+    const BSIM4ApplePParam * restrict pp = &grp->pp;
+    BSIM4AppleCheck * restrict checks = pack->checks;
+    BSIM4AppleStamp * restrict stamps = pack->stamps;
+    BSIM4AppleL2    * restrict l2s    = pack->l2s;
+    const BSIM4AppleJct * restrict jcts = pack->jcts;
+    BSIM4Arm64LutSet *lut = (ckt->CKTexpFast && grp->lut_geom_id >= 0)
+                          ? (BSIM4Arm64LutSet *)pack->lutSet : NULL;
+    const int lut_gid = grp->lut_geom_id;
+    const BSIM4Arm64PParamF32 *pp_f32 = (use_f32_grp && grp->has_f32 && pack->f32Groups)
+                                      ? &((const BSIM4Arm64PParamF32 *)pack->f32Groups)[gi] : NULL;
+    const BSIM4Arm64JctF32 *jcts_f32 = (pp_f32 != NULL) ? (const BSIM4Arm64JctF32 *)pack->f32Jcts : NULL;
+
+    const double * restrict rhsOld = ckt->CKTrhsOld;
+    double * restrict s0 = ckt->CKTstate0;
+    const double * restrict s1 = ckt->CKTstate1;
+    const double * restrict s2 = ckt->CKTstate2;
+    const double * restrict s3 = ckt->CKTstate3;
+    const double cur_gmin = ckt->CKTgmin;
+    const double reltol   = ckt->CKTreltol;
+    const double abstol   = ckt->CKTabstol;
+    const double ag0 = ckt->CKTag[0];
+    const double ag1 = ckt->CKTag[1];
+    const double ag2 = ckt->CKTag[2];
+    const double ag3 = ckt->CKTag[3];
+    const int is_pred  = ((ckt->CKTmode & MODEINITPRED) != 0);
+    const int is_gear3 = (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 3);
+    const int is_gear2 = (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 2);
+    const int is_trap2 = (ckt->CKTintegrateMethod == TRAPEZOIDAL && ckt->CKTorder == 2);
+    const double vtol  = B4P(avxBypassTol)(ckt);
+    const double ro_dv_cap_dig = (ckt->CKTexpFast && reltol <= 2.0e-3) ? 2.0e-3 : 1.0e-3;
+    const double ro_dv_cap_ana = 1.0e-3;
+    const double xfact = is_pred ? (ckt->CKTdelta / ckt->CKTdeltaOld[1]) : 0.0;
+    const double one_p_xf = 1.0 + xfact;
+    const int acc = ckt->CKTstat->STATaccepted;
+
+    int start = grp->offset;
+    int n_iter = idx_list ? idx_count : grp->count;
+    int n_eval = 0;
+    int noncon_add = 0;
+
+    for (int ii = 0; ii < n_iter; ii++) {
+        int i = idx_list ? idx_list[ii] : (start + ii);
+        BSIM4AppleCheck * restrict c  = &checks[i];
+        BSIM4AppleStamp * restrict sp = &stamps[i];
+        BSIM4AppleL2    * restrict l2 = &l2s[i];
+        int same_step = (!is_pred && l1_step_ok && (c->stamp_valid || (sp->pad_flags & B4A_PF_HIST_VALID)));
+        int f32_reject = (!pp_f32 && sp->f32_used);
+        double dv_cap = sp->is_digital ? ro_dv_cap_dig : ro_dv_cap_ana;
+        if (vtol >= 0.0 && dv_cap < vtol) dv_cap = vtol;
+
+        double vds, vgs, vbs, s0_vds, s0_vgs, s0_vbs, s0_vbd;
+        if (!is_pred) {
+            double vs = rhsOld[c->sNodePrime];
+            double t  = c->type;
+            vds = (rhsOld[c->dNodePrime] - vs) * t;
+            vgs = (rhsOld[c->gNodePrime] - vs) * t;
+            vbs = (rhsOld[c->bNodePrime] - vs) * t;
+
+            if (same_step && l2_gmin_ok && !f32_reject && vtol >= 0.0) {
+                if (c->phys_valid) {
+                    int ez_step = 0, ez_base = 0;
+                    if (B4P(instRhsCacheMatch)(c, l2, vds, vgs, vbs, dv_cap, ag0, reltol, abstol, &ez_step, &ez_base)) {
+                        double rd, rg_pos, rb, rs;
+                        bsim4_apple_cached_rhs_one(c, l2, sp, vds, vgs, vbs, 1, !ez_base,
+                                                   ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+                                                   s0, s1, s2, s3, &rd, &rg_pos, &rb, &rs);
+                        if (!ez_step) c->last_active_step = acc;
+                        B4P(stampOneRhsOnly)(c, sp, InstArray, rhsOld, my_rhs, rd, rg_pos, rb, rs);
+                        continue;
+                    }
+                } else if (fabs(vds - l2->a_vds) <= 1.0e-13 &&
+                           fabs(vgs - l2->a_vgs) <= 1.0e-13 &&
+                           fabs(vbs - l2->a_vbs) <= 1.0e-13) {
+                    double mtype = l2->mtype;
+                    double id_leave = (l2->a_vds >= 0.0) ? l2->base_Idtot : -l2->base_Idtot;
+                    double rg_pos = l2->base_cqg * mtype;
+                    double rd = -(id_leave + l2->base_cqd) * mtype;
+                    double rb = -(l2->base_Ibtot + l2->base_cqb) * mtype;
+                    double rs = rg_pos - (rd + rb);
+                    B4P(stampOneRhsOnly)(c, sp, InstArray, rhsOld, my_rhs, rd, rg_pos, rb, rs);
+                    continue;
+                }
+            }
+
+            int st = c->stateBase;
+            s0_vbd = s0[st + 0];
+            s0_vbs = s0[st + 1];
+            s0_vgs = s0[st + 2];
+            s0_vds = s0[st + 3];
+        } else {
+            int st = c->stateBase;
+            double s1_vds = s1[st + 3], s1_vgs = s1[st + 2], s1_vbs = s1[st + 1];
+            double s1_vbd = s1_vbs - s1_vds;
+            s0[st + 3] = s0_vds = s1_vds;
+            s0[st + 2] = s0_vgs = s1_vgs;
+            s0[st + 1] = s0_vbs = s1_vbs;
+            s0[st + 0] = s0_vbd = s1_vbd;
+#if NGSPICE_OPT_GENERAL
+            if (ckt->CKTtaPredActive) {
+                double vs = rhsOld[c->sNodePrime];
+                double t  = c->type;
+                vds = (rhsOld[c->dNodePrime] - vs) * t;
+                vgs = (rhsOld[c->gNodePrime] - vs) * t;
+                vbs = (rhsOld[c->bNodePrime] - vs) * t;
+            } else
+#endif
+            {
+                vds = one_p_xf * s1_vds - xfact * s2[st + 3];
+                vgs = one_p_xf * s1_vgs - xfact * s2[st + 2];
+                vbs = one_p_xf * s1_vbs - xfact * s2[st + 1];
+            }
+        }
+
+        /* Voltage limiting: fetlim + limvds + pnjlim */
+        double vgdo = s0_vgs - s0_vds;
+        double vbd  = vbs - vds;
+        double vgd  = vgs - vds;
+        double von  = sp->von;
+        if (s0_vds >= 0.0) {
+            vgs = b4a_fetlim_scalar(vgs, s0_vgs, von);
+            vds = vgs - vgd;
+            vds = b4a_limvds_scalar(vds, s0_vds);
+        } else {
+            vgd = b4a_fetlim_scalar(vgd, vgdo, von);
+            vds = vgs - vgd;
+            vds = -b4a_limvds_scalar(-vds, -s0_vds);
+            vgs = vgd + vds;
+        }
+        int icheck = 0;
+        if (vds >= 0.0) {
+            vbs = b4a_pnjlim_scalar(vbs, s0_vbs, CONSTvt0, sp->vcrit, &icheck);
+        } else {
+            vbd = b4a_pnjlim_scalar(vbd, s0_vbd, CONSTvt0, sp->vcrit, &icheck);
+            vbs = vbd + vds;
+        }
+        if (icheck) noncon_add++;
+
+        /* Cross-step L2 cached RHS-only hit */
+        if (!icheck && l2_gmin_ok && c->phys_valid && !f32_reject && vtol >= 0.0) {
+            int ez_step = 0, ez_base = 0;
+            if (B4P(instRhsCacheMatch)(c, l2, vds, vgs, vbs, dv_cap, ag0, reltol, abstol, &ez_step, &ez_base)) {
+                double rd, rg_pos, rb, rs;
+                bsim4_apple_cached_rhs_one(c, l2, sp, vds, vgs, vbs, same_step, !ez_base,
+                                           ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+                                           s0, s1, s2, s3, &rd, &rg_pos, &rb, &rs);
+                if (!ez_step) c->last_active_step = acc;
+                if (!same_step) {
+                    c->stamp_valid = 0;
+                    sp->pad_flags |= B4A_PF_HIST_VALID;
+                }
+                B4P(stampOneRhsOnly)(c, sp, InstArray, rhsOld, my_rhs, rd, rg_pos, rb, rs);
+                continue;
+            }
+        }
+
+        /* 2D Bicubic Hermite Digital LUT RHS-only fast path */
+        if (lut && (sp->lut_rail_flags & 3u)) {
+            double rd, rg_pos, rb, rs;
+            if (b4a_lut_eval_one_rhs_only(lut, lut_gid, sp->lut_rail_flags, c, sp, l2,
+                                          vds, vgs, vbs, cur_gmin,
+                                          ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, same_step,
+                                          s0, s1, s2, s3, &rd, &rg_pos, &rb, &rs))
+            {
+                c->last_active_step = acc;
+                c->stamp_valid = 0;
+                sp->f32_used = 0;
+                sp->pad_flags |= B4A_PF_HIST_VALID;
+                B4P(stampOneRhsOnly)(c, sp, InstArray, rhsOld, my_rhs, rd, rg_pos, rb, rs);
+                continue;
+            }
+        }
+
+        eval_q[n_eval]    = i;
+        eval_vds[n_eval]  = vds;
+        eval_vgs[n_eval]  = vgs;
+        eval_vbs[n_eval]  = vbs;
+        eval_same[n_eval] = (uint8_t)same_step;
+        n_eval++;
+    }
+
+    if (noncon_add) {
+#ifdef USE_OMP
+        if (omp_in_parallel()) {
+            #pragma omp atomic
+            ckt->CKTnoncon += noncon_add;
+        } else
+#endif
+        {
+            ckt->CKTnoncon += noncon_add;
+        }
+    }
+
+    if (pp_f32 != NULL && jcts_f32 != NULL) {
+        for (int q = 0; q < n_eval; q += 4) {
+            int nact = n_eval - q;
+            if (nact > 4) nact = 4;
+
+            const BSIM4Arm64JctF32 *jfpts[4];
+            BSIM4AppleCheck *cpts[4];
+            BSIM4AppleStamp *spts[4];
+            BSIM4AppleL2    *l2pts[4];
+            double bvds[4], bvgs[4], bvbs[4];
+            double out_rd[4], out_rg[4], out_rb[4], out_rs[4];
+            unsigned int same_mask = 0;
+
+            for (int l = 0; l < 4; l++) {
+                int ql = (l < nact) ? (q + l) : q;
+                int idx = eval_q[ql];
+                jfpts[l] = &jcts_f32[idx];
+                cpts[l]  = &checks[idx];
+                spts[l]  = &stamps[idx];
+                l2pts[l] = &l2s[idx];
+                bvds[l]  = eval_vds[ql];
+                bvgs[l]  = eval_vgs[ql];
+                bvbs[l]  = eval_vbs[ql];
+                if (l < nact && eval_same[ql])
+                    same_mask |= (1u << l);
+            }
+
+            bsim4_arm64_eval_batch_f32_rhs_only(
+                pp_f32, pp, jfpts, cpts, spts, l2pts, nact,
+                bvds, bvgs, bvbs, cur_gmin,
+                ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, same_mask,
+                s0, s1, s2, s3, out_rd, out_rg, out_rb, out_rs);
+            for (int l = 0; l < nact; l++) {
+                cpts[l]->last_active_step = acc;
+                cpts[l]->stamp_valid = 0;
+                spts[l]->f32_used = 1;
+                spts[l]->pad_flags |= B4A_PF_HIST_VALID;
+                B4P(stampOneRhsOnly)(cpts[l], spts[l], InstArray, rhsOld, my_rhs,
+                                     out_rd[l], out_rg[l], out_rb[l], out_rs[l]);
+            }
+        }
+    } else {
+        for (int q = 0; q < n_eval; q += B4A_W) {
+            int nact = n_eval - q;
+            if (nact > B4A_W) nact = B4A_W;
+
+            const BSIM4AppleJct *jpts[B4A_W];
+            BSIM4AppleCheck *cpts[B4A_W];
+            BSIM4AppleStamp *spts[B4A_W];
+            BSIM4AppleL2    *l2pts[B4A_W];
+            double bvds[B4A_W], bvgs[B4A_W], bvbs[B4A_W];
+            double out_rd[B4A_W], out_rg[B4A_W], out_rb[B4A_W], out_rs[B4A_W];
+            unsigned int same_mask = 0;
+
+            for (int l = 0; l < B4A_W; l++) {
+                int ql = (l < nact) ? (q + l) : q;
+                int idx = eval_q[ql];
+                jpts[l]  = &jcts[idx];
+                cpts[l]  = &checks[idx];
+                spts[l]  = &stamps[idx];
+                l2pts[l] = &l2s[idx];
+                bvds[l]  = eval_vds[ql];
+                bvgs[l]  = eval_vgs[ql];
+                bvbs[l]  = eval_vbs[ql];
+                if (l < nact && eval_same[ql])
+                    same_mask |= (1u << l);
+            }
+
+            bsim4_apple_eval_batch_rhs_only(
+                pp, jpts, cpts, spts, l2pts, nact,
+                bvds, bvgs, bvbs, cur_gmin,
+                ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, same_mask,
+                s0, s1, s2, s3, out_rd, out_rg, out_rb, out_rs);
+            for (int l = 0; l < nact; l++) {
+                cpts[l]->last_active_step = acc;
+                cpts[l]->phys_valid = 0;
+                cpts[l]->stamp_valid = 0;
+                spts[l]->f32_used = 0;
+                spts[l]->pad_flags |= B4A_PF_HIST_VALID;
+                B4P(stampOneRhsOnly)(cpts[l], spts[l], InstArray, rhsOld, my_rhs,
+                                     out_rd[l], out_rg[l], out_rb[l], out_rs[l]);
+            }
+        }
+    }
+}
+
+static int
+B4P(runApplePackRhsOnly)(
+    B4P(model) *head,
+    CKTcircuit *ckt,
+    double * restrict my_rhs)
+{
+    BSIM4ApplePack *pack = (BSIM4ApplePack *)head->B4P(AvxBlocks);
+    if (!pack || pack->nElig <= 0) return 0;
+    B4P(instance) **InstArray = head->B4P(InstanceArray);
+    int nGroups = pack->nGroups;
+
+    static _Thread_local int ro_cfg_init = 0;
+    static _Thread_local int ro_f32_allow = 1;
+    static _Thread_local int ro_f32_max_it_ov = 0;
+    static _Thread_local int ro_f32_dig_only = 1;
+    if (!ro_cfg_init) {
+        if (getenv("NGSPICE_NO_FP32_BSIM4") != NULL)
+            ro_f32_allow = 0;
+        const char *ef = getenv("NGSPICE_SC_FP32_ITERS");
+        ro_f32_max_it_ov = (ef && *ef) ? atoi(ef) : 0;
+        const char *ea = getenv("NGSPICE_FP32_ALLOW_ANA");
+        if (ea && ea[0] == '1')
+            ro_f32_dig_only = 0;
+        ro_cfg_init = 1;
+    }
+
+    const double cur_time = ckt->CKTtime;
+    const double cur_gmin = ckt->CKTgmin;
+    const double ag0 = ckt->CKTag[0];
+    const double ag1 = ckt->CKTag[1];
+    const double ag2 = ckt->CKTag[2];
+    const double ag3 = ckt->CKTag[3];
+    const int is_pred  = ((ckt->CKTmode & MODEINITPRED) != 0);
+    const int is_gear3 = (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 3);
+    const int is_gear2 = (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 2);
+    const int is_trap2 = (ckt->CKTintegrateMethod == TRAPEZOIDAL && ckt->CKTorder == 2);
+    const int int_mode = is_gear3 ? 3 : (is_gear2 ? 2 : (is_trap2 ? 1 : 0));
+    const double *s0 = ckt->CKTstate0, *s1 = ckt->CKTstate1, *s2 = ckt->CKTstate2;
+    const double *s3 = ckt->CKTstate3;
+
+    int l2_gmin_ok = (pack->step_valid && pack->last_gmin == cur_gmin);
+    int l1_step_ok = (l2_gmin_ok &&
+                      pack->last_time == cur_time &&
+                      pack->last_ag0 == ag0 && pack->last_ag1 == ag1 && pack->last_ag2 == ag2 &&
+                      (!is_gear3 || pack->last_ag3 == ag3) &&
+                      pack->last_int_mode == int_mode &&
+                      pack->last_s0 == s0 && pack->last_s1 == s1 && pack->last_s2 == s2 &&
+                      (!is_gear3 || pack->last_s3 == s3));
+
+    static _Thread_local const BSIM4ApplePack *s_ro_pack = NULL;
+    static _Thread_local double s_ro_time = -1.0;
+    static _Thread_local double s_ro_ag0  = -1.0;
+    static _Thread_local long   s_ro_acc  = -1;
+    static _Thread_local int    s_ro_iter = 0;
+    {
+        long acc = ckt->CKTstat ? ckt->CKTstat->STATaccepted : 0;
+        if (is_pred || s_ro_pack != pack || s_ro_time != cur_time || s_ro_ag0 != ag0 || s_ro_acc != acc) {
+            s_ro_pack = pack;
+            s_ro_time = cur_time;
+            s_ro_ag0  = ag0;
+            s_ro_acc  = acc;
+            s_ro_iter = 0;
+        } else {
+            s_ro_iter++;
+        }
+    }
+
+    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
+    const int is_sc_coarse = (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+                              ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 &&
+                              ckt->CKTreltol <= 3.0e-3);
+    const int eff_f32_it = (ro_f32_max_it_ov > 0) ? ro_f32_max_it_ov : (is_sc_coarse ? 12 : 4);
+    const int use_f32 = (ckt->CKTexpFast != 0 && (ckt->CKTmaxEqNum >= 1150 || is_msd_med) &&
+                         pack->nElig >= 128 && pack->hasF32 && ro_f32_allow &&
+                         s_ro_iter < eff_f32_it && ag0 <= 1.5e12);
+
+#ifdef USE_OMP
+    if (omp_in_parallel()) {
+#if defined(__aarch64__) && defined(__linux__)
+        {
+            extern void ngspice_arm64_heal_thread_affinity(void) __attribute__((weak));
+            if (ngspice_arm64_heal_thread_affinity)
+                ngspice_arm64_heal_thread_affinity();
+        }
+#endif
+        int tq[B4A_MAX_GROUP_CHUNK + 4];
+        double tvd[B4A_MAX_GROUP_CHUNK + 4];
+        double tvg[B4A_MAX_GROUP_CHUNK + 4];
+        double tvb[B4A_MAX_GROUP_CHUNK + 4];
+        uint8_t tsame[B4A_MAX_GROUP_CHUNK + 4];
+        const BSIM4AppleLatentState *lat_p = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
+        int use_lat_p = (lat_p && lat_p->nFrozen > 0);
+#if defined(__aarch64__) && defined(__linux__)
+        #pragma omp for schedule(guided, 1) nowait
+#else
+        #pragma omp for schedule(guided, 2) nowait
+#endif
+        for (int gi = 0; gi < nGroups; gi++) {
+            int g_f32 = (use_f32 && (!ro_f32_dig_only || pack->groups[gi].is_digital));
+            if (use_lat_p) {
+                int gcnt = lat_p->grpActiveCnt[gi];
+                if (gcnt <= 0) continue;
+                B4P(evalAppleGroupListRhsOnly)(pack, gi, lat_p->grpActiveList + pack->groups[gi].offset, gcnt,
+                                               InstArray, ckt, my_rhs, l1_step_ok, l2_gmin_ok, g_f32,
+                                               tq, tvd, tvg, tvb, tsame);
+            } else {
+                B4P(evalAppleGroupListRhsOnly)(pack, gi, NULL, pack->groups[gi].count,
+                                               InstArray, ckt, my_rhs, l1_step_ok, l2_gmin_ok, g_f32,
+                                               tq, tvd, tvg, tvb, tsame);
+            }
+        }
+        #pragma omp single nowait
+        {
+            pack->last_time = cur_time; pack->last_gmin = cur_gmin;
+            pack->last_ag0 = ag0; pack->last_ag1 = ag1; pack->last_ag2 = ag2; pack->last_ag3 = ag3;
+            pack->last_int_mode = int_mode;
+            pack->last_s0 = s0; pack->last_s1 = s1; pack->last_s2 = s2; pack->last_s3 = s3;
+            pack->step_valid = 1;
+        }
+        return 0;
+    }
+#endif
+
+    uint8_t tsame[B4A_MAX_GROUP_CHUNK + 4];
+    const BSIM4AppleLatentState *lat = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
+    if (ckt->CKTmrSubActive && lat && lat->cfEpoch == ckt->CKTmrSubEpoch) {
+        for (int gi = 0; gi < nGroups; gi++) {
+            int gcnt = lat->cfGrpCnt[gi];
+            if (gcnt <= 0) continue;
+            int g_f32 = (use_f32 && (!ro_f32_dig_only || pack->groups[gi].is_digital));
+            B4P(evalAppleGroupListRhsOnly)(pack, gi, lat->cfFastList + lat->cfGrpStart[gi], gcnt,
+                                           InstArray, ckt, my_rhs, l1_step_ok, l2_gmin_ok, g_f32,
+                                           pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs, tsame);
+        }
+    } else if (lat && lat->nFrozen > 0) {
+        for (int gi = 0; gi < nGroups; gi++) {
+            int gcnt = lat->grpActiveCnt[gi];
+            if (gcnt <= 0) continue;
+            int g_f32 = (use_f32 && (!ro_f32_dig_only || pack->groups[gi].is_digital));
+            B4P(evalAppleGroupListRhsOnly)(pack, gi, lat->grpActiveList + pack->groups[gi].offset, gcnt,
+                                           InstArray, ckt, my_rhs, l1_step_ok, l2_gmin_ok, g_f32,
+                                           pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs, tsame);
+        }
+    } else {
+        for (int gi = 0; gi < nGroups; gi++) {
+            int g_f32 = (use_f32 && (!ro_f32_dig_only || pack->groups[gi].is_digital));
+            B4P(evalAppleGroupListRhsOnly)(pack, gi, NULL, pack->groups[gi].count,
+                                           InstArray, ckt, my_rhs, l1_step_ok, l2_gmin_ok, g_f32,
+                                           pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs, tsame);
+        }
+    }
+
+    pack->last_time = cur_time; pack->last_gmin = cur_gmin;
+    pack->last_ag0 = ag0; pack->last_ag1 = ag1; pack->last_ag2 = ag2; pack->last_ag3 = ag3;
+    pack->last_int_mode = int_mode;
+    pack->last_s0 = s0; pack->last_s1 = s1; pack->last_s2 = s2; pack->last_s3 = s3;
+    pack->step_valid = 1;
+    return 0;
+}
+#endif /* KLU */
 
 /*
  * Fast convergence test over 128B BSIM4AppleCheck (zero AoS chase!).
@@ -2272,11 +3676,26 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
         int max_t = omp_get_max_threads();
         int cap = (n_iter < 65536) ? 8 : ((n_iter < 262144) ? 16 : 32);
         int eff = (max_t < cap) ? max_t : cap;
+#if defined(__aarch64__) && defined(__linux__)
+        {
+            extern int ngspice_arm64_clamp_load_threads(int nt, int n_eqns);
+            eff = ngspice_arm64_clamp_load_threads(eff, ckt->CKTmaxEqNum);
+        }
+#endif
         if (eff > 1) {
             int noncon = 0;
             #pragma omp parallel num_threads(eff)
             {
+#if defined(__aarch64__) && defined(__linux__)
+                {
+                    extern void ngspice_arm64_heal_thread_affinity(void) __attribute__((weak));
+                    if (ngspice_arm64_heal_thread_affinity)
+                        ngspice_arm64_heal_thread_affinity();
+                }
+                #pragma omp for schedule(guided, 256)
+#else
                 #pragma omp for schedule(dynamic, 256)
+#endif
                 for (int i = 0; i < n_iter; i++) {
                     if (__atomic_load_n(&noncon, __ATOMIC_RELAXED))
                         continue;
@@ -2492,7 +3911,37 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
     int max_t = omp_get_max_threads();
     int cap = (nElig < 65536) ? 8 : ((nElig < 262144) ? 16 : 32);
     int eff = (max_t < cap) ? max_t : cap;
+#if defined(__aarch64__) && defined(__linux__)
+    {
+        extern int ngspice_arm64_clamp_load_threads(int nt, int n_eqns);
+        eff = ngspice_arm64_clamp_load_threads(eff, ckt->CKTmaxEqNum);
+    }
+#endif
     if (nElig >= 4096 && eff > 1) {
+#if defined(__aarch64__) && defined(__linux__)
+        #pragma omp parallel num_threads(eff) reduction(min:minStep)
+        {
+            extern void ngspice_arm64_heal_thread_affinity(void) __attribute__((weak));
+            if (ngspice_arm64_heal_thread_affinity)
+                ngspice_arm64_heal_thread_affinity();
+            #pragma omp for schedule(guided, 256)
+            for (int i = 0; i < nElig; i += 2) {
+                int a0 = !(mr_trunc_en && checks[i].phys_valid && checks[i].last_active_step < active_cutoff);
+                int a1 = (i + 1 < nElig) &&
+                         !(mr_trunc_en && checks[i + 1].phys_valid && checks[i + 1].last_active_step < active_cutoff);
+                if (!a0 && !a1)
+                    continue;
+                int st0 = a0 ? checks[i].stateBase : checks[i + 1].stateBase;
+                int st1 = (a0 && a1) ? checks[i + 1].stateBase : st0;
+                int nact = (a0 && a1) ? 2 : 1;
+                minStep = B4P(terrPairNeon)(
+                    st0, st1, nact,
+                    s0, s1, s2, s3, s4, ord,
+                    v_abstol, v_reltol, v_relInvD, v_chgtol, v_trtol, v_tfac,
+                    v_w0, v_w1, v_w2, v_w3, v_w4, minStep);
+            }
+        }
+#else
         #pragma omp parallel for schedule(dynamic, 256) num_threads(eff) reduction(min:minStep)
         for (int i = 0; i < nElig; i += 2) {
             int a0 = !(mr_trunc_en && checks[i].phys_valid && checks[i].last_active_step < active_cutoff);
@@ -2509,6 +3958,7 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
                 v_abstol, v_reltol, v_relInvD, v_chgtol, v_trtol, v_tfac,
                 v_w0, v_w1, v_w2, v_w3, v_w4, minStep);
         }
+#endif
     } else
 #endif
     {

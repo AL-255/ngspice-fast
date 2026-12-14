@@ -24,11 +24,20 @@
 } while (0)
 #elif defined(__aarch64__)
 #define KLU_SPTRSV_SPIN_PAUSE(cnt) do { \
-    __asm__ __volatile__ ("yield" ::: "memory") ; \
+    __asm__ __volatile__ ("isb" ::: "memory") ; \
     if ((++(cnt) & 2047u) == 0u) sched_yield () ; \
 } while (0)
 #else
 #define KLU_SPTRSV_SPIN_PAUSE(cnt) do { (void) ++(cnt) ; } while (0)
+#endif
+
+#if defined(__aarch64__) && defined(__linux__) && defined(_OPENMP)
+extern void ngspice_arm64_heal_thread_affinity (void) __attribute__((weak)) ;
+#define KLU_SPTRSV_HEAL_AFFINITY() do { \
+    if (ngspice_arm64_heal_thread_affinity) ngspice_arm64_heal_thread_affinity () ; \
+} while (0)
+#else
+#define KLU_SPTRSV_HEAL_AFFINITY() ((void) 0)
 #endif
 
 #define KLU_SPTRSV_WIDE_ROWS 256
@@ -48,7 +57,7 @@ static inline void klu_solve_spin_lock (void)
 #if defined(__x86_64__)
         __builtin_ia32_pause () ;
 #elif defined(__aarch64__)
-        __asm__ __volatile__ ("yield" ::: "memory") ;
+        __asm__ __volatile__ ("isb" ::: "memory") ;
 #endif
     }
 }
@@ -618,7 +627,7 @@ void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_co
         return ;
     }
 
-    /* CCD-aware thread clamping with SLS scaling + env override (NGSPICE_SPTRSV_THREADS) */
+    /* CCD/cluster-aware thread clamping with SLS scaling + env override (NGSPICE_SPTRSV_THREADS) */
     int nthreads = max_threads ;
     {
         const char *env_st = getenv ("NGSPICE_SPTRSV_THREADS") ;
@@ -627,6 +636,15 @@ void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_co
             int v = atoi (env_st) ;
             if (v > 0 && v < nthreads) nthreads = v ;
         }
+#if defined(__aarch64__) && defined(__linux__)
+        else
+        {
+            /* Keep SpTRSV within Cluster 1's 5 Cortex-X925 cores (16 MiB shared L3 on N1X)
+             * to avoid cross-cluster atomic row_done snoop thrashing & A725 stragglers.
+             * Override with NGSPICE_SPTRSV_THREADS to A/B test 5 vs 8 vs 10. */
+            if (nthreads > 5) nthreads = 5 ;
+        }
+#else
         else if (n < 160000 && total_nz < 8000000LL)
         {
             if (nthreads > 8) nthreads = 8 ;
@@ -642,6 +660,7 @@ void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_co
              * cross-CCD barrier & atomic row_done snoop thrashing on SLS matrices. */
             if (nthreads > 8) nthreads = 8 ;
         }
+#endif
     }
 
     klu_solve_sched_free (Numeric) ;
@@ -998,6 +1017,7 @@ void klu_solve_sched_update (klu_numeric *Numeric)
 
 #pragma omp parallel num_threads(sched->nthreads)
     {
+        KLU_SPTRSV_HEAL_AFFINITY () ;
         klu_solve_sched_update_omp (sched, Numeric) ;
     }
 }
@@ -1381,6 +1401,7 @@ Int klu_solve_parallel_exec
 
 #pragma omp parallel num_threads(sched->nthreads)
     {
+        KLU_SPTRSV_HEAL_AFFINITY () ;
         int tid = omp_get_thread_num () ;
         int nth = omp_get_num_threads () ;
 
