@@ -433,18 +433,24 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
             fbIdx[nFb++] = idx;
     }
 
-    /* Discover constant DC supply rails & classify repeated digital standard-cell MOSFETs */
-    int16_t *instGeomId = (int16_t *)malloc((size_t)count * sizeof(int16_t));
-    uint8_t *instIsDig  = (uint8_t *)calloc((size_t)count, sizeof(uint8_t));
-    uint8_t *instSymLut = (uint8_t *)calloc((size_t)count, sizeof(uint8_t));
-    if (instGeomId) {
-        for (int idx = 0; idx < count; idx++)
-            instGeomId[idx] = -1;
-    }
+    /* Discover constant DC supply rails & classify repeated digital standard-cell MOSFETs
+     * (only active in exp_fast mode; std mode skips rail/LUT classification completely). */
+    int16_t *instGeomId = NULL;
+    uint8_t *instIsDig  = NULL;
+    uint8_t *instSymLut = NULL;
     int nDigGeoms = 0;
     int nDigInsts = 0;
     double lut_vdd = 0.0;
-    if (instGeomId && nElig > 32) {
+    if (ckt->CKTexpFast != 0 && nElig > 32) {
+        instGeomId = (int16_t *)malloc((size_t)count * sizeof(int16_t));
+        instIsDig  = (uint8_t *)calloc((size_t)count, sizeof(uint8_t));
+        instSymLut = (uint8_t *)calloc((size_t)count, sizeof(uint8_t));
+        if (instGeomId) {
+            for (int idx = 0; idx < count; idx++)
+                instGeomId[idx] = -1;
+        }
+    }
+    if (ckt->CKTexpFast != 0 && instGeomId && nElig > 32) {
         uint8_t *rail_kind = NULL;
         int is_single_supply = 0;
         lut_vdd = b4_lut_discover_rails(ckt, &rail_kind, &is_single_supply);
@@ -508,7 +514,7 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
             }
 
             int hcap = 256;
-            while (hcap < nElig * 2 && hcap < 65536) hcap <<= 1;
+            while (hcap < nElig * 2 && hcap < 262144) hcap <<= 1;
             B4LutGeomKey *hkeys = (B4LutGeomKey *)calloc((size_t)hcap, sizeof(B4LutGeomKey));
             int *hcnt  = (int *)calloc((size_t)hcap, sizeof(int));
             double *hm_sum = (double *)calloc((size_t)hcap, sizeof(double));
@@ -528,6 +534,8 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                 const int allow_pex_lut = (ckt->CKTexpFast != 0 && !is_sc_lut_skip &&
                                            (ckt->CKTmaxEqNum >= pex_lut_min_n || is_msd_med));
                 int hmask = hcap - 1;
+                int hused = 0;
+                const int hmax_used = hcap >> 1;
                 for (int ei = 0; ei < nElig; ei++) {
                     int idx = eligIdx[ei];
                     B4P(instance) *h = InstArray[idx];
@@ -600,13 +608,16 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                     key.Pseff    = only_sb_eq ? h->B4P(Pdeff) : h->B4P(Pseff);
                     uint64_t hv = b4_lut_hash_key(&key);
                     int sl = (int)(hv & (uint64_t)hmask);
-                    for (int pr = 0; pr < hcap; pr++) {
+                    for (int pr = 0; pr < 64; pr++) {
                         if (hcnt[sl] == 0) {
+                            if (hused >= hmax_used)
+                                break;
                             hkeys[sl] = key;
                             hcnt[sl] = 1;
                             hm_sum[sl] = h->B4P(m);
                             htt[sl]  = (uint8_t)(h->B4P(hasTrapTunnel) != 0);
                             hslot_of_inst[idx] = sl;
+                            hused++;
                             break;
                         }
                         if (memcmp(&hkeys[sl], &key, sizeof(key)) == 0) {
