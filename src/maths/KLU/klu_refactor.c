@@ -10,6 +10,9 @@
 
 #include <string.h>
 #include <stdint.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include "klu_internal.h"
 #if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
 #include <omp.h>
@@ -49,6 +52,30 @@ static inline void klu_scatter_sub (double * restrict Xr, const Int * restrict L
                                     const double * restrict Lxr, double ujk, Int llen)
 {
     Int p = 0 ;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    /* 12-way unrolled indirect scatter saturates Cortex-X925's 6 FP pipes + 4 load pipes */
+    for ( ; p + 11 < llen ; p += 12)
+    {
+        Int i0 = Lir [p],     i1 = Lir [p + 1], i2 = Lir [p + 2],  i3 = Lir [p + 3] ;
+        Int i4 = Lir [p + 4], i5 = Lir [p + 5], i6 = Lir [p + 6],  i7 = Lir [p + 7] ;
+        Int i8 = Lir [p + 8], i9 = Lir [p + 9], i10 = Lir [p + 10], i11 = Lir [p + 11] ;
+        double x0  = Xr [i0]  - Lxr [p]      * ujk ;
+        double x1  = Xr [i1]  - Lxr [p + 1]  * ujk ;
+        double x2  = Xr [i2]  - Lxr [p + 2]  * ujk ;
+        double x3  = Xr [i3]  - Lxr [p + 3]  * ujk ;
+        double x4  = Xr [i4]  - Lxr [p + 4]  * ujk ;
+        double x5  = Xr [i5]  - Lxr [p + 5]  * ujk ;
+        double x6  = Xr [i6]  - Lxr [p + 6]  * ujk ;
+        double x7  = Xr [i7]  - Lxr [p + 7]  * ujk ;
+        double x8  = Xr [i8]  - Lxr [p + 8]  * ujk ;
+        double x9  = Xr [i9]  - Lxr [p + 9]  * ujk ;
+        double x10 = Xr [i10] - Lxr [p + 10] * ujk ;
+        double x11 = Xr [i11] - Lxr [p + 11] * ujk ;
+        Xr [i0] = x0 ; Xr [i1] = x1 ; Xr [i2]  = x2 ;  Xr [i3]  = x3 ;
+        Xr [i4] = x4 ; Xr [i5] = x5 ; Xr [i6]  = x6 ;  Xr [i7]  = x7 ;
+        Xr [i8] = x8 ; Xr [i9] = x9 ; Xr [i10] = x10 ; Xr [i11] = x11 ;
+    }
+#else
     for ( ; p + 7 < llen ; p += 8)
     {
         Int i0 = Lir [p],     i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
@@ -64,6 +91,7 @@ static inline void klu_scatter_sub (double * restrict Xr, const Int * restrict L
         Xr [i0] = x0 ; Xr [i1] = x1 ; Xr [i2] = x2 ; Xr [i3] = x3 ;
         Xr [i4] = x4 ; Xr [i5] = x5 ; Xr [i6] = x6 ; Xr [i7] = x7 ;
     }
+#endif
     for ( ; p + 3 < llen ; p += 4)
     {
         Int i0 = Lir [p], i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
@@ -113,6 +141,118 @@ static inline void klu_scatter_sub_sorted (double * restrict Xr, const Int * res
                                            const double * restrict Lxr, double ujk, Int llen)
 {
     Int p = 0 ;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (llen >= 2)
+    {
+        const float64x2_t vu = vdupq_n_f64 (ujk) ;
+        while (p + 11 < llen)
+        {
+            Int i0 = Lir [p] ;
+            if (Lir [p + 11] - i0 == 11)
+            {
+                do
+                {
+                    double * restrict xp = Xr + i0 ;
+                    const double * restrict lp = Lxr + p ;
+                    float64x2_t x0 = vld1q_f64 (xp + 0),  l0 = vld1q_f64 (lp + 0) ;
+                    float64x2_t x1 = vld1q_f64 (xp + 2),  l1 = vld1q_f64 (lp + 2) ;
+                    float64x2_t x2 = vld1q_f64 (xp + 4),  l2 = vld1q_f64 (lp + 4) ;
+                    float64x2_t x3 = vld1q_f64 (xp + 6),  l3 = vld1q_f64 (lp + 6) ;
+                    float64x2_t x4 = vld1q_f64 (xp + 8),  l4 = vld1q_f64 (lp + 8) ;
+                    float64x2_t x5 = vld1q_f64 (xp + 10), l5 = vld1q_f64 (lp + 10) ;
+                    x0 = vfmsq_f64 (x0, l0, vu) ;
+                    x1 = vfmsq_f64 (x1, l1, vu) ;
+                    x2 = vfmsq_f64 (x2, l2, vu) ;
+                    x3 = vfmsq_f64 (x3, l3, vu) ;
+                    x4 = vfmsq_f64 (x4, l4, vu) ;
+                    x5 = vfmsq_f64 (x5, l5, vu) ;
+                    vst1q_f64 (xp + 0,  x0) ;
+                    vst1q_f64 (xp + 2,  x1) ;
+                    vst1q_f64 (xp + 4,  x2) ;
+                    vst1q_f64 (xp + 6,  x3) ;
+                    vst1q_f64 (xp + 8,  x4) ;
+                    vst1q_f64 (xp + 10, x5) ;
+                    p += 12 ;
+                    if (p + 11 >= llen) break ;
+                    i0 = Lir [p] ;
+                } while (Lir [p + 11] - i0 == 11) ;
+                continue ;
+            }
+            if (Lir [p + 7] - i0 == 7)
+            {
+                double * restrict xp = Xr + i0 ;
+                const double * restrict lp = Lxr + p ;
+                float64x2_t x0 = vfmsq_f64 (vld1q_f64 (xp + 0), vld1q_f64 (lp + 0), vu) ;
+                float64x2_t x1 = vfmsq_f64 (vld1q_f64 (xp + 2), vld1q_f64 (lp + 2), vu) ;
+                float64x2_t x2 = vfmsq_f64 (vld1q_f64 (xp + 4), vld1q_f64 (lp + 4), vu) ;
+                float64x2_t x3 = vfmsq_f64 (vld1q_f64 (xp + 6), vld1q_f64 (lp + 6), vu) ;
+                vst1q_f64 (xp + 0, x0) ;
+                vst1q_f64 (xp + 2, x1) ;
+                vst1q_f64 (xp + 4, x2) ;
+                vst1q_f64 (xp + 6, x3) ;
+                p += 8 ;
+                continue ;
+            }
+            if (Lir [p + 3] - i0 == 3)
+            {
+                double * restrict xp = Xr + i0 ;
+                const double * restrict lp = Lxr + p ;
+                float64x2_t x0 = vfmsq_f64 (vld1q_f64 (xp + 0), vld1q_f64 (lp + 0), vu) ;
+                float64x2_t x1 = vfmsq_f64 (vld1q_f64 (xp + 2), vld1q_f64 (lp + 2), vu) ;
+                vst1q_f64 (xp + 0, x0) ;
+                vst1q_f64 (xp + 2, x1) ;
+                p += 4 ;
+                continue ;
+            }
+            Int i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
+            Int i4 = Lir [p + 4], i5 = Lir [p + 5], i6 = Lir [p + 6],  i7 = Lir [p + 7] ;
+            Int i8 = Lir [p + 8], i9 = Lir [p + 9], i10 = Lir [p + 10], i11 = Lir [p + 11] ;
+            double x0  = Xr [i0]  - Lxr [p]      * ujk ;
+            double x1  = Xr [i1]  - Lxr [p + 1]  * ujk ;
+            double x2  = Xr [i2]  - Lxr [p + 2]  * ujk ;
+            double x3  = Xr [i3]  - Lxr [p + 3]  * ujk ;
+            double x4  = Xr [i4]  - Lxr [p + 4]  * ujk ;
+            double x5  = Xr [i5]  - Lxr [p + 5]  * ujk ;
+            double x6  = Xr [i6]  - Lxr [p + 6]  * ujk ;
+            double x7  = Xr [i7]  - Lxr [p + 7]  * ujk ;
+            double x8  = Xr [i8]  - Lxr [p + 8]  * ujk ;
+            double x9  = Xr [i9]  - Lxr [p + 9]  * ujk ;
+            double x10 = Xr [i10] - Lxr [p + 10] * ujk ;
+            double x11 = Xr [i11] - Lxr [p + 11] * ujk ;
+            Xr [i0] = x0 ; Xr [i1] = x1 ; Xr [i2]  = x2 ;  Xr [i3]  = x3 ;
+            Xr [i4] = x4 ; Xr [i5] = x5 ; Xr [i6]  = x6 ;  Xr [i7]  = x7 ;
+            Xr [i8] = x8 ; Xr [i9] = x9 ; Xr [i10] = x10 ; Xr [i11] = x11 ;
+            p += 12 ;
+        }
+        while (p + 3 < llen)
+        {
+            Int i0 = Lir [p] ;
+            if (Lir [p + 3] - i0 == 3)
+            {
+                double * restrict xp = Xr + i0 ;
+                const double * restrict lp = Lxr + p ;
+                vst1q_f64 (xp + 0, vfmsq_f64 (vld1q_f64 (xp + 0), vld1q_f64 (lp + 0), vu)) ;
+                vst1q_f64 (xp + 2, vfmsq_f64 (vld1q_f64 (xp + 2), vld1q_f64 (lp + 2), vu)) ;
+            }
+            else
+            {
+                Int i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
+                double x0 = Xr [i0] - Lxr [p]     * ujk ;
+                double x1 = Xr [i1] - Lxr [p + 1] * ujk ;
+                double x2 = Xr [i2] - Lxr [p + 2] * ujk ;
+                double x3 = Xr [i3] - Lxr [p + 3] * ujk ;
+                Xr [i0] = x0 ; Xr [i1] = x1 ; Xr [i2] = x2 ; Xr [i3] = x3 ;
+            }
+            p += 4 ;
+        }
+        if (p + 1 < llen && Lir [p + 1] - Lir [p] == 1)
+        {
+            double * restrict xp = Xr + Lir [p] ;
+            vst1q_f64 (xp, vfmsq_f64 (vld1q_f64 (xp), vld1q_f64 (Lxr + p), vu)) ;
+            p += 2 ;
+        }
+    }
+#else
     while (p + 7 < llen)
     {
         Int i0 = Lir [p] ;
@@ -163,6 +303,7 @@ static inline void klu_scatter_sub_sorted (double * restrict Xr, const Int * res
         double x3 = Xr [i3] - Lxr [p + 3] * ujk ;
         Xr [i0] = x0 ; Xr [i1] = x1 ; Xr [i2] = x2 ; Xr [i3] = x3 ;
     }
+#endif
     for ( ; p < llen ; p++)
     {
         Xr [Lir [p]] -= Lxr [p] * ujk ;
@@ -177,6 +318,70 @@ static inline void klu_scatter_delta_sorted
 )
 {
     Int p = 0 ;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (llen >= 2)
+    {
+        const float64x2_t vun = vdupq_n_f64 (u_new) ;
+        const float64x2_t vuo = vdupq_n_f64 (u_old) ;
+        while (p + 7 < llen)
+        {
+            Int i0 = Lir [p] ;
+            if (Lir [p + 7] - i0 == 7)
+            {
+                do
+                {
+                    double * restrict xp = DX + i0 ;
+                    const double * restrict ln = Lx_new + p ;
+                    const double * restrict lo = Lx_old + p ;
+                    float64x2_t d0 = vfmsq_f64 (vmulq_f64 (vld1q_f64 (ln + 0), vun), vld1q_f64 (lo + 0), vuo) ;
+                    float64x2_t d1 = vfmsq_f64 (vmulq_f64 (vld1q_f64 (ln + 2), vun), vld1q_f64 (lo + 2), vuo) ;
+                    float64x2_t d2 = vfmsq_f64 (vmulq_f64 (vld1q_f64 (ln + 4), vun), vld1q_f64 (lo + 4), vuo) ;
+                    float64x2_t d3 = vfmsq_f64 (vmulq_f64 (vld1q_f64 (ln + 6), vun), vld1q_f64 (lo + 6), vuo) ;
+                    vst1q_f64 (xp + 0, vsubq_f64 (vld1q_f64 (xp + 0), d0)) ;
+                    vst1q_f64 (xp + 2, vsubq_f64 (vld1q_f64 (xp + 2), d1)) ;
+                    vst1q_f64 (xp + 4, vsubq_f64 (vld1q_f64 (xp + 4), d2)) ;
+                    vst1q_f64 (xp + 6, vsubq_f64 (vld1q_f64 (xp + 6), d3)) ;
+                    p += 8 ;
+                    if (p + 7 >= llen) break ;
+                    i0 = Lir [p] ;
+                } while (Lir [p + 7] - i0 == 7) ;
+                continue ;
+            }
+            if (Lir [p + 3] - i0 == 3)
+            {
+                double * restrict xp = DX + i0 ;
+                const double * restrict ln = Lx_new + p ;
+                const double * restrict lo = Lx_old + p ;
+                float64x2_t d0 = vfmsq_f64 (vmulq_f64 (vld1q_f64 (ln + 0), vun), vld1q_f64 (lo + 0), vuo) ;
+                float64x2_t d1 = vfmsq_f64 (vmulq_f64 (vld1q_f64 (ln + 2), vun), vld1q_f64 (lo + 2), vuo) ;
+                vst1q_f64 (xp + 0, vsubq_f64 (vld1q_f64 (xp + 0), d0)) ;
+                vst1q_f64 (xp + 2, vsubq_f64 (vld1q_f64 (xp + 2), d1)) ;
+                p += 4 ;
+                continue ;
+            }
+            Int i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
+            Int i4 = Lir [p + 4], i5 = Lir [p + 5], i6 = Lir [p + 6], i7 = Lir [p + 7] ;
+            double x0 = DX [i0] - (Lx_new [p]     * u_new - Lx_old [p]     * u_old) ;
+            double x1 = DX [i1] - (Lx_new [p + 1] * u_new - Lx_old [p + 1] * u_old) ;
+            double x2 = DX [i2] - (Lx_new [p + 2] * u_new - Lx_old [p + 2] * u_old) ;
+            double x3 = DX [i3] - (Lx_new [p + 3] * u_new - Lx_old [p + 3] * u_old) ;
+            double x4 = DX [i4] - (Lx_new [p + 4] * u_new - Lx_old [p + 4] * u_old) ;
+            double x5 = DX [i5] - (Lx_new [p + 5] * u_new - Lx_old [p + 5] * u_old) ;
+            double x6 = DX [i6] - (Lx_new [p + 6] * u_new - Lx_old [p + 6] * u_old) ;
+            double x7 = DX [i7] - (Lx_new [p + 7] * u_new - Lx_old [p + 7] * u_old) ;
+            DX [i0] = x0 ; DX [i1] = x1 ; DX [i2] = x2 ; DX [i3] = x3 ;
+            DX [i4] = x4 ; DX [i5] = x5 ; DX [i6] = x6 ; DX [i7] = x7 ;
+            p += 8 ;
+        }
+        if (p + 1 < llen && Lir [p + 1] - Lir [p] == 1)
+        {
+            double * restrict xp = DX + Lir [p] ;
+            float64x2_t d0 = vfmsq_f64 (vmulq_f64 (vld1q_f64 (Lx_new + p), vun), vld1q_f64 (Lx_old + p), vuo) ;
+            vst1q_f64 (xp, vsubq_f64 (vld1q_f64 (xp), d0)) ;
+            p += 2 ;
+        }
+    }
+#else
     while (p + 7 < llen)
     {
         Int i0 = Lir [p] ;
@@ -220,6 +425,7 @@ static inline void klu_scatter_delta_sorted
         DX [i4] = x4 ; DX [i5] = x5 ; DX [i6] = x6 ; DX [i7] = x7 ;
         p += 8 ;
     }
+#endif
     for ( ; p < llen ; p++)
     {
         DX [Lir [p]] -= (Lx_new [p] * u_new - Lx_old [p] * u_old) ;
@@ -1331,7 +1537,56 @@ static inline int klu_par_refactor_col
             }
             else if (use_inc)
             {
-                for (p = 0 ; p + 3 < llen ; p += 4)
+                p = 0 ;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                if (li_sorted && llen >= 12)
+                {
+                    const float64x2_t vinv = vdupq_n_f64 (inv_ukk) ;
+                    const float64x2_t vzero = vdupq_n_f64 (0.0) ;
+                    while (p + 11 < llen && Lir [p + 11] - Lir [p] == 11)
+                    {
+                        Int i0 = Lir [p] ;
+                        double * restrict xp = Xr + i0 ;
+                        double * restrict lp = Lxr + p ;
+                        float64x2_t n0 = vmulq_f64 (vld1q_f64 (xp + 0),  vinv) ;
+                        float64x2_t n1 = vmulq_f64 (vld1q_f64 (xp + 2),  vinv) ;
+                        float64x2_t n2 = vmulq_f64 (vld1q_f64 (xp + 4),  vinv) ;
+                        float64x2_t n3 = vmulq_f64 (vld1q_f64 (xp + 6),  vinv) ;
+                        float64x2_t n4 = vmulq_f64 (vld1q_f64 (xp + 8),  vinv) ;
+                        float64x2_t n5 = vmulq_f64 (vld1q_f64 (xp + 10), vinv) ;
+                        vst1q_f64 (xp + 0,  vzero) ; vst1q_f64 (xp + 2,  vzero) ;
+                        vst1q_f64 (xp + 4,  vzero) ; vst1q_f64 (xp + 6,  vzero) ;
+                        vst1q_f64 (xp + 8,  vzero) ; vst1q_f64 (xp + 10, vzero) ;
+                        uint64x2_t d0 = veorq_u64 (vreinterpretq_u64_f64 (n0), vreinterpretq_u64_f64 (vld1q_f64 (lp + 0))) ;
+                        uint64x2_t d1 = veorq_u64 (vreinterpretq_u64_f64 (n1), vreinterpretq_u64_f64 (vld1q_f64 (lp + 2))) ;
+                        uint64x2_t d2 = veorq_u64 (vreinterpretq_u64_f64 (n2), vreinterpretq_u64_f64 (vld1q_f64 (lp + 4))) ;
+                        uint64x2_t d3 = veorq_u64 (vreinterpretq_u64_f64 (n3), vreinterpretq_u64_f64 (vld1q_f64 (lp + 6))) ;
+                        uint64x2_t d4 = veorq_u64 (vreinterpretq_u64_f64 (n4), vreinterpretq_u64_f64 (vld1q_f64 (lp + 8))) ;
+                        uint64x2_t d5 = veorq_u64 (vreinterpretq_u64_f64 (n5), vreinterpretq_u64_f64 (vld1q_f64 (lp + 10))) ;
+                        uint64x2_t da = vorrq_u64 (vorrq_u64 (vorrq_u64 (d0, d1), vorrq_u64 (d2, d3)), vorrq_u64 (d4, d5)) ;
+                        if (vmaxvq_u32 (vreinterpretq_u32_u64 (da)) != 0u)
+                        {
+                            lx_diff |= (vgetq_lane_u64 (da, 0) | vgetq_lane_u64 (da, 1)) ;
+                            if (fdr > nk)
+                            {
+                                uint64_t dm [12] ;
+                                vst1q_u64 (dm + 0,  d0) ; vst1q_u64 (dm + 2,  d1) ;
+                                vst1q_u64 (dm + 4,  d2) ; vst1q_u64 (dm + 6,  d3) ;
+                                vst1q_u64 (dm + 8,  d4) ; vst1q_u64 (dm + 10, d5) ;
+                                for (Int m = 0 ; m < 12 ; m++)
+                                {
+                                    if (dm [m] != 0u) { fdr = i0 + m ; break ; }
+                                }
+                            }
+                        }
+                        vst1q_f64 (lp + 0,  n0) ; vst1q_f64 (lp + 2,  n1) ;
+                        vst1q_f64 (lp + 4,  n2) ; vst1q_f64 (lp + 6,  n3) ;
+                        vst1q_f64 (lp + 8,  n4) ; vst1q_f64 (lp + 10, n5) ;
+                        p += 12 ;
+                    }
+                }
+#endif
+                for ( ; p + 3 < llen ; p += 4)
                 {
                     Int i0 = Lir [p], i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
                     double nl0 = Xr [i0] * inv_ukk, nl1 = Xr [i1] * inv_ukk ;
@@ -1374,7 +1629,33 @@ static inline int klu_par_refactor_col
             }
             else
             {
-                for (p = 0 ; p + 3 < llen ; p += 4)
+                p = 0 ;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                if (li_sorted && llen >= 12)
+                {
+                    const float64x2_t vinv = vdupq_n_f64 (inv_ukk) ;
+                    const float64x2_t vzero = vdupq_n_f64 (0.0) ;
+                    while (p + 11 < llen && Lir [p + 11] - Lir [p] == 11)
+                    {
+                        double * restrict xp = Xr + Lir [p] ;
+                        double * restrict lp = Lxr + p ;
+                        float64x2_t n0 = vmulq_f64 (vld1q_f64 (xp + 0),  vinv) ;
+                        float64x2_t n1 = vmulq_f64 (vld1q_f64 (xp + 2),  vinv) ;
+                        float64x2_t n2 = vmulq_f64 (vld1q_f64 (xp + 4),  vinv) ;
+                        float64x2_t n3 = vmulq_f64 (vld1q_f64 (xp + 6),  vinv) ;
+                        float64x2_t n4 = vmulq_f64 (vld1q_f64 (xp + 8),  vinv) ;
+                        float64x2_t n5 = vmulq_f64 (vld1q_f64 (xp + 10), vinv) ;
+                        vst1q_f64 (xp + 0,  vzero) ; vst1q_f64 (xp + 2,  vzero) ;
+                        vst1q_f64 (xp + 4,  vzero) ; vst1q_f64 (xp + 6,  vzero) ;
+                        vst1q_f64 (xp + 8,  vzero) ; vst1q_f64 (xp + 10, vzero) ;
+                        vst1q_f64 (lp + 0,  n0) ; vst1q_f64 (lp + 2,  n1) ;
+                        vst1q_f64 (lp + 4,  n2) ; vst1q_f64 (lp + 6,  n3) ;
+                        vst1q_f64 (lp + 8,  n4) ; vst1q_f64 (lp + 10, n5) ;
+                        p += 12 ;
+                    }
+                }
+#endif
+                for ( ; p + 3 < llen ; p += 4)
                 {
                     Int i0 = Lir [p], i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
                     double x0 = Xr [i0], x1 = Xr [i1], x2 = Xr [i2], x3 = Xr [i3] ;

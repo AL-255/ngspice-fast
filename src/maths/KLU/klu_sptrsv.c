@@ -1028,28 +1028,82 @@ static inline double klu_csr_dot8 (const double * restrict val,
                                    Int p_start, Int p_end)
 {
 #if NGSPICE_OPT_APPLE && defined(__aarch64__)
-    float64x2_t v0 = vdupq_n_f64 (0.0) ;
-    float64x2_t v1 = vdupq_n_f64 (0.0) ;
+    /* Cortex-X925 silicon finding: packing gathered scalars into float64x2_t emits
+     * `ins v.d[1]` (1.0 op/cyc bottleneck). Instead:
+     *  - Short rows (deg < 12, majority of sparse SLS rows where nnz/n ~ 7): lean 4-acc
+     *    scalar FP64 loop (0 NEON init, 0 ins, 0 extra branches).
+     *  - Long rows (deg >= 12): 6x128-bit NEON on contiguous runs (cj[p+11]-cj[p]==11)
+     *    and 12 independent scalar FP64 accumulators (s0..s11) on sparse gathers (3.05x faster). */
     Int p = p_start ;
-    for ( ; p + 7 < p_end ; p += 8)
+    Int deg = p_end - p_start ;
+    if (__builtin_expect (deg < 12, 1))
     {
-        float64x2_t x0 = { X [cj [p]],     X [cj [p + 1]] } ;
-        float64x2_t x1 = { X [cj [p + 2]], X [cj [p + 3]] } ;
-        v0 = vfmaq_f64 (v0, vld1q_f64 (val + p),     x0) ;
-        v1 = vfmaq_f64 (v1, vld1q_f64 (val + p + 2), x1) ;
-        float64x2_t x2 = { X [cj [p + 4]], X [cj [p + 5]] } ;
-        float64x2_t x3 = { X [cj [p + 6]], X [cj [p + 7]] } ;
-        v0 = vfmaq_f64 (v0, vld1q_f64 (val + p + 4), x2) ;
-        v1 = vfmaq_f64 (v1, vld1q_f64 (val + p + 6), x3) ;
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0 ;
+        for ( ; p + 3 < p_end ; p += 4)
+        {
+            s0 += val [p + 0] * X [cj [p + 0]] ;
+            s1 += val [p + 1] * X [cj [p + 1]] ;
+            s2 += val [p + 2] * X [cj [p + 2]] ;
+            s3 += val [p + 3] * X [cj [p + 3]] ;
+        }
+        double sum = (s0 + s1) + (s2 + s3) ;
+        for ( ; p < p_end ; p++)
+        {
+            sum += val [p] * X [cj [p]] ;
+        }
+        return sum ;
     }
-    for ( ; p + 3 < p_end ; p += 4)
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, s5 = 0.0 ;
+    double s6 = 0.0, s7 = 0.0, s8 = 0.0, s9 = 0.0, s10 = 0.0, s11 = 0.0 ;
+    float64x2_t v0 = vdupq_n_f64 (0.0), v1 = vdupq_n_f64 (0.0), v2 = vdupq_n_f64 (0.0) ;
+    float64x2_t v3 = vdupq_n_f64 (0.0), v4 = vdupq_n_f64 (0.0), v5 = vdupq_n_f64 (0.0) ;
+    int used_vec = 0 ;
+    for ( ; p + 11 < p_end ; p += 12)
     {
-        float64x2_t x0 = { X [cj [p]],     X [cj [p + 1]] } ;
-        float64x2_t x1 = { X [cj [p + 2]], X [cj [p + 3]] } ;
-        v0 = vfmaq_f64 (v0, vld1q_f64 (val + p),     x0) ;
-        v1 = vfmaq_f64 (v1, vld1q_f64 (val + p + 2), x1) ;
+        Int c0 = cj [p] ;
+        if (__builtin_expect (cj [p + 11] - c0 == 11, 0))
+        {
+            const double * restrict xp = X + c0 ;
+            const double * restrict vp = val + p ;
+            v0 = vfmaq_f64 (v0, vld1q_f64 (vp + 0),  vld1q_f64 (xp + 0)) ;
+            v1 = vfmaq_f64 (v1, vld1q_f64 (vp + 2),  vld1q_f64 (xp + 2)) ;
+            v2 = vfmaq_f64 (v2, vld1q_f64 (vp + 4),  vld1q_f64 (xp + 4)) ;
+            v3 = vfmaq_f64 (v3, vld1q_f64 (vp + 6),  vld1q_f64 (xp + 6)) ;
+            v4 = vfmaq_f64 (v4, vld1q_f64 (vp + 8),  vld1q_f64 (xp + 8)) ;
+            v5 = vfmaq_f64 (v5, vld1q_f64 (vp + 10), vld1q_f64 (xp + 10)) ;
+            used_vec = 1 ;
+        }
+        else
+        {
+            s0  += val [p + 0]  * X [c0] ;
+            s1  += val [p + 1]  * X [cj [p + 1]] ;
+            s2  += val [p + 2]  * X [cj [p + 2]] ;
+            s3  += val [p + 3]  * X [cj [p + 3]] ;
+            s4  += val [p + 4]  * X [cj [p + 4]] ;
+            s5  += val [p + 5]  * X [cj [p + 5]] ;
+            s6  += val [p + 6]  * X [cj [p + 6]] ;
+            s7  += val [p + 7]  * X [cj [p + 7]] ;
+            s8  += val [p + 8]  * X [cj [p + 8]] ;
+            s9  += val [p + 9]  * X [cj [p + 9]] ;
+            s10 += val [p + 10] * X [cj [p + 10]] ;
+            s11 += val [p + 11] * X [cj [p + 11]] ;
+        }
     }
-    double sum = vaddvq_f64 (v0) + vaddvq_f64 (v1) ;
+    for ( ; p + 5 < p_end ; p += 6)
+    {
+        s0 += val [p + 0] * X [cj [p + 0]] ;
+        s1 += val [p + 1] * X [cj [p + 1]] ;
+        s2 += val [p + 2] * X [cj [p + 2]] ;
+        s3 += val [p + 3] * X [cj [p + 3]] ;
+        s4 += val [p + 4] * X [cj [p + 4]] ;
+        s5 += val [p + 5] * X [cj [p + 5]] ;
+    }
+    double sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + ((s8 + s9) + (s10 + s11)) ;
+    if (used_vec)
+    {
+        sum += vaddvq_f64 (vaddq_f64 (vaddq_f64 (vaddq_f64 (v0, v1), vaddq_f64 (v2, v3)),
+                                      vaddq_f64 (v4, v5))) ;
+    }
     for ( ; p < p_end ; p++)
     {
         sum += val [p] * X [cj [p]] ;

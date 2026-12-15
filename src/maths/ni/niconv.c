@@ -192,49 +192,91 @@ NIconvTest(CKTcircuit *ckt)
         {
             int li_start = 0;
 #if NGSPICE_OPT_APPLE
-            if (!sub_only && rflags_dig == NULL) {
+            if (!sub_only) {
                 const float64x2_t vrel = vdupq_n_f64(reltol);
                 const float64x2_t vvt  = vdupq_n_f64(voltTol);
                 int ni = 1;
-                /* 4-wide unrolled NEON fast path for voltage-node runs (saturates X925 4x128b FP pipes) */
-                for (; ni + 3 <= size; ni += 4) {
-                    if ((isVolt[ni] & isVolt[ni + 1] & isVolt[ni + 2] & isVolt[ni + 3]) != 0) {
-                        float64x2_t vn0 = vld1q_f64(rhs + ni);
-                        float64x2_t vo0 = vld1q_f64(rhsOld + ni);
-                        float64x2_t vn1 = vld1q_f64(rhs + ni + 2);
-                        float64x2_t vo1 = vld1q_f64(rhsOld + ni + 2);
-                        float64x2_t mx0 = vmaxq_f64(vabsq_f64(vo0), vabsq_f64(vn0));
-                        float64x2_t mx1 = vmaxq_f64(vabsq_f64(vo1), vabsq_f64(vn1));
-                        float64x2_t vt0 = vfmaq_f64(vvt, vrel, mx0);
-                        float64x2_t vt1 = vfmaq_f64(vvt, vrel, mx1);
-                        float64x2_t df0 = vabsq_f64(vsubq_f64(vn0, vo0));
-                        float64x2_t df1 = vabsq_f64(vsubq_f64(vn1, vo1));
-                        uint64x2_t ok_m = vandq_u64(vcleq_f64(df0, vt0), vcleq_f64(df1, vt1));
+                if (rflags_dig == NULL) {
+                    /* 6x128-bit (12-double) NEON fast path for voltage-node runs (saturates X925 6 FP pipes) */
+                    for (; ni + 11 <= size; ni += 12) {
+                        unsigned char all_v = isVolt[ni] & isVolt[ni + 1] & isVolt[ni + 2] & isVolt[ni + 3] &
+                                              isVolt[ni + 4] & isVolt[ni + 5] & isVolt[ni + 6] & isVolt[ni + 7] &
+                                              isVolt[ni + 8] & isVolt[ni + 9] & isVolt[ni + 10] & isVolt[ni + 11];
+                        if (!all_v) break;
+                        float64x2_t vn0 = vld1q_f64(rhs + ni + 0),  vo0 = vld1q_f64(rhsOld + ni + 0);
+                        float64x2_t vn1 = vld1q_f64(rhs + ni + 2),  vo1 = vld1q_f64(rhsOld + ni + 2);
+                        float64x2_t vn2 = vld1q_f64(rhs + ni + 4),  vo2 = vld1q_f64(rhsOld + ni + 4);
+                        float64x2_t vn3 = vld1q_f64(rhs + ni + 6),  vo3 = vld1q_f64(rhsOld + ni + 6);
+                        float64x2_t vn4 = vld1q_f64(rhs + ni + 8),  vo4 = vld1q_f64(rhsOld + ni + 8);
+                        float64x2_t vn5 = vld1q_f64(rhs + ni + 10), vo5 = vld1q_f64(rhsOld + ni + 10);
+                        uint64x2_t ok0 = vcleq_f64(vabsq_f64(vsubq_f64(vn0, vo0)), vfmaq_f64(vvt, vrel, vmaxq_f64(vabsq_f64(vo0), vabsq_f64(vn0))));
+                        uint64x2_t ok1 = vcleq_f64(vabsq_f64(vsubq_f64(vn1, vo1)), vfmaq_f64(vvt, vrel, vmaxq_f64(vabsq_f64(vo1), vabsq_f64(vn1))));
+                        uint64x2_t ok2 = vcleq_f64(vabsq_f64(vsubq_f64(vn2, vo2)), vfmaq_f64(vvt, vrel, vmaxq_f64(vabsq_f64(vo2), vabsq_f64(vn2))));
+                        uint64x2_t ok3 = vcleq_f64(vabsq_f64(vsubq_f64(vn3, vo3)), vfmaq_f64(vvt, vrel, vmaxq_f64(vabsq_f64(vo3), vabsq_f64(vn3))));
+                        uint64x2_t ok4 = vcleq_f64(vabsq_f64(vsubq_f64(vn4, vo4)), vfmaq_f64(vvt, vrel, vmaxq_f64(vabsq_f64(vo4), vabsq_f64(vn4))));
+                        uint64x2_t ok5 = vcleq_f64(vabsq_f64(vsubq_f64(vn5, vo5)), vfmaq_f64(vvt, vrel, vmaxq_f64(vabsq_f64(vo5), vabsq_f64(vn5))));
+                        uint64x2_t ok_m = vandq_u64(vandq_u64(vandq_u64(ok0, ok1), vandq_u64(ok2, ok3)), vandq_u64(ok4, ok5));
                         if (vminvq_u32(vreinterpretq_u32_u64(ok_m)) == 0)
                             break;
-                    } else {
-                        break;
                     }
-                }
-                for (; ni + 1 <= size; ni += 2) {
-                    float64x2_t vn = vld1q_f64(rhs + ni);
-                    float64x2_t vo = vld1q_f64(rhsOld + ni);
-                    float64x2_t abs_t, rel_t;
-                    if ((isVolt[ni] & isVolt[ni + 1]) != 0) {
-                        abs_t = vvt;
-                        rel_t = vrel;
-                    } else {
-                        abs_t = (float64x2_t){ isVolt[ni] ? voltTol : curr_abstol,
-                                               isVolt[ni + 1] ? voltTol : curr_abstol };
-                        rel_t = (float64x2_t){ isVolt[ni] ? reltol : curr_reltol,
-                                               isVolt[ni + 1] ? reltol : curr_reltol };
+                    for (; ni + 1 <= size; ni += 2) {
+                        float64x2_t vn = vld1q_f64(rhs + ni);
+                        float64x2_t vo = vld1q_f64(rhsOld + ni);
+                        float64x2_t abs_t, rel_t;
+                        if ((isVolt[ni] & isVolt[ni + 1]) != 0) {
+                            abs_t = vvt;
+                            rel_t = vrel;
+                        } else {
+                            abs_t = (float64x2_t){ isVolt[ni] ? voltTol : curr_abstol,
+                                                   isVolt[ni + 1] ? voltTol : curr_abstol };
+                            rel_t = (float64x2_t){ isVolt[ni] ? reltol : curr_reltol,
+                                                   isVolt[ni + 1] ? reltol : curr_reltol };
+                        }
+                        float64x2_t mx = vmaxq_f64(vabsq_f64(vo), vabsq_f64(vn));
+                        float64x2_t vtol = vfmaq_f64(abs_t, rel_t, mx);
+                        float64x2_t diff = vabsq_f64(vsubq_f64(vn, vo));
+                        uint64x2_t ok_m = vcleq_f64(diff, vtol);
+                        if (vminvq_u32(vreinterpretq_u32_u64(ok_m)) == 0)
+                            break;
                     }
-                    float64x2_t mx = vmaxq_f64(vabsq_f64(vo), vabsq_f64(vn));
-                    float64x2_t vtol = vfmaq_f64(abs_t, rel_t, mx);
-                    float64x2_t diff = vabsq_f64(vsubq_f64(vn, vo));
-                    uint64x2_t ok_m = vcleq_f64(diff, vtol);
-                    if (vminvq_u32(vreinterpretq_u32_u64(ok_m)) == 0) {
-                        break; /* Handle exact failing/NaN index in scalar loop below */
+                } else {
+                    /* exp_fast 6x128-bit NEON fast path for homogeneous digital or analog voltage blocks */
+                    const float64x2_t vdrel = vdupq_n_f64(dig_reltol);
+                    const float64x2_t vdvt  = vdupq_n_f64(dig_volttol);
+                    for (; ni + 11 <= size; ni += 12) {
+                        unsigned char all_v = isVolt[ni] & isVolt[ni + 1] & isVolt[ni + 2] & isVolt[ni + 3] &
+                                              isVolt[ni + 4] & isVolt[ni + 5] & isVolt[ni + 6] & isVolt[ni + 7] &
+                                              isVolt[ni + 8] & isVolt[ni + 9] & isVolt[ni + 10] & isVolt[ni + 11];
+                        if (!all_v) break;
+                        unsigned char f_or = 0u, f_and = 0xFFu;
+                        for (int j = 0; j < 12; j++) {
+                            unsigned char rf = rflags_dig[ni + j] & (8u | 16u | 4u);
+                            f_or  |= rf;
+                            f_and &= rf;
+                        }
+                        float64x2_t use_vt, use_rel;
+                        if (f_or == 8u && f_and == 8u) {
+                            use_vt = vdvt; use_rel = vdrel;
+                        } else if ((f_or & 8u) == 0u || (f_and & (16u | 4u)) != 0u) {
+                            use_vt = vvt; use_rel = vrel;
+                        } else {
+                            break;
+                        }
+                        float64x2_t vn0 = vld1q_f64(rhs + ni + 0),  vo0 = vld1q_f64(rhsOld + ni + 0);
+                        float64x2_t vn1 = vld1q_f64(rhs + ni + 2),  vo1 = vld1q_f64(rhsOld + ni + 2);
+                        float64x2_t vn2 = vld1q_f64(rhs + ni + 4),  vo2 = vld1q_f64(rhsOld + ni + 4);
+                        float64x2_t vn3 = vld1q_f64(rhs + ni + 6),  vo3 = vld1q_f64(rhsOld + ni + 6);
+                        float64x2_t vn4 = vld1q_f64(rhs + ni + 8),  vo4 = vld1q_f64(rhsOld + ni + 8);
+                        float64x2_t vn5 = vld1q_f64(rhs + ni + 10), vo5 = vld1q_f64(rhsOld + ni + 10);
+                        uint64x2_t ok0 = vcleq_f64(vabsq_f64(vsubq_f64(vn0, vo0)), vfmaq_f64(use_vt, use_rel, vmaxq_f64(vabsq_f64(vo0), vabsq_f64(vn0))));
+                        uint64x2_t ok1 = vcleq_f64(vabsq_f64(vsubq_f64(vn1, vo1)), vfmaq_f64(use_vt, use_rel, vmaxq_f64(vabsq_f64(vo1), vabsq_f64(vn1))));
+                        uint64x2_t ok2 = vcleq_f64(vabsq_f64(vsubq_f64(vn2, vo2)), vfmaq_f64(use_vt, use_rel, vmaxq_f64(vabsq_f64(vo2), vabsq_f64(vn2))));
+                        uint64x2_t ok3 = vcleq_f64(vabsq_f64(vsubq_f64(vn3, vo3)), vfmaq_f64(use_vt, use_rel, vmaxq_f64(vabsq_f64(vo3), vabsq_f64(vn3))));
+                        uint64x2_t ok4 = vcleq_f64(vabsq_f64(vsubq_f64(vn4, vo4)), vfmaq_f64(use_vt, use_rel, vmaxq_f64(vabsq_f64(vo4), vabsq_f64(vn4))));
+                        uint64x2_t ok5 = vcleq_f64(vabsq_f64(vsubq_f64(vn5, vo5)), vfmaq_f64(use_vt, use_rel, vmaxq_f64(vabsq_f64(vo5), vabsq_f64(vn5))));
+                        uint64x2_t ok_m = vandq_u64(vandq_u64(vandq_u64(ok0, ok1), vandq_u64(ok2, ok3)), vandq_u64(ok4, ok5));
+                        if (vminvq_u32(vreinterpretq_u32_u64(ok_m)) == 0)
+                            break;
                     }
                 }
                 li_start = ni - 1;

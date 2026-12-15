@@ -11,8 +11,11 @@
 #if NGSPICE_OPT_APPLE
 
 #include "ngspice/bsim4_apple_core.h"
+#include "ngspice/bsim4_soa12_arm64.h"
 #include "ngspice/bsim4_lut_arm64.h"
 #include "ngspice/bsim4_arm64_fp32.h"
+
+#define B4S_MAX_SG 8
 
 #define B4A_PF_HIST_VALID 1u
 
@@ -742,6 +745,47 @@ B4P(fillApplePParam)(BSIM4ApplePParam *pp, B4P(instance) *h, B4P(model) *m, CKTc
     pp->f_mjswgd_half = (mjswgd == 0.5) ? 1 : 0;
 }
 
+/* Complete 33-bit feature mask covering every control-flow branch in bsim4_soa12_stages.h
+ * so groups with identical feature flags can safely pool tails into 6x128b super-group tiles. */
+static inline uint64_t
+B4P(ppFeatureMask)(const BSIM4ApplePParam *pp)
+{
+    uint64_t m = 0;
+    if (pp->f_dvt0w)            m |= (1ULL << 0);
+    if (pp->f_dvtp0)            m |= (1ULL << 1);
+    if (pp->f_ngate_valid)      m |= (1ULL << 2);
+    if (pp->has_ud)             m |= (1ULL << 3);
+    if (pp->is_v6)              m |= (1ULL << 4);
+    if (pp->f_has_a1)           m |= (1ULL << 5);
+    if (pp->f_lambda)           m |= (1ULL << 6);
+    if (pp->f_fprout)           m |= (1ULL << 7);
+    if (pp->pvag != 0.0)        m |= (1ULL << 8);
+    if (pp->f_pclm)             m |= (1ULL << 9);
+    if (pp->f_thetaRout)        m |= (1ULL << 10);
+    if (pp->pdiblb != 0.0)      m |= (1ULL << 11);
+    if (pp->f_pdits)            m |= (1ULL << 12);
+    if (pp->f_pscbe)            m |= (1ULL << 13);
+    if (pp->f_isub)             m |= (1ULL << 14);
+    if (pp->f_vtl)              m |= (1ULL << 15);
+    if (pp->f_gidl_en)          m |= (1ULL << 16);
+    if (pp->f_gisl_en)          m |= (1ULL << 17);
+    if (pp->f_nf_ne1)           m |= (1ULL << 18);
+    if (pp->has_trap_tunnel)    m |= (1ULL << 19);
+    if (pp->f_vfbzb_le0)        m |= (1ULL << 20);
+    if (pp->f_k1ox_zero)        m |= (1ULL << 21);
+    if (pp->f_k1ox_le0)         m |= (1ULL << 22);
+    m |= ((uint64_t)(pp->xpart_mode & 3) << 23);
+    if (pp->f_mjs_half)         m |= (1ULL << 25);
+    if (pp->f_mjsws_half)       m |= (1ULL << 26);
+    if (pp->f_mjswgs_half)      m |= (1ULL << 27);
+    if (pp->f_mjd_half)         m |= (1ULL << 28);
+    if (pp->f_mjswd_half)       m |= (1ULL << 29);
+    if (pp->f_mjswgd_half)      m |= (1ULL << 30);
+    if (pp->weffCV_cgdl != 0.0) m |= (1ULL << 31);
+    if (pp->weffCV_cgsl != 0.0) m |= (1ULL << 32);
+    return m;
+}
+
 static void
 B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
 {
@@ -1181,10 +1225,14 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
         memset(pack->jcts,   0, (size_t)nElig * sizeof(BSIM4AppleJct));
     }
 
-    pack->kluAxBase = ax;
-    pack->kluNz     = (int)nz;
-    pack->nGroups   = nGroups;
-    pack->nElig     = nElig;
+    pack->kluAxBase    = ax;
+    pack->kluNz        = (int)nz;
+    pack->nGroups      = nGroups;
+    pack->nSuperGroups = 0;
+    pack->nElig        = nElig;
+
+    uint64_t sg_fmasks[B4S_MAX_SG];
+    int nSG = 0;
 
     uintptr_t ax_addr = (uintptr_t)ax;
     size_t ax_bytes = (size_t)nz * sizeof(double);
@@ -1206,10 +1254,21 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
             pack->groups[gi].offset = i;
             pack->groups[gi].count  = 0;
             pack->groups[gi].lut_geom_id = -1;
+            pack->groups[gi].super_gid   = -1;
             pack->groups[gi].is_digital = (ckt->CKTexpFast != 0 && nDigInsts > 0) ? 1 : 0;
             pack->groups[gi].has_f32 = 0;
             pack->groups[gi].has_lut = 0;
             B4P(fillApplePParam)(&pack->groups[gi].pp, h, m, ckt);
+            uint64_t fm = B4P(ppFeatureMask)(&pack->groups[gi].pp);
+            int sg = -1;
+            for (int s = 0; s < nSG; s++) {
+                if (sg_fmasks[s] == fm) { sg = s; break; }
+            }
+            if (sg < 0 && nSG < B4S_MAX_SG) {
+                sg = nSG++;
+                sg_fmasks[sg] = fm;
+            }
+            pack->groups[gi].super_gid = sg;
         }
         pack->groups[gi].count++;
 
@@ -1334,6 +1393,7 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
         sp->reanchor_cnt   = 0;
         sp->reanchor_drift = 0.0f;
     }
+    pack->nSuperGroups = nSG;
 
     /* Build lazy-populated 2D Bicubic Hermite Digital LUT + 4-wide NEON FP32 pack */
     if (nElig > 0) {
@@ -3105,14 +3165,227 @@ build_cf_list:
 }
 #endif /* KLU */
 
+/* Wave B3: Stack-local fmask super-group tail pool (zero global state, 100% reentrant).
+ * Pools small-group & chunk-tail misses (1..5 lanes) with identical feature flags into
+ * dense 6x128b (B <= 24) SoA tiles! */
+typedef struct {
+    const BSIM4ApplePParam *pp_arr[B4S_MAX_SG][B4S_MAX_W];
+    int    idx[B4S_MAX_SG][B4S_MAX_W];
+    double vds[B4S_MAX_SG][B4S_MAX_W];
+    double vgs[B4S_MAX_SG][B4S_MAX_W];
+    double vbs[B4S_MAX_SG][B4S_MAX_W];
+    int    cnt[B4S_MAX_SG];
+} B4P(SgTailPool);
+
+__attribute__((noinline))
+static void
+B4P(flushSgPoolBucket)(
+    B4P(SgTailPool) * restrict pool,
+    int sg,
+    BSIM4ApplePack * restrict pack,
+    B4P(instance) **InstArray,
+    CKTcircuit *ckt,
+    double * restrict my_ax,
+    double * restrict my_rhs,
+    int stamp_mode,
+    int *cancel_risk_out)
+{
+    int nact = pool->cnt[sg];
+    if (nact <= 0) return;
+    pool->cnt[sg] = 0;
+
+    BSIM4AppleCheck * restrict checks = pack->checks;
+    BSIM4AppleStamp * restrict stamps = pack->stamps;
+    BSIM4AppleL2    * restrict l2s    = pack->l2s;
+    const BSIM4AppleJct * restrict jcts = pack->jcts;
+    const int is_delta = (stamp_mode == 5);
+    const int acc = ckt->CKTstat->STATaccepted;
+    const double ag0 = ckt->CKTag[0], ag1 = ckt->CKTag[1], ag2 = ckt->CKTag[2], ag3 = ckt->CKTag[3];
+    const int is_gear3 = (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 3);
+    const int is_gear2 = (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 2);
+    const int is_trap2 = (ckt->CKTintegrateMethod == TRAPEZOIDAL && ckt->CKTorder == 2);
+
+    const BSIM4ApplePParam *pp_arr[B4S_MAX_W];
+    const BSIM4AppleJct    *jpts[B4S_MAX_W];
+    BSIM4AppleCheck        *cpts[B4S_MAX_W];
+    BSIM4AppleStamp        *spts[B4S_MAX_W];
+    BSIM4AppleL2           *l2pts[B4S_MAX_W];
+    double bvds[B4S_MAX_W], bvgs[B4S_MAX_W], bvbs[B4S_MAX_W];
+    double old_st[B4S_MAX_W][20];
+    int had_valid[B4S_MAX_W];
+
+    int npad = (nact + 1) & ~1;
+    for (int l = 0; l < nact; l++) {
+        int id = pool->idx[sg][l];
+        pp_arr[l] = pool->pp_arr[sg][l];
+        jpts[l]   = &jcts[id];
+        cpts[l]   = &checks[id];
+        spts[l]   = &stamps[id];
+        l2pts[l]  = &l2s[id];
+        bvds[l]   = pool->vds[sg][l];
+        bvgs[l]   = pool->vgs[sg][l];
+        bvbs[l]   = pool->vbs[sg][l];
+        if (is_delta) {
+            had_valid[l] = cpts[l]->stamp_valid;
+            memcpy(old_st[l], spts[l]->st, sizeof(old_st[l]));
+        }
+    }
+    if (nact < npad) {
+        pp_arr[nact] = pp_arr[nact - 1];
+        jpts[nact]   = jpts[nact - 1];
+        cpts[nact]   = cpts[nact - 1];
+        spts[nact]   = spts[nact - 1];
+        l2pts[nact]  = l2pts[nact - 1];
+        bvds[nact]   = bvds[nact - 1];
+        bvgs[nact]   = bvgs[nact - 1];
+        bvbs[nact]   = bvbs[nact - 1];
+    }
+
+    if (nact == 1) {
+        bsim4_apple_eval_batch(
+            pp_arr[0], jpts, cpts, spts, l2pts, 1,
+            bvds, bvgs, bvbs,
+            ckt->CKTgmin, ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+            ckt->CKTstate0, ckt->CKTstate1, ckt->CKTstate2, ckt->CKTstate3,
+            NULL, 0, 0);
+    } else {
+        bsim4_soa12_eval_batch_sg(
+            pp_arr[0], pp_arr, jpts, cpts, spts, l2pts, nact,
+            bvds, bvgs, bvbs,
+            ckt->CKTgmin, ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+            ckt->CKTstate0, ckt->CKTstate1, ckt->CKTstate2, ckt->CKTstate3, 0);
+    }
+
+    for (int l = 0; l < nact; l++) {
+        spts[l]->f32_used = 0;
+        spts[l]->reanchor_cnt = 0;
+        spts[l]->reanchor_drift = 0.0f;
+        cpts[l]->last_active_step = acc;
+        cpts[l]->phys_valid = 1;
+        cpts[l]->stamp_valid = 1;
+        spts[l]->pad_flags |= B4A_PF_HIST_VALID;
+        if (is_delta) {
+            if (!had_valid[l] || B4P(stampCancelRiskArr)(old_st[l]) || B4P(stampCancelRiskArr)(spts[l]->st)) {
+                if (cancel_risk_out) *cancel_risk_out = 1;
+            } else if (!cancel_risk_out || !*cancel_risk_out) {
+                B4P(stampOneDelta)(cpts[l], spts[l], old_st[l], my_ax, my_rhs);
+            }
+        } else if (stamp_mode != 3) {
+            B4P(stampOneDirect)(pack, cpts[l], spts[l], InstArray, my_ax, my_rhs, stamp_mode);
+        }
+    }
+}
+
+/* Wave B4: Flush up to 12 LUT full-load candidates via 6x128b b4a_lut_eval_batch_full;
+ * any out-of-range LUT misses are appended to eval_q[] for FP64 analytical evaluation. */
+__attribute__((noinline))
+static void
+B4P(flushLutBatchFull)(
+    BSIM4Arm64LutSet *lut,
+    const int * restrict lut_idx,
+    const double * restrict lut_vds,
+    const double * restrict lut_vgs,
+    const double * restrict lut_vbs,
+    int n_lut,
+    BSIM4ApplePack * restrict pack,
+    B4P(instance) **InstArray,
+    CKTcircuit *ckt,
+    double * restrict my_ax,
+    double * restrict my_rhs,
+    int stamp_mode,
+    int *cancel_risk_out,
+    int * restrict eval_q,
+    double * restrict eval_vds,
+    double * restrict eval_vgs,
+    double * restrict eval_vbs,
+    int * restrict n_eval_io)
+{
+    BSIM4AppleCheck * restrict checks = pack->checks;
+    BSIM4AppleStamp * restrict stamps = pack->stamps;
+    BSIM4AppleL2    * restrict l2s    = pack->l2s;
+    const int is_delta = (stamp_mode == 5);
+    const int acc      = ckt->CKTstat->STATaccepted;
+    const double ag0 = ckt->CKTag[0], ag1 = ckt->CKTag[1], ag2 = ckt->CKTag[2], ag3 = ckt->CKTag[3];
+    const int is_gear3 = (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 3);
+    const int is_gear2 = (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 2);
+    const int is_trap2 = (ckt->CKTintegrateMethod == TRAPEZOIDAL && ckt->CKTorder == 2);
+
+    int gids[12];
+    uint8_t rflags[12], hit_mask[12];
+    BSIM4AppleCheck *cpts[12];
+    BSIM4AppleStamp *spts[12];
+    BSIM4AppleL2    *l2pts[12];
+    double old_st[12][20];
+    int had_valid[12];
+
+    for (int l = 0; l < n_lut; l++) {
+        int id = lut_idx[l];
+        cpts[l]   = &checks[id];
+        spts[l]   = &stamps[id];
+        l2pts[l]  = &l2s[id];
+        gids[l]   = (int)spts[l]->lut_geom_id;
+        rflags[l] = spts[l]->lut_rail_flags;
+        if (is_delta) {
+            had_valid[l] = cpts[l]->stamp_valid;
+            memcpy(old_st[l], spts[l]->st, sizeof(old_st[l]));
+        }
+    }
+
+    if (n_lut == 1) {
+        hit_mask[0] = (uint8_t)b4a_lut_eval_one_full(
+            lut, gids[0], rflags[0], cpts[0], spts[0], l2pts[0],
+            lut_vds[0], lut_vgs[0], lut_vbs[0], ckt->CKTgmin,
+            ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+            ckt->CKTstate0, ckt->CKTstate1, ckt->CKTstate2, ckt->CKTstate3);
+    } else {
+        b4a_lut_eval_batch_full(
+            lut, gids, rflags, cpts, spts, l2pts, n_lut,
+            lut_vds, lut_vgs, lut_vbs, ckt->CKTgmin,
+            ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+            ckt->CKTstate0, ckt->CKTstate1, ckt->CKTstate2, ckt->CKTstate3,
+            hit_mask);
+    }
+
+    int ne = *n_eval_io;
+    for (int l = 0; l < n_lut; l++) {
+        if (hit_mask[l]) {
+            cpts[l]->last_active_step = acc;
+            cpts[l]->phys_valid = 1;
+            cpts[l]->stamp_valid = 1;
+            spts[l]->f32_used = 0;
+            spts[l]->reanchor_cnt = 0;
+            spts[l]->reanchor_drift = 0.0f;
+            spts[l]->pad_flags |= B4A_PF_HIST_VALID;
+            if (is_delta) {
+                if (!had_valid[l] || B4P(stampCancelRiskArr)(old_st[l]) || B4P(stampCancelRiskArr)(spts[l]->st)) {
+                    if (cancel_risk_out) *cancel_risk_out = 1;
+                } else if (!cancel_risk_out || !*cancel_risk_out) {
+                    B4P(stampOneDelta)(cpts[l], spts[l], old_st[l], my_ax, my_rhs);
+                }
+            } else if (stamp_mode != 3) {
+                B4P(stampOneDirect)(pack, cpts[l], spts[l], InstArray, my_ax, my_rhs, stamp_mode);
+            }
+        } else {
+            eval_q[ne]   = lut_idx[l];
+            eval_vds[ne] = lut_vds[l];
+            eval_vgs[ne] = lut_vgs[l];
+            eval_vbs[ne] = lut_vbs[l];
+            ne++;
+        }
+    }
+    *n_eval_io = ne;
+}
+
 /*
  * Evaluate one BSIM4AppleGroup (all instances when idx_list == NULL, or a subset idx_list[0..idx_count-1]):
  *   1. Sequential W=1 scan over 128B BSIM4AppleCheck entries:
  *      - L1 stationary hits -> optional scalar Taylor charge sync + direct stamp
  *      - L2 stationary hits -> scalar L2 integrate/assemble + direct stamp
- *      - Active misses      -> compact into eval_q[]
- *   2. Flush eval_q[] in dense 2-wide NEON pairs sharing identical BSIM4ApplePParam *pp!
+ *      - Active misses      -> compact into eval_q[] (or 12-wide LUT batch)
+ *   2. Flush eval_q[] in dense 6x128b SoA tiles (B <= 24) sharing identical BSIM4ApplePParam *pp,
+ *      or pool small tails (< 6) into fmask super-group buckets!
  */
+__attribute__((noinline, noclone))
 static void
 B4P(evalAppleGroupList)(
     BSIM4ApplePack * restrict pack,
@@ -3132,7 +3405,8 @@ B4P(evalAppleGroupList)(
     double * restrict eval_vds,
     double * restrict eval_vgs,
     double * restrict eval_vbs,
-    int *cancel_risk_out)
+    int *cancel_risk_out,
+    B4P(SgTailPool) * restrict sg_pool)
 {
     const BSIM4AppleGroup * restrict grp = &pack->groups[gi];
     const BSIM4ApplePParam * restrict pp = &grp->pp;
@@ -3180,6 +3454,9 @@ B4P(evalAppleGroupList)(
     int n_iter = idx_list ? idx_count : grp->count;
     int n_eval = 0;
     int noncon_add = 0;
+    int lut_idx[12];
+    double lut_vds[12], lut_vgs[12], lut_vbs[12];
+    int n_lut = 0;
 
     for (int ii = 0; ii < n_iter; ii++) {
         int i = idx_list ? idx_list[ii] : (start + ii);
@@ -3313,42 +3590,34 @@ B4P(evalAppleGroupList)(
             }
         }
 
-        /* 2D Bicubic Hermite Digital LUT fast path (exp_fast rail-tied z==0 MOSFETs) */
+        /* 2D Bicubic Hermite Digital LUT fast path (batched 6x128b over chunks of 12) */
         if (lut && !need_aos && sp->lut_geom_id >= 0 && (sp->lut_rail_flags & 3u)) {
-            double old_st[20];
-            int had_valid = c->stamp_valid;
-            if (is_delta) memcpy(old_st, sp->st, sizeof(old_st));
-            if (b4a_lut_eval_one_full(lut, (int)sp->lut_geom_id, sp->lut_rail_flags, c, sp, &l2s[i],
-                                      vds, vgs, vbs, cur_gmin,
-                                      ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
-                                      s0, s1, s2, s3))
-            {
-                c->last_active_step = acc;
-                c->phys_valid = 1;
-                c->stamp_valid = 1;
-                sp->f32_used = 0;
-                sp->reanchor_cnt = 0;
-                sp->reanchor_drift = 0.0f;
-                sp->pad_flags |= B4A_PF_HIST_VALID;
-                if (is_delta) {
-                    if (!had_valid || B4P(stampCancelRiskArr)(old_st) || B4P(stampCancelRiskArr)(sp->st)) {
-                        if (cancel_risk_out) *cancel_risk_out = 1;
-                    } else if (!cancel_risk_out || !*cancel_risk_out) {
-                        B4P(stampOneDelta)(c, sp, old_st, my_ax, my_rhs);
-                    }
-                } else if (stamp_mode != 3) {
-                    B4P(stampOneDirect)(pack, c, sp, InstArray, my_ax, my_rhs, stamp_mode);
-                }
-                continue;
+            lut_idx[n_lut] = i;
+            lut_vds[n_lut] = vds;
+            lut_vgs[n_lut] = vgs;
+            lut_vbs[n_lut] = vbs;
+            if (++n_lut == 12) {
+                B4P(flushLutBatchFull)(lut, lut_idx, lut_vds, lut_vgs, lut_vbs, n_lut,
+                                       pack, InstArray, ckt, my_ax, my_rhs, stamp_mode, cancel_risk_out,
+                                       eval_q, eval_vds, eval_vgs, eval_vbs, &n_eval);
+                n_lut = 0;
             }
+            continue;
         }
 
-        /* Active miss: compact into dense B4A_W-wide NEON batch for this pParam group */
+        /* Active miss: compact into dense 6x128b SoA batch for this pParam group */
         eval_q[n_eval]   = i;
         eval_vds[n_eval] = vds;
         eval_vgs[n_eval] = vgs;
         eval_vbs[n_eval] = vbs;
         n_eval++;
+    }
+
+    if (n_lut > 0) {
+        B4P(flushLutBatchFull)(lut, lut_idx, lut_vds, lut_vgs, lut_vbs, n_lut,
+                               pack, InstArray, ckt, my_ax, my_rhs, stamp_mode, cancel_risk_out,
+                               eval_q, eval_vds, eval_vgs, eval_vbs, &n_eval);
+        n_lut = 0;
     }
 
     if (noncon_add) {
@@ -3363,70 +3632,167 @@ B4P(evalAppleGroupList)(
         }
     }
 
-    /* Flush compacted active misses in dense B4A_W-wide NEON batches sharing identical pp */
-    BSIM4AppleOut out;
-    for (int q = 0; q < n_eval; q += B4A_W) {
-        int nact = n_eval - q;
-        if (nact > B4A_W) nact = B4A_W;
-
-        const BSIM4AppleJct *jpts[B4A_W];
-        BSIM4AppleCheck     *cpts[B4A_W];
-        BSIM4AppleStamp     *spts[B4A_W];
-        BSIM4AppleL2        *l2pts[B4A_W];
-        double bvds[B4A_W], bvgs[B4A_W], bvbs[B4A_W];
-        double old_st[B4A_W][20];
-        int had_valid[B4A_W];
-
-        for (int l = 0; l < B4A_W; l++) {
-            int ql = (l < nact) ? (q + l) : q;
-            int idx = eval_q[ql];
-            jpts[l]  = &jcts[idx];
-            cpts[l]  = &checks[idx];
-            spts[l]  = &stamps[idx];
-            l2pts[l] = &l2s[idx];
-            bvds[l]  = eval_vds[ql];
-            bvgs[l]  = eval_vgs[ql];
-            bvbs[l]  = eval_vbs[ql];
-            if (is_delta && l < nact) {
-                had_valid[l] = cpts[l]->stamp_valid;
-                memcpy(old_st[l], spts[l]->st, sizeof(old_st[l]));
-            }
-        }
-
-        bsim4_apple_eval_batch(
-            pp, jpts, cpts, spts, l2pts, nact,
-            bvds, bvgs, bvbs,
-            cur_gmin, ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
-            s0, s1, s2, s3, need_aos ? &out : NULL, need_aos, dc_only);
-
-        for (int l = 0; l < nact; l++) {
-            spts[l]->f32_used = 0;
-            spts[l]->reanchor_cnt = 0;
-            spts[l]->reanchor_drift = 0.0f;
-            if (dc_only) {
-                cpts[l]->phys_valid = 0;
-                cpts[l]->stamp_valid = 0;
-                spts[l]->pad_flags &= (uint8_t)~B4A_PF_HIST_VALID;
-                if (need_aos)
-                    B4P(scatterAosOne)(InstArray[cpts[l]->instIdx], &out, l);
-                else
-                    InstArray[cpts[l]->instIdx]->B4P(von) = spts[l]->von;
-            } else {
-                cpts[l]->last_active_step = acc;
-                cpts[l]->phys_valid = 1;
-                cpts[l]->stamp_valid = !need_aos;
-                spts[l]->pad_flags |= B4A_PF_HIST_VALID;
-                if (need_aos)
-                    B4P(scatterAosOne)(InstArray[cpts[l]->instIdx], &out, l);
-            }
-            if (is_delta) {
-                if (!had_valid[l] || B4P(stampCancelRiskArr)(old_st[l]) || B4P(stampCancelRiskArr)(spts[l]->st)) {
-                    if (cancel_risk_out) *cancel_risk_out = 1;
-                } else if (!cancel_risk_out || !*cancel_risk_out) {
-                    B4P(stampOneDelta)(cpts[l], spts[l], old_st[l], my_ax, my_rhs);
+    /* Flush compacted active misses:
+     *   - Fast path (!need_aos): Wave B2 fissioned 6x128b SoA tiles (B <= 24, 0 Q-spills),
+     *     plus Wave B3 fmask super-group tail pooling for small tails (1..5 misses)!
+     *   - AoS sync or tiny 1-lane tail without SG pool: B4A_W=2 kernel (with SVE FEXPA). */
+    if (!need_aos && n_eval > 0) {
+        int q = 0;
+        while (q < n_eval) {
+            int rem = n_eval - q;
+            /* Wave B3: pool small tails (1..5 misses) into fmask super-group bucket when available */
+            if (rem < 6 && sg_pool != NULL && !dc_only && grp->super_gid >= 0) {
+                int sg = grp->super_gid;
+                for (int l = 0; l < rem; l++) {
+                    int pos = sg_pool->cnt[sg];
+                    sg_pool->pp_arr[sg][pos] = pp;
+                    sg_pool->idx[sg][pos]    = eval_q[q + l];
+                    sg_pool->vds[sg][pos]    = eval_vds[q + l];
+                    sg_pool->vgs[sg][pos]    = eval_vgs[q + l];
+                    sg_pool->vbs[sg][pos]    = eval_vbs[q + l];
+                    sg_pool->cnt[sg] = pos + 1;
+                    if (pos + 1 == B4S_MAX_W)
+                        B4P(flushSgPoolBucket)(sg_pool, sg, pack, InstArray, ckt, my_ax, my_rhs, stamp_mode, cancel_risk_out);
                 }
-            } else if (stamp_mode != 3) {
-                B4P(stampOneDirect)(pack, cpts[l], spts[l], InstArray, my_ax, my_rhs, stamp_mode);
+                break;
+            }
+
+            int nact = (rem > B4S_MAX_W) ? B4S_MAX_W : rem;
+            const BSIM4AppleJct *jpts[B4S_MAX_W];
+            BSIM4AppleCheck     *cpts[B4S_MAX_W];
+            BSIM4AppleStamp     *spts[B4S_MAX_W];
+            BSIM4AppleL2        *l2pts[B4S_MAX_W];
+            double bvds[B4S_MAX_W], bvgs[B4S_MAX_W], bvbs[B4S_MAX_W];
+            double old_st[B4S_MAX_W][20];
+            int had_valid[B4S_MAX_W];
+
+            int npad = (nact + 1) & ~1;
+            for (int l = 0; l < nact; l++) {
+                int idx = eval_q[q + l];
+                jpts[l]  = &jcts[idx];
+                cpts[l]  = &checks[idx];
+                spts[l]  = &stamps[idx];
+                l2pts[l] = &l2s[idx];
+                bvds[l]  = eval_vds[q + l];
+                bvgs[l]  = eval_vgs[q + l];
+                bvbs[l]  = eval_vbs[q + l];
+                if (is_delta) {
+                    had_valid[l] = cpts[l]->stamp_valid;
+                    memcpy(old_st[l], spts[l]->st, sizeof(old_st[l]));
+                }
+            }
+            if (nact < npad) {
+                jpts[nact]  = jpts[nact - 1];
+                cpts[nact]  = cpts[nact - 1];
+                spts[nact]  = spts[nact - 1];
+                l2pts[nact] = l2pts[nact - 1];
+                bvds[nact]  = bvds[nact - 1];
+                bvgs[nact]  = bvgs[nact - 1];
+                bvbs[nact]  = bvbs[nact - 1];
+            }
+
+            if (nact == 1) {
+                bsim4_apple_eval_batch(
+                    pp, jpts, cpts, spts, l2pts, 1,
+                    bvds, bvgs, bvbs,
+                    cur_gmin, ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+                    s0, s1, s2, s3, NULL, 0, dc_only);
+            } else {
+                bsim4_soa12_eval_batch(
+                    pp, jpts, cpts, spts, l2pts, nact,
+                    bvds, bvgs, bvbs,
+                    cur_gmin, ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+                    s0, s1, s2, s3, dc_only);
+            }
+
+            for (int l = 0; l < nact; l++) {
+                spts[l]->f32_used = 0;
+                spts[l]->reanchor_cnt = 0;
+                spts[l]->reanchor_drift = 0.0f;
+                if (dc_only) {
+                    cpts[l]->phys_valid = 0;
+                    cpts[l]->stamp_valid = 0;
+                    spts[l]->pad_flags &= (uint8_t)~B4A_PF_HIST_VALID;
+                    InstArray[cpts[l]->instIdx]->B4P(von) = spts[l]->von;
+                } else {
+                    cpts[l]->last_active_step = acc;
+                    cpts[l]->phys_valid = 1;
+                    cpts[l]->stamp_valid = 1;
+                    spts[l]->pad_flags |= B4A_PF_HIST_VALID;
+                }
+                if (is_delta) {
+                    if (!had_valid[l] || B4P(stampCancelRiskArr)(old_st[l]) || B4P(stampCancelRiskArr)(spts[l]->st)) {
+                        if (cancel_risk_out) *cancel_risk_out = 1;
+                    } else if (!cancel_risk_out || !*cancel_risk_out) {
+                        B4P(stampOneDelta)(cpts[l], spts[l], old_st[l], my_ax, my_rhs);
+                    }
+                } else if (stamp_mode != 3) {
+                    B4P(stampOneDirect)(pack, cpts[l], spts[l], InstArray, my_ax, my_rhs, stamp_mode);
+                }
+            }
+            q += nact;
+        }
+    } else if (n_eval > 0) {
+        BSIM4AppleOut out;
+        for (int q = 0; q < n_eval; q += B4A_W) {
+            int nact = n_eval - q;
+            if (nact > B4A_W) nact = B4A_W;
+
+            const BSIM4AppleJct *jpts[B4A_W];
+            BSIM4AppleCheck     *cpts[B4A_W];
+            BSIM4AppleStamp     *spts[B4A_W];
+            BSIM4AppleL2        *l2pts[B4A_W];
+            double bvds[B4A_W], bvgs[B4A_W], bvbs[B4A_W];
+            double old_st[B4A_W][20];
+            int had_valid[B4A_W];
+
+            for (int l = 0; l < B4A_W; l++) {
+                int ql = (l < nact) ? (q + l) : q;
+                int idx = eval_q[ql];
+                jpts[l]  = &jcts[idx];
+                cpts[l]  = &checks[idx];
+                spts[l]  = &stamps[idx];
+                l2pts[l] = &l2s[idx];
+                bvds[l]  = eval_vds[ql];
+                bvgs[l]  = eval_vgs[ql];
+                bvbs[l]  = eval_vbs[ql];
+                if (is_delta && l < nact) {
+                    had_valid[l] = cpts[l]->stamp_valid;
+                    memcpy(old_st[l], spts[l]->st, sizeof(old_st[l]));
+                }
+            }
+
+            bsim4_apple_eval_batch(
+                pp, jpts, cpts, spts, l2pts, nact,
+                bvds, bvgs, bvbs,
+                cur_gmin, ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+                s0, s1, s2, s3, &out, 1, dc_only);
+
+            for (int l = 0; l < nact; l++) {
+                spts[l]->f32_used = 0;
+                spts[l]->reanchor_cnt = 0;
+                spts[l]->reanchor_drift = 0.0f;
+                if (dc_only) {
+                    cpts[l]->phys_valid = 0;
+                    cpts[l]->stamp_valid = 0;
+                    spts[l]->pad_flags &= (uint8_t)~B4A_PF_HIST_VALID;
+                    B4P(scatterAosOne)(InstArray[cpts[l]->instIdx], &out, l);
+                } else {
+                    cpts[l]->last_active_step = acc;
+                    cpts[l]->phys_valid = 1;
+                    cpts[l]->stamp_valid = 0;
+                    spts[l]->pad_flags |= B4A_PF_HIST_VALID;
+                    B4P(scatterAosOne)(InstArray[cpts[l]->instIdx], &out, l);
+                }
+                if (is_delta) {
+                    if (!had_valid[l] || B4P(stampCancelRiskArr)(old_st[l]) || B4P(stampCancelRiskArr)(spts[l]->st)) {
+                        if (cancel_risk_out) *cancel_risk_out = 1;
+                    } else if (!cancel_risk_out || !*cancel_risk_out) {
+                        B4P(stampOneDelta)(cpts[l], spts[l], old_st[l], my_ax, my_rhs);
+                    }
+                } else if (stamp_mode != 3) {
+                    B4P(stampOneDirect)(pack, cpts[l], spts[l], InstArray, my_ax, my_rhs, stamp_mode);
+                }
             }
         }
     }
@@ -3504,12 +3870,12 @@ B4P(runApplePackEx)(
                 B4P(evalAppleGroupList)(pack, gi, lat_p->grpActiveList + pack->groups[gi].offset, gcnt,
                                         InstArray, ckt, my_ax, my_rhs,
                                         stamp_mode, dc_only, force_aos,
-                                        l1_step_ok, l2_gmin_ok, tq, tvd, tvg, tvb, NULL);
+                                        l1_step_ok, l2_gmin_ok, tq, tvd, tvg, tvb, NULL, NULL);
             } else {
                 B4P(evalAppleGroupList)(pack, gi, NULL, pack->groups[gi].count,
                                         InstArray, ckt, my_ax, my_rhs,
                                         stamp_mode, dc_only, force_aos,
-                                        l1_step_ok, l2_gmin_ok, tq, tvd, tvg, tvb, NULL);
+                                        l1_step_ok, l2_gmin_ok, tq, tvd, tvg, tvb, NULL, NULL);
             }
         }
         #pragma omp single nowait
@@ -3528,6 +3894,14 @@ B4P(runApplePackEx)(
     }
 #endif
 
+    const int use_sg_pool = (!dc_only && !(B4P(AvxNeedAosSync) || force_aos) && pack->nSuperGroups > 0 && nGroups > 1);
+    B4P(SgTailPool) sg_pool_buf;
+    B4P(SgTailPool) *sg_pool = NULL;
+    if (use_sg_pool) {
+        for (int sg = 0; sg < pack->nSuperGroups; sg++) sg_pool_buf.cnt[sg] = 0;
+        sg_pool = &sg_pool_buf;
+    }
+
     const BSIM4AppleLatentState *lat = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
     if ((stamp_mode == 1 || stamp_mode == 5) && !dc_only && ckt->CKTmrSubActive && lat && lat->cfEpoch == ckt->CKTmrSubEpoch) {
         for (int gi = 0; gi < nGroups; gi++) {
@@ -3538,7 +3912,7 @@ B4P(runApplePackEx)(
                                     stamp_mode, dc_only, force_aos,
                                     l1_step_ok, l2_gmin_ok,
                                     pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs,
-                                    cancel_risk_out);
+                                    cancel_risk_out, sg_pool);
         }
     } else if ((stamp_mode == 1 || stamp_mode == 5) && !dc_only && lat && lat->nFrozen > 0) {
         for (int gi = 0; gi < nGroups; gi++) {
@@ -3549,7 +3923,7 @@ B4P(runApplePackEx)(
                                     stamp_mode, dc_only, force_aos,
                                     l1_step_ok, l2_gmin_ok,
                                     pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs,
-                                    cancel_risk_out);
+                                    cancel_risk_out, sg_pool);
         }
     } else if (stamp_mode == 2 && dc_only && pack->orig_order) {
         /* For L1-resident blocks (nElig <= 64), stamp Sparse DCOP/TRANOP in exact InstArray order */
@@ -3559,7 +3933,7 @@ B4P(runApplePackEx)(
                                     3, dc_only, force_aos,
                                     l1_step_ok, l2_gmin_ok,
                                     pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs,
-                                    NULL);
+                                    NULL, NULL);
         }
         const int * restrict ord = pack->orig_order;
         int nElig = pack->nElig;
@@ -3574,7 +3948,14 @@ B4P(runApplePackEx)(
                                     stamp_mode, dc_only, force_aos,
                                     l1_step_ok, l2_gmin_ok,
                                     pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs,
-                                    cancel_risk_out);
+                                    cancel_risk_out, sg_pool);
+        }
+    }
+
+    if (sg_pool != NULL) {
+        for (int sg = 0; sg < pack->nSuperGroups; sg++) {
+            if (sg_pool->cnt[sg] > 0)
+                B4P(flushSgPoolBucket)(sg_pool, sg, pack, InstArray, ckt, my_ax, my_rhs, stamp_mode, cancel_risk_out);
         }
     }
 
@@ -3651,11 +4032,99 @@ B4P(restampAvxStep0)(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *
     }
 }
 
+/* Wave B4: Flush up to 12 LUT RHS-only candidates via 6x128b b4a_lut_eval_batch_rhs_only */
+__attribute__((noinline))
+static void
+B4P(flushLutBatchRhsOnly)(
+    BSIM4Arm64LutSet *lut,
+    const int * restrict lut_idx,
+    const double * restrict lut_vds,
+    const double * restrict lut_vgs,
+    const double * restrict lut_vbs,
+    const uint8_t * restrict lut_same,
+    int n_lut,
+    BSIM4ApplePack * restrict pack,
+    B4P(instance) **InstArray,
+    CKTcircuit *ckt,
+    double * restrict my_rhs,
+    int * restrict eval_q,
+    double * restrict eval_vds,
+    double * restrict eval_vgs,
+    double * restrict eval_vbs,
+    uint8_t * restrict eval_same,
+    int * restrict n_eval_io)
+{
+    BSIM4AppleCheck * restrict checks = pack->checks;
+    BSIM4AppleStamp * restrict stamps = pack->stamps;
+    BSIM4AppleL2    * restrict l2s    = pack->l2s;
+    const double * restrict rhsOld = ckt->CKTrhsOld;
+    const int acc = ckt->CKTstat->STATaccepted;
+    const double ag0 = ckt->CKTag[0], ag1 = ckt->CKTag[1], ag2 = ckt->CKTag[2], ag3 = ckt->CKTag[3];
+    const int is_gear3 = (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 3);
+    const int is_gear2 = (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 2);
+    const int is_trap2 = (ckt->CKTintegrateMethod == TRAPEZOIDAL && ckt->CKTorder == 2);
+
+    int gids[12];
+    uint8_t rflags[12], hit_mask[12];
+    BSIM4AppleCheck *cpts[12];
+    BSIM4AppleStamp *spts[12];
+    BSIM4AppleL2    *l2pts[12];
+    double out_rd[12], out_rg[12], out_rb[12], out_rs[12];
+
+    for (int l = 0; l < n_lut; l++) {
+        int id = lut_idx[l];
+        cpts[l]   = &checks[id];
+        spts[l]   = &stamps[id];
+        l2pts[l]  = &l2s[id];
+        gids[l]   = (int)spts[l]->lut_geom_id;
+        rflags[l] = spts[l]->lut_rail_flags;
+    }
+
+    if (n_lut == 1) {
+        hit_mask[0] = (uint8_t)b4a_lut_eval_one_rhs_only(
+            lut, gids[0], rflags[0], cpts[0], spts[0], l2pts[0],
+            lut_vds[0], lut_vgs[0], lut_vbs[0], ckt->CKTgmin,
+            ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, (int)lut_same[0],
+            ckt->CKTstate0, ckt->CKTstate1, ckt->CKTstate2, ckt->CKTstate3,
+            &out_rd[0], &out_rg[0], &out_rb[0], &out_rs[0]);
+    } else {
+        b4a_lut_eval_batch_rhs_only(
+            lut, gids, rflags, cpts, spts, l2pts, n_lut,
+            lut_vds, lut_vgs, lut_vbs, lut_same, ckt->CKTgmin,
+            ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+            ckt->CKTstate0, ckt->CKTstate1, ckt->CKTstate2, ckt->CKTstate3,
+            out_rd, out_rg, out_rb, out_rs, hit_mask);
+    }
+
+    int ne = *n_eval_io;
+    for (int l = 0; l < n_lut; l++) {
+        if (hit_mask[l]) {
+            cpts[l]->last_active_step = acc;
+            cpts[l]->stamp_valid = 0;
+            spts[l]->f32_used = 0;
+            spts[l]->reanchor_cnt = 0;
+            spts[l]->reanchor_drift = 0.0f;
+            spts[l]->pad_flags |= B4A_PF_HIST_VALID;
+            B4P(stampOneRhsOnly)(cpts[l], spts[l], InstArray, rhsOld, my_rhs,
+                                 out_rd[l], out_rg[l], out_rb[l], out_rs[l]);
+        } else {
+            eval_q[ne]    = lut_idx[l];
+            eval_vds[ne]  = lut_vds[l];
+            eval_vgs[ne]  = lut_vgs[l];
+            eval_vbs[ne]  = lut_vbs[l];
+            eval_same[ne] = lut_same[l];
+            ne++;
+        }
+    }
+    *n_eval_io = ne;
+}
+
 /*
  * RHS-Only per-group ARM64 NEON evaluator for Delta-Form Chord iterations (CKTloadRhsOnly):
  * Accumulates exact nodal KCL residual -F_mos(CKTrhsOld) into my_rhs without touching KLUmatrixAx,
- * dispatching L1/L2 cached hits, 2D Hermite Digital LUT, 4-wide NEON FP32, and FP64 analytical batches!
+ * dispatching L1/L2 cached hits, 6x128b batched 2D Hermite LUT, 24-wide fissioned FP32, and 24-wide fissioned FP64!
  */
+__attribute__((noinline, noclone))
 static void
 B4P(evalAppleGroupListRhsOnly)(
     BSIM4ApplePack * restrict pack,
@@ -3717,6 +4186,10 @@ B4P(evalAppleGroupListRhsOnly)(
     int n_iter = idx_list ? idx_count : grp->count;
     int n_eval = 0;
     int noncon_add = 0;
+    int lut_idx[12];
+    double lut_vds[12], lut_vgs[12], lut_vbs[12];
+    uint8_t lut_same[12];
+    int n_lut = 0;
 
     for (int ii = 0; ii < n_iter; ii++) {
         int i = idx_list ? idx_list[ii] : (start + ii);
@@ -3839,23 +4312,20 @@ B4P(evalAppleGroupListRhsOnly)(
             }
         }
 
-        /* 2D Bicubic Hermite Digital LUT RHS-only fast path */
+        /* 2D Bicubic Hermite Digital LUT RHS-only fast path (batched 6x128b over chunks of 12) */
         if (lut && sp->lut_geom_id >= 0 && (sp->lut_rail_flags & 3u)) {
-            double rd, rg_pos, rb, rs;
-            if (b4a_lut_eval_one_rhs_only(lut, (int)sp->lut_geom_id, sp->lut_rail_flags, c, sp, l2,
-                                          vds, vgs, vbs, cur_gmin,
-                                          ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, same_step,
-                                          s0, s1, s2, s3, &rd, &rg_pos, &rb, &rs))
-            {
-                c->last_active_step = acc;
-                c->stamp_valid = 0;
-                sp->f32_used = 0;
-                sp->reanchor_cnt = 0;
-                sp->reanchor_drift = 0.0f;
-                sp->pad_flags |= B4A_PF_HIST_VALID;
-                B4P(stampOneRhsOnly)(c, sp, InstArray, rhsOld, my_rhs, rd, rg_pos, rb, rs);
-                continue;
+            lut_idx[n_lut]  = i;
+            lut_vds[n_lut]  = vds;
+            lut_vgs[n_lut]  = vgs;
+            lut_vbs[n_lut]  = vbs;
+            lut_same[n_lut] = (uint8_t)same_step;
+            if (++n_lut == 12) {
+                B4P(flushLutBatchRhsOnly)(lut, lut_idx, lut_vds, lut_vgs, lut_vbs, lut_same, n_lut,
+                                          pack, InstArray, ckt, my_rhs,
+                                          eval_q, eval_vds, eval_vgs, eval_vbs, eval_same, &n_eval);
+                n_lut = 0;
             }
+            continue;
         }
 
         eval_q[n_eval]    = i;
@@ -3864,6 +4334,13 @@ B4P(evalAppleGroupListRhsOnly)(
         eval_vbs[n_eval]  = vbs;
         eval_same[n_eval] = (uint8_t)same_step;
         n_eval++;
+    }
+
+    if (n_lut > 0) {
+        B4P(flushLutBatchRhsOnly)(lut, lut_idx, lut_vds, lut_vgs, lut_vbs, lut_same, n_lut,
+                                  pack, InstArray, ckt, my_rhs,
+                                  eval_q, eval_vds, eval_vgs, eval_vbs, eval_same, &n_eval);
+        n_lut = 0;
     }
 
     if (noncon_add) {
@@ -3879,20 +4356,21 @@ B4P(evalAppleGroupListRhsOnly)(
     }
 
     if (pp_f32 != NULL && jcts_f32 != NULL) {
-        for (int q = 0; q < n_eval; q += 4) {
-            int nact = n_eval - q;
-            if (nact > 4) nact = 4;
+        for (int q = 0; q < n_eval; ) {
+            int rem = n_eval - q;
+            int nact = (rem > 24) ? 24 : rem;
 
-            const BSIM4Arm64JctF32 *jfpts[4];
-            BSIM4AppleCheck *cpts[4];
-            BSIM4AppleStamp *spts[4];
-            BSIM4AppleL2    *l2pts[4];
-            double bvds[4], bvgs[4], bvbs[4];
-            double out_rd[4], out_rg[4], out_rb[4], out_rs[4];
-            unsigned int same_mask = 0;
+            const BSIM4Arm64JctF32 *jfpts[24];
+            BSIM4AppleCheck *cpts[24];
+            BSIM4AppleStamp *spts[24];
+            BSIM4AppleL2    *l2pts[24];
+            double bvds[24], bvgs[24], bvbs[24];
+            double out_rd[24], out_rg[24], out_rb[24], out_rs[24];
+            uint32_t same_mask = 0;
 
-            for (int l = 0; l < 4; l++) {
-                int ql = (l < nact) ? (q + l) : q;
+            int npad = (nact + 3) & ~3;
+            for (int l = 0; l < nact; l++) {
+                int ql = q + l;
                 int idx = eval_q[ql];
                 jfpts[l] = &jcts_f32[idx];
                 cpts[l]  = &checks[idx];
@@ -3901,15 +4379,32 @@ B4P(evalAppleGroupListRhsOnly)(
                 bvds[l]  = eval_vds[ql];
                 bvgs[l]  = eval_vgs[ql];
                 bvbs[l]  = eval_vbs[ql];
-                if (l < nact && eval_same[ql])
+                if (eval_same[ql])
                     same_mask |= (1u << l);
             }
+            for (int l = nact; l < npad; l++) {
+                jfpts[l] = jfpts[nact - 1];
+                cpts[l]  = cpts[nact - 1];
+                spts[l]  = spts[nact - 1];
+                l2pts[l] = l2pts[nact - 1];
+                bvds[l]  = bvds[nact - 1];
+                bvgs[l]  = bvgs[nact - 1];
+                bvbs[l]  = bvbs[nact - 1];
+            }
 
-            bsim4_arm64_eval_batch_f32_rhs_only(
-                pp_f32, pp, jfpts, cpts, spts, l2pts, nact,
-                bvds, bvgs, bvbs, cur_gmin,
-                ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, same_mask,
-                s0, s1, s2, s3, out_rd, out_rg, out_rb, out_rs);
+            if (nact <= 4) {
+                bsim4_arm64_eval_batch_f32_rhs_only(
+                    pp_f32, pp, jfpts, cpts, spts, l2pts, nact,
+                    bvds, bvgs, bvbs, cur_gmin,
+                    ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, same_mask,
+                    s0, s1, s2, s3, out_rd, out_rg, out_rb, out_rs);
+            } else {
+                bsim4_arm64_eval_batch24_f32_rhs_only(
+                    pp_f32, pp, jfpts, cpts, spts, l2pts, nact,
+                    bvds, bvgs, bvbs, cur_gmin,
+                    ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, same_mask,
+                    s0, s1, s2, s3, out_rd, out_rg, out_rb, out_rs);
+            }
             for (int l = 0; l < nact; l++) {
                 cpts[l]->last_active_step = acc;
                 cpts[l]->stamp_valid = 0;
@@ -3918,22 +4413,24 @@ B4P(evalAppleGroupListRhsOnly)(
                 B4P(stampOneRhsOnly)(cpts[l], spts[l], InstArray, rhsOld, my_rhs,
                                      out_rd[l], out_rg[l], out_rb[l], out_rs[l]);
             }
+            q += nact;
         }
     } else {
-        for (int q = 0; q < n_eval; q += B4A_W) {
-            int nact = n_eval - q;
-            if (nact > B4A_W) nact = B4A_W;
+        for (int q = 0; q < n_eval; ) {
+            int rem = n_eval - q;
+            int nact = (rem > B4S_MAX_W) ? B4S_MAX_W : rem;
 
-            const BSIM4AppleJct *jpts[B4A_W];
-            BSIM4AppleCheck *cpts[B4A_W];
-            BSIM4AppleStamp *spts[B4A_W];
-            BSIM4AppleL2    *l2pts[B4A_W];
-            double bvds[B4A_W], bvgs[B4A_W], bvbs[B4A_W];
-            double out_rd[B4A_W], out_rg[B4A_W], out_rb[B4A_W], out_rs[B4A_W];
-            unsigned int same_mask = 0;
+            const BSIM4AppleJct *jpts[B4S_MAX_W];
+            BSIM4AppleCheck *cpts[B4S_MAX_W];
+            BSIM4AppleStamp *spts[B4S_MAX_W];
+            BSIM4AppleL2    *l2pts[B4S_MAX_W];
+            double bvds[B4S_MAX_W], bvgs[B4S_MAX_W], bvbs[B4S_MAX_W];
+            double out_rd[B4S_MAX_W], out_rg[B4S_MAX_W], out_rb[B4S_MAX_W], out_rs[B4S_MAX_W];
+            uint32_t same_mask = 0;
 
-            for (int l = 0; l < B4A_W; l++) {
-                int ql = (l < nact) ? (q + l) : q;
+            int npad = (nact + 1) & ~1;
+            for (int l = 0; l < nact; l++) {
+                int ql = q + l;
                 int idx = eval_q[ql];
                 jpts[l]  = &jcts[idx];
                 cpts[l]  = &checks[idx];
@@ -3942,15 +4439,32 @@ B4P(evalAppleGroupListRhsOnly)(
                 bvds[l]  = eval_vds[ql];
                 bvgs[l]  = eval_vgs[ql];
                 bvbs[l]  = eval_vbs[ql];
-                if (l < nact && eval_same[ql])
+                if (eval_same[ql])
                     same_mask |= (1u << l);
             }
+            if (nact < npad) {
+                jpts[nact]  = jpts[nact - 1];
+                cpts[nact]  = cpts[nact - 1];
+                spts[nact]  = spts[nact - 1];
+                l2pts[nact] = l2pts[nact - 1];
+                bvds[nact]  = bvds[nact - 1];
+                bvgs[nact]  = bvgs[nact - 1];
+                bvbs[nact]  = bvbs[nact - 1];
+            }
 
-            bsim4_apple_eval_batch_rhs_only(
-                pp, jpts, cpts, spts, l2pts, nact,
-                bvds, bvgs, bvbs, cur_gmin,
-                ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, same_mask,
-                s0, s1, s2, s3, out_rd, out_rg, out_rb, out_rs);
+            if (nact == 1) {
+                bsim4_apple_eval_batch_rhs_only(
+                    pp, jpts, cpts, spts, l2pts, 1,
+                    bvds, bvgs, bvbs, cur_gmin,
+                    ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, same_mask,
+                    s0, s1, s2, s3, out_rd, out_rg, out_rb, out_rs);
+            } else {
+                bsim4_soa12_eval_batch_rhs_only(
+                    pp, jpts, cpts, spts, l2pts, nact,
+                    bvds, bvgs, bvbs, cur_gmin,
+                    ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, same_mask,
+                    s0, s1, s2, s3, out_rd, out_rg, out_rb, out_rs);
+            }
             for (int l = 0; l < nact; l++) {
                 cpts[l]->last_active_step = acc;
                 cpts[l]->phys_valid = 0;
@@ -3960,6 +4474,7 @@ B4P(evalAppleGroupListRhsOnly)(
                 B4P(stampOneRhsOnly)(cpts[l], spts[l], InstArray, rhsOld, my_rhs,
                                      out_rd[l], out_rg[l], out_rb[l], out_rs[l]);
             }
+            q += nact;
         }
     }
 }
@@ -4241,20 +4756,26 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
 }
 
 /*
- * 2-wide NEON truncation error over BSIM4AppleCheck (zero AoS chase, zero fdiv/sqrt on 99.9% of pairs!).
+ * 2-wide NEON truncation error over BSIM4AppleCheck (zero AoS chase, zero Q-spills!).
+ * Scalar params are passed in a compact L1D struct and reloaded on demand (free on X925)
+ * instead of pinning 11 Q-regs across cbrt/sqrt calls (eliminates 221 Q-spills!).
  */
+typedef struct {
+    double abstol, reltol, relInvD, chgtol, trtol, tfac;
+    double w0, w1, w2, w3, w4;
+} B4P(TerrParams);
+
 static inline float64x2_t b4a_t2_pair(double a, double b) { float64x2_t r = { a, b }; return r; }
 
-static inline double
+__attribute__((noinline))
+static double
 B4P(terrPairNeon)(
     int st0, int st1, int nact,
     const double * restrict s0, const double * restrict s1,
     const double * restrict s2, const double * restrict s3,
     const double * restrict s4,
     int ord,
-    float64x2_t v_abstol, float64x2_t v_reltol, float64x2_t v_relInvD, float64x2_t v_chgtol,
-    float64x2_t v_trtol, float64x2_t v_tfac,
-    float64x2_t v_w0, float64x2_t v_w1, float64x2_t v_w2, float64x2_t v_w3, float64x2_t v_w4,
+    const B4P(TerrParams) * restrict tp,
     double cur)
 {
     static const int qoffs[3] = { 11, 13, 15 };
@@ -4270,15 +4791,16 @@ B4P(terrPairNeon)(
             float64x2_t q4 = b4a_t2_pair(s4[i0], s4[i1]);
             float64x2_t c0 = vabsq_f64(b4a_t2_pair(s0[i0 + 1], s0[i1 + 1]));
             float64x2_t c1 = vabsq_f64(b4a_t2_pair(s1[i0 + 1], s1[i1 + 1]));
-            float64x2_t volttol = vfmaq_f64(v_abstol, v_reltol, vmaxnmq_f64(c0, c1));
+            float64x2_t v_abstol = vdupq_n_f64(tp->abstol);
+            float64x2_t volttol = vfmaq_f64(v_abstol, vdupq_n_f64(tp->reltol), vmaxnmq_f64(c0, c1));
             float64x2_t qmax = vmaxnmq_f64(vabsq_f64(q0), vabsq_f64(q1));
-            float64x2_t chargetol = vmulq_f64(v_relInvD, vmaxnmq_f64(qmax, v_chgtol));
+            float64x2_t chargetol = vmulq_f64(vdupq_n_f64(tp->relInvD), vmaxnmq_f64(qmax, vdupq_n_f64(tp->chgtol)));
             float64x2_t tol = vmaxnmq_f64(volttol, chargetol);
             float64x2_t d0 = vfmaq_f64(
-                vfmaq_f64(vfmaq_f64(vfmaq_f64(vmulq_f64(v_w0, q0), v_w1, q1), v_w2, q2), v_w3, q3),
-                v_w4, q4);
-            float64x2_t den = vmaxnmq_f64(v_abstol, vmulq_f64(v_tfac, vabsq_f64(d0)));
-            float64x2_t num = vmulq_f64(v_trtol, tol);
+                vfmaq_f64(vfmaq_f64(vfmaq_f64(vmulq_f64(vdupq_n_f64(tp->w0), q0), vdupq_n_f64(tp->w1), q1), vdupq_n_f64(tp->w2), q2), vdupq_n_f64(tp->w3), q3),
+                vdupq_n_f64(tp->w4), q4);
+            float64x2_t den = vmaxnmq_f64(v_abstol, vmulq_f64(vdupq_n_f64(tp->tfac), vabsq_f64(d0)));
+            float64x2_t num = vmulq_f64(vdupq_n_f64(tp->trtol), tol);
             if (__builtin_expect(cur >= 1.0e100 || vmaxvq_u32(vreinterpretq_u32_u64(vcltq_f64(num, vmulq_f64(vdupq_n_f64(cur_cu), den)))) != 0, 0)) {
                 float64x2_t ratio = vdivq_f64(num, den);
                 double r0 = vgetq_lane_f64(ratio, 0);
@@ -4300,13 +4822,14 @@ B4P(terrPairNeon)(
             float64x2_t q3 = b4a_t2_pair(s3[i0], s3[i1]);
             float64x2_t c0 = vabsq_f64(b4a_t2_pair(s0[i0 + 1], s0[i1 + 1]));
             float64x2_t c1 = vabsq_f64(b4a_t2_pair(s1[i0 + 1], s1[i1 + 1]));
-            float64x2_t volttol = vfmaq_f64(v_abstol, v_reltol, vmaxnmq_f64(c0, c1));
+            float64x2_t v_abstol = vdupq_n_f64(tp->abstol);
+            float64x2_t volttol = vfmaq_f64(v_abstol, vdupq_n_f64(tp->reltol), vmaxnmq_f64(c0, c1));
             float64x2_t qmax = vmaxnmq_f64(vabsq_f64(q0), vabsq_f64(q1));
-            float64x2_t chargetol = vmulq_f64(v_relInvD, vmaxnmq_f64(qmax, v_chgtol));
+            float64x2_t chargetol = vmulq_f64(vdupq_n_f64(tp->relInvD), vmaxnmq_f64(qmax, vdupq_n_f64(tp->chgtol)));
             float64x2_t tol = vmaxnmq_f64(volttol, chargetol);
-            float64x2_t d0 = vfmaq_f64(vfmaq_f64(vfmaq_f64(vmulq_f64(v_w0, q0), v_w1, q1), v_w2, q2), v_w3, q3);
-            float64x2_t den = vmaxnmq_f64(v_abstol, vmulq_f64(v_tfac, vabsq_f64(d0)));
-            float64x2_t num = vmulq_f64(v_trtol, tol);
+            float64x2_t d0 = vfmaq_f64(vfmaq_f64(vfmaq_f64(vmulq_f64(vdupq_n_f64(tp->w0), q0), vdupq_n_f64(tp->w1), q1), vdupq_n_f64(tp->w2), q2), vdupq_n_f64(tp->w3), q3);
+            float64x2_t den = vmaxnmq_f64(v_abstol, vmulq_f64(vdupq_n_f64(tp->tfac), vabsq_f64(d0)));
+            float64x2_t num = vmulq_f64(vdupq_n_f64(tp->trtol), tol);
             if (__builtin_expect(cur >= 1.0e150 || vmaxvq_u32(vreinterpretq_u32_u64(vcltq_f64(num, vmulq_f64(vdupq_n_f64(cur_sq), den)))) != 0, 0)) {
                 float64x2_t ratio = vdivq_f64(num, den);
                 double r0 = vgetq_lane_f64(ratio, 0);
@@ -4326,13 +4849,14 @@ B4P(terrPairNeon)(
             float64x2_t q2 = b4a_t2_pair(s2[i0], s2[i1]);
             float64x2_t c0 = vabsq_f64(b4a_t2_pair(s0[i0 + 1], s0[i1 + 1]));
             float64x2_t c1 = vabsq_f64(b4a_t2_pair(s1[i0 + 1], s1[i1 + 1]));
-            float64x2_t volttol = vfmaq_f64(v_abstol, v_reltol, vmaxnmq_f64(c0, c1));
+            float64x2_t v_abstol = vdupq_n_f64(tp->abstol);
+            float64x2_t volttol = vfmaq_f64(v_abstol, vdupq_n_f64(tp->reltol), vmaxnmq_f64(c0, c1));
             float64x2_t qmax = vmaxnmq_f64(vabsq_f64(q0), vabsq_f64(q1));
-            float64x2_t chargetol = vmulq_f64(v_relInvD, vmaxnmq_f64(qmax, v_chgtol));
+            float64x2_t chargetol = vmulq_f64(vdupq_n_f64(tp->relInvD), vmaxnmq_f64(qmax, vdupq_n_f64(tp->chgtol)));
             float64x2_t tol = vmaxnmq_f64(volttol, chargetol);
-            float64x2_t d0 = vfmaq_f64(vfmaq_f64(vmulq_f64(v_w0, q0), v_w1, q1), v_w2, q2);
-            float64x2_t den = vmaxnmq_f64(v_abstol, vmulq_f64(v_tfac, vabsq_f64(d0)));
-            float64x2_t num = vmulq_f64(v_trtol, tol);
+            float64x2_t d0 = vfmaq_f64(vfmaq_f64(vmulq_f64(vdupq_n_f64(tp->w0), q0), vdupq_n_f64(tp->w1), q1), vdupq_n_f64(tp->w2), q2);
+            float64x2_t den = vmaxnmq_f64(v_abstol, vmulq_f64(vdupq_n_f64(tp->tfac), vabsq_f64(d0)));
+            float64x2_t num = vmulq_f64(vdupq_n_f64(tp->trtol), tol);
             if (__builtin_expect(cur >= 1.0e150 || vmaxvq_u32(vreinterpretq_u32_u64(vcltq_f64(num, vmulq_f64(vdupq_n_f64(cur), den)))) != 0, 0)) {
                 float64x2_t del = vdivq_f64(num, den);
                 double d_0 = vgetq_lane_f64(del, 0);
@@ -4366,17 +4890,11 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
     const double * restrict s4 = (ord >= 3) ? ckt->CKTstates[4] : NULL;
     const double *w = ckt->CKTterrWeights;
 
-    float64x2_t v_abstol  = vdupq_n_f64(ckt->CKTabstol);
-    float64x2_t v_reltol  = vdupq_n_f64(ckt->CKTreltol);
-    float64x2_t v_relInvD = vdupq_n_f64(ckt->CKTterrReltolInvDelta);
-    float64x2_t v_chgtol  = vdupq_n_f64(ckt->CKTchgtol);
-    float64x2_t v_trtol   = vdupq_n_f64(ckt->CKTtrtol);
-    float64x2_t v_tfac    = vdupq_n_f64(ckt->CKTterrFactor);
-    float64x2_t v_w0      = vdupq_n_f64(w[0]);
-    float64x2_t v_w1      = vdupq_n_f64(w[1]);
-    float64x2_t v_w2      = vdupq_n_f64(w[2]);
-    float64x2_t v_w3      = vdupq_n_f64(ord >= 2 ? w[3] : 0.0);
-    float64x2_t v_w4      = vdupq_n_f64(ord >= 3 ? w[4] : 0.0);
+    const B4P(TerrParams) tp = {
+        ckt->CKTabstol, ckt->CKTreltol, ckt->CKTterrReltolInvDelta,
+        ckt->CKTchgtol, ckt->CKTtrtol, ckt->CKTterrFactor,
+        w[0], w[1], w[2], (ord >= 2 ? w[3] : 0.0), (ord >= 3 ? w[4] : 0.0)
+    };
 
     static int mr_trunc_init = 0, mr_trunc_en = 1;
     if (!mr_trunc_init) {
@@ -4420,11 +4938,7 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
                 int st0 = a0 ? checks[i].stateBase : checks[i + 1].stateBase;
                 int st1 = (a0 && a1) ? checks[i + 1].stateBase : st0;
                 int nact = (a0 && a1) ? 2 : 1;
-                minStep = B4P(terrPairNeon)(
-                    st0, st1, nact,
-                    s0, s1, s2, s3, s4, ord,
-                    v_abstol, v_reltol, v_relInvD, v_chgtol, v_trtol, v_tfac,
-                    v_w0, v_w1, v_w2, v_w3, v_w4, minStep);
+                minStep = B4P(terrPairNeon)(st0, st1, nact, s0, s1, s2, s3, s4, ord, &tp, minStep);
             }
         }
 #else
@@ -4438,11 +4952,7 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
             int st0 = a0 ? checks[i].stateBase : checks[i + 1].stateBase;
             int st1 = (a0 && a1) ? checks[i + 1].stateBase : st0;
             int nact = (a0 && a1) ? 2 : 1;
-            minStep = B4P(terrPairNeon)(
-                st0, st1, nact,
-                s0, s1, s2, s3, s4, ord,
-                v_abstol, v_reltol, v_relInvD, v_chgtol, v_trtol, v_tfac,
-                v_w0, v_w1, v_w2, v_w3, v_w4, minStep);
+            minStep = B4P(terrPairNeon)(st0, st1, nact, s0, s1, s2, s3, s4, ord, &tp, minStep);
         }
 #endif
     } else
@@ -4467,20 +4977,12 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
             if (pend_st < 0) {
                 pend_st = st;
             } else {
-                minStep = B4P(terrPairNeon)(
-                    pend_st, st, 2,
-                    s0, s1, s2, s3, s4, ord,
-                    v_abstol, v_reltol, v_relInvD, v_chgtol, v_trtol, v_tfac,
-                    v_w0, v_w1, v_w2, v_w3, v_w4, minStep);
+                minStep = B4P(terrPairNeon)(pend_st, st, 2, s0, s1, s2, s3, s4, ord, &tp, minStep);
                 pend_st = -1;
             }
         }
         if (pend_st >= 0) {
-            minStep = B4P(terrPairNeon)(
-                pend_st, pend_st, 1,
-                s0, s1, s2, s3, s4, ord,
-                v_abstol, v_reltol, v_relInvD, v_chgtol, v_trtol, v_tfac,
-                v_w0, v_w1, v_w2, v_w3, v_w4, minStep);
+            minStep = B4P(terrPairNeon)(pend_st, pend_st, 1, s0, s1, s2, s3, s4, ord, &tp, minStep);
         }
     }
 

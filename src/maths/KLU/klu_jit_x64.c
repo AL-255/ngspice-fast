@@ -1541,23 +1541,68 @@ static inline void flat_scatter_f32
     if (len >= 4)
     {
         float32x4_t vm = vdupq_n_f32 (mult) ;
+        while (p + 23 < len && rows [p + 23] == rows [p] + 23)
+        {
+            int r0 = rows [p] ;
+            float32x4_t vx0 = vld1q_f32 (X + r0),      vl0 = vld1q_f32 (lx + p) ;
+            float32x4_t vx1 = vld1q_f32 (X + r0 + 4),  vl1 = vld1q_f32 (lx + p + 4) ;
+            float32x4_t vx2 = vld1q_f32 (X + r0 + 8),  vl2 = vld1q_f32 (lx + p + 8) ;
+            float32x4_t vx3 = vld1q_f32 (X + r0 + 12), vl3 = vld1q_f32 (lx + p + 12) ;
+            float32x4_t vx4 = vld1q_f32 (X + r0 + 16), vl4 = vld1q_f32 (lx + p + 16) ;
+            float32x4_t vx5 = vld1q_f32 (X + r0 + 20), vl5 = vld1q_f32 (lx + p + 20) ;
+            vst1q_f32 (X + r0,      vfmsq_f32 (vx0, vm, vl0)) ;
+            vst1q_f32 (X + r0 + 4,  vfmsq_f32 (vx1, vm, vl1)) ;
+            vst1q_f32 (X + r0 + 8,  vfmsq_f32 (vx2, vm, vl2)) ;
+            vst1q_f32 (X + r0 + 12, vfmsq_f32 (vx3, vm, vl3)) ;
+            vst1q_f32 (X + r0 + 16, vfmsq_f32 (vx4, vm, vl4)) ;
+            vst1q_f32 (X + r0 + 20, vfmsq_f32 (vx5, vm, vl5)) ;
+            p += 24 ;
+        }
         while (p + 7 < len)
         {
             int r0 = rows [p] ;
-            if (rows [p + 7] == r0 + 7)
+            if (p + 23 < len && rows [p + 23] == r0 + 23)
             {
                 do
                 {
-                    float32x4_t vx0 = vld1q_f32 (X + r0) ;
-                    float32x4_t vl0 = vld1q_f32 (lx + p) ;
-                    float32x4_t vx1 = vld1q_f32 (X + r0 + 4) ;
-                    float32x4_t vl1 = vld1q_f32 (lx + p + 4) ;
-                    vst1q_f32 (X + r0,     vfmsq_f32 (vx0, vm, vl0)) ;
-                    vst1q_f32 (X + r0 + 4, vfmsq_f32 (vx1, vm, vl1)) ;
-                    p += 8 ;
-                    if (p + 7 >= len) break ;
+                    float32x4_t vx0 = vld1q_f32 (X + r0),      vl0 = vld1q_f32 (lx + p) ;
+                    float32x4_t vx1 = vld1q_f32 (X + r0 + 4),  vl1 = vld1q_f32 (lx + p + 4) ;
+                    float32x4_t vx2 = vld1q_f32 (X + r0 + 8),  vl2 = vld1q_f32 (lx + p + 8) ;
+                    float32x4_t vx3 = vld1q_f32 (X + r0 + 12), vl3 = vld1q_f32 (lx + p + 12) ;
+                    float32x4_t vx4 = vld1q_f32 (X + r0 + 16), vl4 = vld1q_f32 (lx + p + 16) ;
+                    float32x4_t vx5 = vld1q_f32 (X + r0 + 20), vl5 = vld1q_f32 (lx + p + 20) ;
+                    vst1q_f32 (X + r0,      vfmsq_f32 (vx0, vm, vl0)) ;
+                    vst1q_f32 (X + r0 + 4,  vfmsq_f32 (vx1, vm, vl1)) ;
+                    vst1q_f32 (X + r0 + 8,  vfmsq_f32 (vx2, vm, vl2)) ;
+                    vst1q_f32 (X + r0 + 12, vfmsq_f32 (vx3, vm, vl3)) ;
+                    vst1q_f32 (X + r0 + 16, vfmsq_f32 (vx4, vm, vl4)) ;
+                    vst1q_f32 (X + r0 + 20, vfmsq_f32 (vx5, vm, vl5)) ;
+                    p += 24 ;
+                    if (p + 23 >= len) break ;
                     r0 = rows [p] ;
-                } while (rows [p + 7] == r0 + 7) ;
+                } while (rows [p + 23] == r0 + 23) ;
+                continue ;
+            }
+            if (p + 15 < len && rows [p + 15] == r0 + 15)
+            {
+                float32x4_t vx0 = vld1q_f32 (X + r0),      vl0 = vld1q_f32 (lx + p) ;
+                float32x4_t vx1 = vld1q_f32 (X + r0 + 4),  vl1 = vld1q_f32 (lx + p + 4) ;
+                float32x4_t vx2 = vld1q_f32 (X + r0 + 8),  vl2 = vld1q_f32 (lx + p + 8) ;
+                float32x4_t vx3 = vld1q_f32 (X + r0 + 12), vl3 = vld1q_f32 (lx + p + 12) ;
+                vst1q_f32 (X + r0,      vfmsq_f32 (vx0, vm, vl0)) ;
+                vst1q_f32 (X + r0 + 4,  vfmsq_f32 (vx1, vm, vl1)) ;
+                vst1q_f32 (X + r0 + 8,  vfmsq_f32 (vx2, vm, vl2)) ;
+                vst1q_f32 (X + r0 + 12, vfmsq_f32 (vx3, vm, vl3)) ;
+                p += 16 ;
+                continue ;
+            }
+            if (rows [p + 7] == r0 + 7)
+            {
+                float32x4_t vx0 = vld1q_f32 (X + r0),     vl0 = vld1q_f32 (lx + p) ;
+                float32x4_t vx1 = vld1q_f32 (X + r0 + 4), vl1 = vld1q_f32 (lx + p + 4) ;
+                vst1q_f32 (X + r0,     vfmsq_f32 (vx0, vm, vl0)) ;
+                vst1q_f32 (X + r0 + 4, vfmsq_f32 (vx1, vm, vl1)) ;
+                p += 8 ;
                 continue ;
             }
             if (rows [p + 3] == r0 + 3)
@@ -1568,11 +1613,15 @@ static inline void flat_scatter_f32
                 p += 4 ;
                 continue ;
             }
-            int i0 = r0, i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
+            int i0 = r0,           i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
+            int i4 = rows [p + 4], i5 = rows [p + 5], i6 = rows [p + 6], i7 = rows [p + 7] ;
             float x0 = X [i0] - mult * lx [p],     x1 = X [i1] - mult * lx [p + 1] ;
             float x2 = X [i2] - mult * lx [p + 2], x3 = X [i3] - mult * lx [p + 3] ;
+            float x4 = X [i4] - mult * lx [p + 4], x5 = X [i5] - mult * lx [p + 5] ;
+            float x6 = X [i6] - mult * lx [p + 6], x7 = X [i7] - mult * lx [p + 7] ;
             X [i0] = x0 ; X [i1] = x1 ; X [i2] = x2 ; X [i3] = x3 ;
-            p += 4 ;
+            X [i4] = x4 ; X [i5] = x5 ; X [i6] = x6 ; X [i7] = x7 ;
+            p += 8 ;
         }
         for ( ; p + 3 < len ; p += 4)
         {
@@ -1630,13 +1679,56 @@ static inline void flat_scatter_delta_f32
     {
         float32x4_t vun = vdupq_n_f32 (u_new) ;
         float32x4_t vuo = vdupq_n_f32 (u_old) ;
+        while (p + 23 < len && rows [p + 23] == rows [p] + 23)
+        {
+            int r0 = rows [p] ;
+            float32x4_t vx0 = vld1q_f32 (X + r0),      vx1 = vld1q_f32 (X + r0 + 4) ;
+            float32x4_t vx2 = vld1q_f32 (X + r0 + 8),  vx3 = vld1q_f32 (X + r0 + 12) ;
+            float32x4_t vx4 = vld1q_f32 (X + r0 + 16), vx5 = vld1q_f32 (X + r0 + 20) ;
+            float32x4_t vd0 = vfmsq_f32 (vmulq_f32 (vun, vld1q_f32 (lx_new + p)),      vuo, vld1q_f32 (lx_old + p)) ;
+            float32x4_t vd1 = vfmsq_f32 (vmulq_f32 (vun, vld1q_f32 (lx_new + p + 4)),  vuo, vld1q_f32 (lx_old + p + 4)) ;
+            float32x4_t vd2 = vfmsq_f32 (vmulq_f32 (vun, vld1q_f32 (lx_new + p + 8)),  vuo, vld1q_f32 (lx_old + p + 8)) ;
+            float32x4_t vd3 = vfmsq_f32 (vmulq_f32 (vun, vld1q_f32 (lx_new + p + 12)), vuo, vld1q_f32 (lx_old + p + 12)) ;
+            float32x4_t vd4 = vfmsq_f32 (vmulq_f32 (vun, vld1q_f32 (lx_new + p + 16)), vuo, vld1q_f32 (lx_old + p + 16)) ;
+            float32x4_t vd5 = vfmsq_f32 (vmulq_f32 (vun, vld1q_f32 (lx_new + p + 20)), vuo, vld1q_f32 (lx_old + p + 20)) ;
+            vst1q_f32 (X + r0,      vsubq_f32 (vx0, vd0)) ;
+            vst1q_f32 (X + r0 + 4,  vsubq_f32 (vx1, vd1)) ;
+            vst1q_f32 (X + r0 + 8,  vsubq_f32 (vx2, vd2)) ;
+            vst1q_f32 (X + r0 + 12, vsubq_f32 (vx3, vd3)) ;
+            vst1q_f32 (X + r0 + 16, vsubq_f32 (vx4, vd4)) ;
+            vst1q_f32 (X + r0 + 20, vsubq_f32 (vx5, vd5)) ;
+            p += 24 ;
+        }
+        if (p + 15 < len && rows [p + 15] == rows [p] + 15)
+        {
+            int r0 = rows [p] ;
+            float32x4_t vx0 = vld1q_f32 (X + r0),      vx1 = vld1q_f32 (X + r0 + 4) ;
+            float32x4_t vx2 = vld1q_f32 (X + r0 + 8),  vx3 = vld1q_f32 (X + r0 + 12) ;
+            float32x4_t vd0 = vfmsq_f32 (vmulq_f32 (vun, vld1q_f32 (lx_new + p)),      vuo, vld1q_f32 (lx_old + p)) ;
+            float32x4_t vd1 = vfmsq_f32 (vmulq_f32 (vun, vld1q_f32 (lx_new + p + 4)),  vuo, vld1q_f32 (lx_old + p + 4)) ;
+            float32x4_t vd2 = vfmsq_f32 (vmulq_f32 (vun, vld1q_f32 (lx_new + p + 8)),  vuo, vld1q_f32 (lx_old + p + 8)) ;
+            float32x4_t vd3 = vfmsq_f32 (vmulq_f32 (vun, vld1q_f32 (lx_new + p + 12)), vuo, vld1q_f32 (lx_old + p + 12)) ;
+            vst1q_f32 (X + r0,      vsubq_f32 (vx0, vd0)) ;
+            vst1q_f32 (X + r0 + 4,  vsubq_f32 (vx1, vd1)) ;
+            vst1q_f32 (X + r0 + 8,  vsubq_f32 (vx2, vd2)) ;
+            vst1q_f32 (X + r0 + 12, vsubq_f32 (vx3, vd3)) ;
+            p += 16 ;
+        }
+        while (p + 7 < len && rows [p + 7] == rows [p] + 7)
+        {
+            int r0 = rows [p] ;
+            float32x4_t vx0 = vld1q_f32 (X + r0),     vx1 = vld1q_f32 (X + r0 + 4) ;
+            float32x4_t vd0 = vfmsq_f32 (vmulq_f32 (vun, vld1q_f32 (lx_new + p)),     vuo, vld1q_f32 (lx_old + p)) ;
+            float32x4_t vd1 = vfmsq_f32 (vmulq_f32 (vun, vld1q_f32 (lx_new + p + 4)), vuo, vld1q_f32 (lx_old + p + 4)) ;
+            vst1q_f32 (X + r0,     vsubq_f32 (vx0, vd0)) ;
+            vst1q_f32 (X + r0 + 4, vsubq_f32 (vx1, vd1)) ;
+            p += 8 ;
+        }
         while (p + 3 < len && rows [p + 3] == rows [p] + 3)
         {
             int r0 = rows [p] ;
             float32x4_t vx  = vld1q_f32 (X + r0) ;
-            float32x4_t vln = vld1q_f32 (lx_new + p) ;
-            float32x4_t vlo = vld1q_f32 (lx_old + p) ;
-            float32x4_t vd  = vfmsq_f32 (vmulq_f32 (vun, vln), vuo, vlo) ;
+            float32x4_t vd  = vfmsq_f32 (vmulq_f32 (vun, vld1q_f32 (lx_new + p)), vuo, vld1q_f32 (lx_old + p)) ;
             vst1q_f32 (X + r0, vsubq_f32 (vx, vd)) ;
             p += 4 ;
         }
@@ -1718,29 +1810,97 @@ static inline void flat_scatter_f64
     if (len >= 2)
     {
         float64x2_t vm = vdupq_n_f64 (mult) ;
+        while (p + 11 < len && rows [p + 11] == rows [p] + 11)
+        {
+            int r0 = rows [p] ;
+            float64x2_t vx0 = vld1q_f64 (X + r0),      vl0 = vld1q_f64 (lx + p) ;
+            float64x2_t vx1 = vld1q_f64 (X + r0 + 2),  vl1 = vld1q_f64 (lx + p + 2) ;
+            float64x2_t vx2 = vld1q_f64 (X + r0 + 4),  vl2 = vld1q_f64 (lx + p + 4) ;
+            float64x2_t vx3 = vld1q_f64 (X + r0 + 6),  vl3 = vld1q_f64 (lx + p + 6) ;
+            float64x2_t vx4 = vld1q_f64 (X + r0 + 8),  vl4 = vld1q_f64 (lx + p + 8) ;
+            float64x2_t vx5 = vld1q_f64 (X + r0 + 10), vl5 = vld1q_f64 (lx + p + 10) ;
+            vst1q_f64 (X + r0,      vfmsq_f64 (vx0, vm, vl0)) ;
+            vst1q_f64 (X + r0 + 2,  vfmsq_f64 (vx1, vm, vl1)) ;
+            vst1q_f64 (X + r0 + 4,  vfmsq_f64 (vx2, vm, vl2)) ;
+            vst1q_f64 (X + r0 + 6,  vfmsq_f64 (vx3, vm, vl3)) ;
+            vst1q_f64 (X + r0 + 8,  vfmsq_f64 (vx4, vm, vl4)) ;
+            vst1q_f64 (X + r0 + 10, vfmsq_f64 (vx5, vm, vl5)) ;
+            p += 12 ;
+        }
+        while (p + 7 < len)
+        {
+            int r0 = rows [p] ;
+            if (p + 11 < len && rows [p + 11] == r0 + 11)
+            {
+                do
+                {
+                    float64x2_t vx0 = vld1q_f64 (X + r0),      vl0 = vld1q_f64 (lx + p) ;
+                    float64x2_t vx1 = vld1q_f64 (X + r0 + 2),  vl1 = vld1q_f64 (lx + p + 2) ;
+                    float64x2_t vx2 = vld1q_f64 (X + r0 + 4),  vl2 = vld1q_f64 (lx + p + 4) ;
+                    float64x2_t vx3 = vld1q_f64 (X + r0 + 6),  vl3 = vld1q_f64 (lx + p + 6) ;
+                    float64x2_t vx4 = vld1q_f64 (X + r0 + 8),  vl4 = vld1q_f64 (lx + p + 8) ;
+                    float64x2_t vx5 = vld1q_f64 (X + r0 + 10), vl5 = vld1q_f64 (lx + p + 10) ;
+                    vst1q_f64 (X + r0,      vfmsq_f64 (vx0, vm, vl0)) ;
+                    vst1q_f64 (X + r0 + 2,  vfmsq_f64 (vx1, vm, vl1)) ;
+                    vst1q_f64 (X + r0 + 4,  vfmsq_f64 (vx2, vm, vl2)) ;
+                    vst1q_f64 (X + r0 + 6,  vfmsq_f64 (vx3, vm, vl3)) ;
+                    vst1q_f64 (X + r0 + 8,  vfmsq_f64 (vx4, vm, vl4)) ;
+                    vst1q_f64 (X + r0 + 10, vfmsq_f64 (vx5, vm, vl5)) ;
+                    p += 12 ;
+                    if (p + 11 >= len) break ;
+                    r0 = rows [p] ;
+                } while (rows [p + 11] == r0 + 11) ;
+                continue ;
+            }
+            if (rows [p + 7] == r0 + 7)
+            {
+                float64x2_t vx0 = vld1q_f64 (X + r0),     vl0 = vld1q_f64 (lx + p) ;
+                float64x2_t vx1 = vld1q_f64 (X + r0 + 2), vl1 = vld1q_f64 (lx + p + 2) ;
+                float64x2_t vx2 = vld1q_f64 (X + r0 + 4), vl2 = vld1q_f64 (lx + p + 4) ;
+                float64x2_t vx3 = vld1q_f64 (X + r0 + 6), vl3 = vld1q_f64 (lx + p + 6) ;
+                vst1q_f64 (X + r0,     vfmsq_f64 (vx0, vm, vl0)) ;
+                vst1q_f64 (X + r0 + 2, vfmsq_f64 (vx1, vm, vl1)) ;
+                vst1q_f64 (X + r0 + 4, vfmsq_f64 (vx2, vm, vl2)) ;
+                vst1q_f64 (X + r0 + 6, vfmsq_f64 (vx3, vm, vl3)) ;
+                p += 8 ;
+                continue ;
+            }
+            if (rows [p + 3] == r0 + 3)
+            {
+                float64x2_t vx0 = vld1q_f64 (X + r0),     vl0 = vld1q_f64 (lx + p) ;
+                float64x2_t vx1 = vld1q_f64 (X + r0 + 2), vl1 = vld1q_f64 (lx + p + 2) ;
+                vst1q_f64 (X + r0,     vfmsq_f64 (vx0, vm, vl0)) ;
+                vst1q_f64 (X + r0 + 2, vfmsq_f64 (vx1, vm, vl1)) ;
+                p += 4 ;
+                continue ;
+            }
+            int i0 = r0,           i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
+            int i4 = rows [p + 4], i5 = rows [p + 5], i6 = rows [p + 6], i7 = rows [p + 7] ;
+            double x0 = X [i0] - mult * lx [p],     x1 = X [i1] - mult * lx [p + 1] ;
+            double x2 = X [i2] - mult * lx [p + 2], x3 = X [i3] - mult * lx [p + 3] ;
+            double x4 = X [i4] - mult * lx [p + 4], x5 = X [i5] - mult * lx [p + 5] ;
+            double x6 = X [i6] - mult * lx [p + 6], x7 = X [i7] - mult * lx [p + 7] ;
+            X [i0] = x0 ; X [i1] = x1 ; X [i2] = x2 ; X [i3] = x3 ;
+            X [i4] = x4 ; X [i5] = x5 ; X [i6] = x6 ; X [i7] = x7 ;
+            p += 8 ;
+        }
         while (p + 3 < len)
         {
             int r0 = rows [p] ;
             if (rows [p + 3] == r0 + 3)
             {
-                do
-                {
-                    float64x2_t vx0 = vld1q_f64 (X + r0) ;
-                    float64x2_t vl0 = vld1q_f64 (lx + p) ;
-                    float64x2_t vx1 = vld1q_f64 (X + r0 + 2) ;
-                    float64x2_t vl1 = vld1q_f64 (lx + p + 2) ;
-                    vst1q_f64 (X + r0,     vfmsq_f64 (vx0, vm, vl0)) ;
-                    vst1q_f64 (X + r0 + 2, vfmsq_f64 (vx1, vm, vl1)) ;
-                    p += 4 ;
-                    if (p + 3 >= len) break ;
-                    r0 = rows [p] ;
-                } while (rows [p + 3] == r0 + 3) ;
-                continue ;
+                float64x2_t vx0 = vld1q_f64 (X + r0),     vl0 = vld1q_f64 (lx + p) ;
+                float64x2_t vx1 = vld1q_f64 (X + r0 + 2), vl1 = vld1q_f64 (lx + p + 2) ;
+                vst1q_f64 (X + r0,     vfmsq_f64 (vx0, vm, vl0)) ;
+                vst1q_f64 (X + r0 + 2, vfmsq_f64 (vx1, vm, vl1)) ;
             }
-            int i0 = r0, i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
-            double x0 = X [i0] - mult * lx [p],     x1 = X [i1] - mult * lx [p + 1] ;
-            double x2 = X [i2] - mult * lx [p + 2], x3 = X [i3] - mult * lx [p + 3] ;
-            X [i0] = x0 ; X [i1] = x1 ; X [i2] = x2 ; X [i3] = x3 ;
+            else
+            {
+                int i0 = r0, i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
+                double x0 = X [i0] - mult * lx [p],     x1 = X [i1] - mult * lx [p + 1] ;
+                double x2 = X [i2] - mult * lx [p + 2], x3 = X [i3] - mult * lx [p + 3] ;
+                X [i0] = x0 ; X [i1] = x1 ; X [i2] = x2 ; X [i3] = x3 ;
+            }
             p += 4 ;
         }
         if (p + 1 < len && rows [p + 1] == rows [p] + 1)
@@ -1791,13 +1951,56 @@ static inline void flat_scatter_delta_f64
     {
         float64x2_t vun = vdupq_n_f64 (u_new) ;
         float64x2_t vuo = vdupq_n_f64 (u_old) ;
+        while (p + 11 < len && rows [p + 11] == rows [p] + 11)
+        {
+            int r0 = rows [p] ;
+            float64x2_t vx0 = vld1q_f64 (X + r0),      vx1 = vld1q_f64 (X + r0 + 2) ;
+            float64x2_t vx2 = vld1q_f64 (X + r0 + 4),  vx3 = vld1q_f64 (X + r0 + 6) ;
+            float64x2_t vx4 = vld1q_f64 (X + r0 + 8),  vx5 = vld1q_f64 (X + r0 + 10) ;
+            float64x2_t vd0 = vfmsq_f64 (vmulq_f64 (vun, vld1q_f64 (lx_new + p)),      vuo, vld1q_f64 (lx_old + p)) ;
+            float64x2_t vd1 = vfmsq_f64 (vmulq_f64 (vun, vld1q_f64 (lx_new + p + 2)),  vuo, vld1q_f64 (lx_old + p + 2)) ;
+            float64x2_t vd2 = vfmsq_f64 (vmulq_f64 (vun, vld1q_f64 (lx_new + p + 4)),  vuo, vld1q_f64 (lx_old + p + 4)) ;
+            float64x2_t vd3 = vfmsq_f64 (vmulq_f64 (vun, vld1q_f64 (lx_new + p + 6)),  vuo, vld1q_f64 (lx_old + p + 6)) ;
+            float64x2_t vd4 = vfmsq_f64 (vmulq_f64 (vun, vld1q_f64 (lx_new + p + 8)),  vuo, vld1q_f64 (lx_old + p + 8)) ;
+            float64x2_t vd5 = vfmsq_f64 (vmulq_f64 (vun, vld1q_f64 (lx_new + p + 10)), vuo, vld1q_f64 (lx_old + p + 10)) ;
+            vst1q_f64 (X + r0,      vsubq_f64 (vx0, vd0)) ;
+            vst1q_f64 (X + r0 + 2,  vsubq_f64 (vx1, vd1)) ;
+            vst1q_f64 (X + r0 + 4,  vsubq_f64 (vx2, vd2)) ;
+            vst1q_f64 (X + r0 + 6,  vsubq_f64 (vx3, vd3)) ;
+            vst1q_f64 (X + r0 + 8,  vsubq_f64 (vx4, vd4)) ;
+            vst1q_f64 (X + r0 + 10, vsubq_f64 (vx5, vd5)) ;
+            p += 12 ;
+        }
+        if (p + 7 < len && rows [p + 7] == rows [p] + 7)
+        {
+            int r0 = rows [p] ;
+            float64x2_t vx0 = vld1q_f64 (X + r0),     vx1 = vld1q_f64 (X + r0 + 2) ;
+            float64x2_t vx2 = vld1q_f64 (X + r0 + 4), vx3 = vld1q_f64 (X + r0 + 6) ;
+            float64x2_t vd0 = vfmsq_f64 (vmulq_f64 (vun, vld1q_f64 (lx_new + p)),     vuo, vld1q_f64 (lx_old + p)) ;
+            float64x2_t vd1 = vfmsq_f64 (vmulq_f64 (vun, vld1q_f64 (lx_new + p + 2)), vuo, vld1q_f64 (lx_old + p + 2)) ;
+            float64x2_t vd2 = vfmsq_f64 (vmulq_f64 (vun, vld1q_f64 (lx_new + p + 4)), vuo, vld1q_f64 (lx_old + p + 4)) ;
+            float64x2_t vd3 = vfmsq_f64 (vmulq_f64 (vun, vld1q_f64 (lx_new + p + 6)), vuo, vld1q_f64 (lx_old + p + 6)) ;
+            vst1q_f64 (X + r0,     vsubq_f64 (vx0, vd0)) ;
+            vst1q_f64 (X + r0 + 2, vsubq_f64 (vx1, vd1)) ;
+            vst1q_f64 (X + r0 + 4, vsubq_f64 (vx2, vd2)) ;
+            vst1q_f64 (X + r0 + 6, vsubq_f64 (vx3, vd3)) ;
+            p += 8 ;
+        }
+        while (p + 3 < len && rows [p + 3] == rows [p] + 3)
+        {
+            int r0 = rows [p] ;
+            float64x2_t vx0 = vld1q_f64 (X + r0),     vx1 = vld1q_f64 (X + r0 + 2) ;
+            float64x2_t vd0 = vfmsq_f64 (vmulq_f64 (vun, vld1q_f64 (lx_new + p)),     vuo, vld1q_f64 (lx_old + p)) ;
+            float64x2_t vd1 = vfmsq_f64 (vmulq_f64 (vun, vld1q_f64 (lx_new + p + 2)), vuo, vld1q_f64 (lx_old + p + 2)) ;
+            vst1q_f64 (X + r0,     vsubq_f64 (vx0, vd0)) ;
+            vst1q_f64 (X + r0 + 2, vsubq_f64 (vx1, vd1)) ;
+            p += 4 ;
+        }
         while (p + 1 < len && rows [p + 1] == rows [p] + 1)
         {
             int r0 = rows [p] ;
             float64x2_t vx  = vld1q_f64 (X + r0) ;
-            float64x2_t vln = vld1q_f64 (lx_new + p) ;
-            float64x2_t vlo = vld1q_f64 (lx_old + p) ;
-            float64x2_t vd  = vfmsq_f64 (vmulq_f64 (vun, vln), vuo, vlo) ;
+            float64x2_t vd  = vfmsq_f64 (vmulq_f64 (vun, vld1q_f64 (lx_new + p)), vuo, vld1q_f64 (lx_old + p)) ;
             vst1q_f64 (X + r0, vsubq_f64 (vx, vd)) ;
             p += 2 ;
         }
@@ -1909,6 +2112,45 @@ static uint64_t klu_jit_flat_lu_full_f32 (KluJitState *st)
             {
                 float32x4_t vinv  = vdupq_n_f32 (inv_u) ;
                 float32x4_t vzero = vdupq_n_f32 (0.0f) ;
+                while (lp + 23 < llen && l_rows [lp + 23] == l_rows [lp] + 23)
+                {
+                    int r0 = l_rows [lp] ;
+                    float32x4_t vx0 = vld1q_f32 (X + r0),      vx1 = vld1q_f32 (X + r0 + 4) ;
+                    float32x4_t vx2 = vld1q_f32 (X + r0 + 8),  vx3 = vld1q_f32 (X + r0 + 12) ;
+                    float32x4_t vx4 = vld1q_f32 (X + r0 + 16), vx5 = vld1q_f32 (X + r0 + 20) ;
+                    vst1q_f32 (X + r0,      vzero) ; vst1q_f32 (X + r0 + 4,  vzero) ;
+                    vst1q_f32 (X + r0 + 8,  vzero) ; vst1q_f32 (X + r0 + 12, vzero) ;
+                    vst1q_f32 (X + r0 + 16, vzero) ; vst1q_f32 (X + r0 + 20, vzero) ;
+                    vst1q_f32 (lx + lp,      vmulq_f32 (vx0, vinv)) ;
+                    vst1q_f32 (lx + lp + 4,  vmulq_f32 (vx1, vinv)) ;
+                    vst1q_f32 (lx + lp + 8,  vmulq_f32 (vx2, vinv)) ;
+                    vst1q_f32 (lx + lp + 12, vmulq_f32 (vx3, vinv)) ;
+                    vst1q_f32 (lx + lp + 16, vmulq_f32 (vx4, vinv)) ;
+                    vst1q_f32 (lx + lp + 20, vmulq_f32 (vx5, vinv)) ;
+                    lp += 24 ;
+                }
+                if (lp + 15 < llen && l_rows [lp + 15] == l_rows [lp] + 15)
+                {
+                    int r0 = l_rows [lp] ;
+                    float32x4_t vx0 = vld1q_f32 (X + r0),     vx1 = vld1q_f32 (X + r0 + 4) ;
+                    float32x4_t vx2 = vld1q_f32 (X + r0 + 8), vx3 = vld1q_f32 (X + r0 + 12) ;
+                    vst1q_f32 (X + r0,     vzero) ; vst1q_f32 (X + r0 + 4,  vzero) ;
+                    vst1q_f32 (X + r0 + 8, vzero) ; vst1q_f32 (X + r0 + 12, vzero) ;
+                    vst1q_f32 (lx + lp,      vmulq_f32 (vx0, vinv)) ;
+                    vst1q_f32 (lx + lp + 4,  vmulq_f32 (vx1, vinv)) ;
+                    vst1q_f32 (lx + lp + 8,  vmulq_f32 (vx2, vinv)) ;
+                    vst1q_f32 (lx + lp + 12, vmulq_f32 (vx3, vinv)) ;
+                    lp += 16 ;
+                }
+                while (lp + 7 < llen && l_rows [lp + 7] == l_rows [lp] + 7)
+                {
+                    int r0 = l_rows [lp] ;
+                    float32x4_t vx0 = vld1q_f32 (X + r0), vx1 = vld1q_f32 (X + r0 + 4) ;
+                    vst1q_f32 (X + r0, vzero) ; vst1q_f32 (X + r0 + 4, vzero) ;
+                    vst1q_f32 (lx + lp,     vmulq_f32 (vx0, vinv)) ;
+                    vst1q_f32 (lx + lp + 4, vmulq_f32 (vx1, vinv)) ;
+                    lp += 8 ;
+                }
                 while (lp + 3 < llen && l_rows [lp + 3] == l_rows [lp] + 3)
                 {
                     int r0 = l_rows [lp] ;
@@ -2027,6 +2269,45 @@ static uint64_t klu_jit_flat_lu_full_f64 (KluJitState *st)
             {
                 float64x2_t vinv  = vdupq_n_f64 (inv_u) ;
                 float64x2_t vzero = vdupq_n_f64 (0.0) ;
+                while (lp + 11 < llen && l_rows [lp + 11] == l_rows [lp] + 11)
+                {
+                    int r0 = l_rows [lp] ;
+                    float64x2_t vx0 = vld1q_f64 (X + r0),      vx1 = vld1q_f64 (X + r0 + 2) ;
+                    float64x2_t vx2 = vld1q_f64 (X + r0 + 4),  vx3 = vld1q_f64 (X + r0 + 6) ;
+                    float64x2_t vx4 = vld1q_f64 (X + r0 + 8),  vx5 = vld1q_f64 (X + r0 + 10) ;
+                    vst1q_f64 (X + r0,      vzero) ; vst1q_f64 (X + r0 + 2,  vzero) ;
+                    vst1q_f64 (X + r0 + 4,  vzero) ; vst1q_f64 (X + r0 + 6,  vzero) ;
+                    vst1q_f64 (X + r0 + 8,  vzero) ; vst1q_f64 (X + r0 + 10, vzero) ;
+                    vst1q_f64 (lx + lp,      vmulq_f64 (vx0, vinv)) ;
+                    vst1q_f64 (lx + lp + 2,  vmulq_f64 (vx1, vinv)) ;
+                    vst1q_f64 (lx + lp + 4,  vmulq_f64 (vx2, vinv)) ;
+                    vst1q_f64 (lx + lp + 6,  vmulq_f64 (vx3, vinv)) ;
+                    vst1q_f64 (lx + lp + 8,  vmulq_f64 (vx4, vinv)) ;
+                    vst1q_f64 (lx + lp + 10, vmulq_f64 (vx5, vinv)) ;
+                    lp += 12 ;
+                }
+                if (lp + 7 < llen && l_rows [lp + 7] == l_rows [lp] + 7)
+                {
+                    int r0 = l_rows [lp] ;
+                    float64x2_t vx0 = vld1q_f64 (X + r0),     vx1 = vld1q_f64 (X + r0 + 2) ;
+                    float64x2_t vx2 = vld1q_f64 (X + r0 + 4), vx3 = vld1q_f64 (X + r0 + 6) ;
+                    vst1q_f64 (X + r0,     vzero) ; vst1q_f64 (X + r0 + 2, vzero) ;
+                    vst1q_f64 (X + r0 + 4, vzero) ; vst1q_f64 (X + r0 + 6, vzero) ;
+                    vst1q_f64 (lx + lp,     vmulq_f64 (vx0, vinv)) ;
+                    vst1q_f64 (lx + lp + 2, vmulq_f64 (vx1, vinv)) ;
+                    vst1q_f64 (lx + lp + 4, vmulq_f64 (vx2, vinv)) ;
+                    vst1q_f64 (lx + lp + 6, vmulq_f64 (vx3, vinv)) ;
+                    lp += 8 ;
+                }
+                while (lp + 3 < llen && l_rows [lp + 3] == l_rows [lp] + 3)
+                {
+                    int r0 = l_rows [lp] ;
+                    float64x2_t vx0 = vld1q_f64 (X + r0), vx1 = vld1q_f64 (X + r0 + 2) ;
+                    vst1q_f64 (X + r0, vzero) ; vst1q_f64 (X + r0 + 2, vzero) ;
+                    vst1q_f64 (lx + lp,     vmulq_f64 (vx0, vinv)) ;
+                    vst1q_f64 (lx + lp + 2, vmulq_f64 (vx1, vinv)) ;
+                    lp += 4 ;
+                }
                 while (lp + 1 < llen && l_rows [lp + 1] == l_rows [lp] + 1)
                 {
                     int r0 = l_rows [lp] ;
@@ -2328,32 +2609,95 @@ static uint64_t klu_jit_flat_lu_inc_f32
                             float32x4_t vinvo = vdupq_n_f32 (inv_old) ;
                             float32x4_t vukko = vdupq_n_f32 (ukk_old) ;
                             float32x4_t vinvn = vdupq_n_f32 (inv_new) ;
+                            int zdukk = (dukk == 0.0f) ;
+                            while (lp + 23 < llen && l_rows [lp + 23] == l_rows [lp] + 23)
+                            {
+                                int r0 = l_rows [lp] ;
+                                float32x4_t vdx0 = vld1q_f32 (X + r0),      vdx1 = vld1q_f32 (X + r0 + 4) ;
+                                float32x4_t vdx2 = vld1q_f32 (X + r0 + 8),  vdx3 = vld1q_f32 (X + r0 + 12) ;
+                                float32x4_t vdx4 = vld1q_f32 (X + r0 + 16), vdx5 = vld1q_f32 (X + r0 + 20) ;
+                                vst1q_f32 (X + r0,      vzero) ; vst1q_f32 (X + r0 + 4,  vzero) ;
+                                vst1q_f32 (X + r0 + 8,  vzero) ; vst1q_f32 (X + r0 + 12, vzero) ;
+                                vst1q_f32 (X + r0 + 16, vzero) ; vst1q_f32 (X + r0 + 20, vzero) ;
+                                float32x4_t vlo0 = vld1q_f32 (lx + lp),      vlo1 = vld1q_f32 (lx + lp + 4) ;
+                                float32x4_t vlo2 = vld1q_f32 (lx + lp + 8),  vlo3 = vld1q_f32 (lx + lp + 12) ;
+                                float32x4_t vlo4 = vld1q_f32 (lx + lp + 16), vlo5 = vld1q_f32 (lx + lp + 20) ;
+                                float32x4_t vnl0, vnl1, vnl2, vnl3, vnl4, vnl5 ;
+                                if (zdukk)
+                                {
+                                    vnl0 = vfmaq_f32 (vlo0, vdx0, vinvo) ; vnl1 = vfmaq_f32 (vlo1, vdx1, vinvo) ;
+                                    vnl2 = vfmaq_f32 (vlo2, vdx2, vinvo) ; vnl3 = vfmaq_f32 (vlo3, vdx3, vinvo) ;
+                                    vnl4 = vfmaq_f32 (vlo4, vdx4, vinvo) ; vnl5 = vfmaq_f32 (vlo5, vdx5, vinvo) ;
+                                }
+                                else
+                                {
+                                    vnl0 = vmulq_f32 (vfmaq_f32 (vdx0, vlo0, vukko), vinvn) ;
+                                    vnl1 = vmulq_f32 (vfmaq_f32 (vdx1, vlo1, vukko), vinvn) ;
+                                    vnl2 = vmulq_f32 (vfmaq_f32 (vdx2, vlo2, vukko), vinvn) ;
+                                    vnl3 = vmulq_f32 (vfmaq_f32 (vdx3, vlo3, vukko), vinvn) ;
+                                    vnl4 = vmulq_f32 (vfmaq_f32 (vdx4, vlo4, vukko), vinvn) ;
+                                    vnl5 = vmulq_f32 (vfmaq_f32 (vdx5, vlo5, vukko), vinvn) ;
+                                }
+                                vst1q_f32 (lx + lp,      vnl0) ; vst1q_f32 (lx + lp + 4,  vnl1) ;
+                                vst1q_f32 (lx + lp + 8,  vnl2) ; vst1q_f32 (lx + lp + 12, vnl3) ;
+                                vst1q_f32 (lx + lp + 16, vnl4) ; vst1q_f32 (lx + lp + 20, vnl5) ;
+                                float32x4_t vpl0 = vld1q_f32 (lp_prev + lp),      vpl1 = vld1q_f32 (lp_prev + lp + 4) ;
+                                float32x4_t vpl2 = vld1q_f32 (lp_prev + lp + 8),  vpl3 = vld1q_f32 (lp_prev + lp + 12) ;
+                                float32x4_t vpl4 = vld1q_f32 (lp_prev + lp + 16), vpl5 = vld1q_f32 (lp_prev + lp + 20) ;
+                                uint32x4_t c0 = vcgtq_f32 (vabdq_f32 (vnl0, vpl0), vfmaq_f32 (vabs, vrel, vabsq_f32 (vpl0))) ;
+                                uint32x4_t c1 = vcgtq_f32 (vabdq_f32 (vnl1, vpl1), vfmaq_f32 (vabs, vrel, vabsq_f32 (vpl1))) ;
+                                uint32x4_t c2 = vcgtq_f32 (vabdq_f32 (vnl2, vpl2), vfmaq_f32 (vabs, vrel, vabsq_f32 (vpl2))) ;
+                                uint32x4_t c3 = vcgtq_f32 (vabdq_f32 (vnl3, vpl3), vfmaq_f32 (vabs, vrel, vabsq_f32 (vpl3))) ;
+                                uint32x4_t c4 = vcgtq_f32 (vabdq_f32 (vnl4, vpl4), vfmaq_f32 (vabs, vrel, vabsq_f32 (vpl4))) ;
+                                uint32x4_t c5 = vcgtq_f32 (vabdq_f32 (vnl5, vpl5), vfmaq_f32 (vabs, vrel, vabsq_f32 (vpl5))) ;
+                                uint32x4_t any = vorrq_u32 (vorrq_u32 (vorrq_u32 (c0, c1), vorrq_u32 (c2, c3)), vorrq_u32 (c4, c5)) ;
+                                if (__builtin_expect (vmaxvq_u32 (any) != 0u, 0))
+                                {
+                                    l_prop = 1 ;
+                                    if (r0 < fdr)
+                                    {
+                                        uint32x4_t hit_c = c0 ;
+                                        int vi = 0 ;
+                                        if      (vmaxvq_u32 (c0) != 0u) { hit_c = c0 ; vi = 0 ; }
+                                        else if (vmaxvq_u32 (c1) != 0u) { hit_c = c1 ; vi = 1 ; }
+                                        else if (vmaxvq_u32 (c2) != 0u) { hit_c = c2 ; vi = 2 ; }
+                                        else if (vmaxvq_u32 (c3) != 0u) { hit_c = c3 ; vi = 3 ; }
+                                        else if (vmaxvq_u32 (c4) != 0u) { hit_c = c4 ; vi = 4 ; }
+                                        else                            { hit_c = c5 ; vi = 5 ; }
+                                        uint64x2_t u64 = vreinterpretq_u64_u32 (hit_c) ;
+                                        uint64_t lo = vgetq_lane_u64 (u64, 0) ;
+                                        int lane = (lo != 0ULL)
+                                            ? (((lo & 0xFFFFFFFFULL) != 0ULL) ? 0 : 1)
+                                            : (((vgetq_lane_u64 (u64, 1) & 0xFFFFFFFFULL) != 0ULL) ? 2 : 3) ;
+                                        int rhit = r0 + vi * 4 + lane ;
+                                        if (rhit < fdr) fdr = rhit ;
+                                    }
+                                }
+                                lp += 24 ;
+                            }
                             while (lp + 3 < llen && l_rows [lp + 3] == l_rows [lp] + 3)
                             {
                                 int r0 = l_rows [lp] ;
                                 float32x4_t vdx = vld1q_f32 (X + r0) ;
                                 vst1q_f32 (X + r0, vzero) ;
                                 float32x4_t vlo = vld1q_f32 (lx + lp) ;
-                                float32x4_t vnl = (dukk == 0.0f)
+                                float32x4_t vnl = zdukk
                                     ? vfmaq_f32 (vlo, vdx, vinvo)
                                     : vmulq_f32 (vfmaq_f32 (vdx, vlo, vukko), vinvn) ;
                                 vst1q_f32 (lx + lp, vnl) ;
                                 float32x4_t vpl = vld1q_f32 (lp_prev + lp) ;
-                                float32x4_t vdf = vabdq_f32 (vnl, vpl) ;
-                                float32x4_t vap = vabsq_f32 (vpl) ;
-                                uint32x4_t cmp  = vcgtq_f32 (vdf, vfmaq_f32 (vabs, vrel, vap)) ;
-                                if (vmaxvq_u32 (cmp) != 0u)
+                                uint32x4_t cmp  = vcgtq_f32 (vabdq_f32 (vnl, vpl), vfmaq_f32 (vabs, vrel, vabsq_f32 (vpl))) ;
+                                if (__builtin_expect (vmaxvq_u32 (cmp) != 0u, 0))
                                 {
                                     l_prop = 1 ;
-                                    uint32_t lm [4] ;
-                                    vst1q_u32 (lm, cmp) ;
-                                    for (int k = 0 ; k < 4 ; k++)
+                                    if (r0 < fdr)
                                     {
-                                        if (lm [k])
-                                        {
-                                            if (r0 + k < fdr) fdr = r0 + k ;
-                                            break ;
-                                        }
+                                        uint64x2_t u64 = vreinterpretq_u64_u32 (cmp) ;
+                                        uint64_t lo = vgetq_lane_u64 (u64, 0) ;
+                                        int lane = (lo != 0ULL)
+                                            ? (((lo & 0xFFFFFFFFULL) != 0ULL) ? 0 : 1)
+                                            : (((vgetq_lane_u64 (u64, 1) & 0xFFFFFFFFULL) != 0ULL) ? 2 : 3) ;
+                                        if (r0 + lane < fdr) fdr = r0 + lane ;
                                     }
                                 }
                                 lp += 4 ;
@@ -2493,6 +2837,55 @@ static uint64_t klu_jit_flat_lu_inc_f32
                     float32x4_t vzero = vdupq_n_f32 (0.0f) ;
                     float32x4_t vrel  = vdupq_n_f32 (lx_rel) ;
                     float32x4_t vabs  = vdupq_n_f32 (lx_abs) ;
+                    while (lp + 23 < llen && l_rows [lp + 23] == l_rows [lp] + 23)
+                    {
+                        int r0 = l_rows [lp] ;
+                        float32x4_t vx0 = vld1q_f32 (X + r0),      vx1 = vld1q_f32 (X + r0 + 4) ;
+                        float32x4_t vx2 = vld1q_f32 (X + r0 + 8),  vx3 = vld1q_f32 (X + r0 + 12) ;
+                        float32x4_t vx4 = vld1q_f32 (X + r0 + 16), vx5 = vld1q_f32 (X + r0 + 20) ;
+                        vst1q_f32 (X + r0,      vzero) ; vst1q_f32 (X + r0 + 4,  vzero) ;
+                        vst1q_f32 (X + r0 + 8,  vzero) ; vst1q_f32 (X + r0 + 12, vzero) ;
+                        vst1q_f32 (X + r0 + 16, vzero) ; vst1q_f32 (X + r0 + 20, vzero) ;
+                        float32x4_t vnl0 = vmulq_f32 (vx0, vinv), vnl1 = vmulq_f32 (vx1, vinv) ;
+                        float32x4_t vnl2 = vmulq_f32 (vx2, vinv), vnl3 = vmulq_f32 (vx3, vinv) ;
+                        float32x4_t vnl4 = vmulq_f32 (vx4, vinv), vnl5 = vmulq_f32 (vx5, vinv) ;
+                        vst1q_f32 (lx + lp,      vnl0) ; vst1q_f32 (lx + lp + 4,  vnl1) ;
+                        vst1q_f32 (lx + lp + 8,  vnl2) ; vst1q_f32 (lx + lp + 12, vnl3) ;
+                        vst1q_f32 (lx + lp + 16, vnl4) ; vst1q_f32 (lx + lp + 20, vnl5) ;
+                        float32x4_t vpl0 = vld1q_f32 (lp_prev + lp),      vpl1 = vld1q_f32 (lp_prev + lp + 4) ;
+                        float32x4_t vpl2 = vld1q_f32 (lp_prev + lp + 8),  vpl3 = vld1q_f32 (lp_prev + lp + 12) ;
+                        float32x4_t vpl4 = vld1q_f32 (lp_prev + lp + 16), vpl5 = vld1q_f32 (lp_prev + lp + 20) ;
+                        uint32x4_t c0 = vcgtq_f32 (vabdq_f32 (vnl0, vpl0), vfmaq_f32 (vabs, vrel, vabsq_f32 (vpl0))) ;
+                        uint32x4_t c1 = vcgtq_f32 (vabdq_f32 (vnl1, vpl1), vfmaq_f32 (vabs, vrel, vabsq_f32 (vpl1))) ;
+                        uint32x4_t c2 = vcgtq_f32 (vabdq_f32 (vnl2, vpl2), vfmaq_f32 (vabs, vrel, vabsq_f32 (vpl2))) ;
+                        uint32x4_t c3 = vcgtq_f32 (vabdq_f32 (vnl3, vpl3), vfmaq_f32 (vabs, vrel, vabsq_f32 (vpl3))) ;
+                        uint32x4_t c4 = vcgtq_f32 (vabdq_f32 (vnl4, vpl4), vfmaq_f32 (vabs, vrel, vabsq_f32 (vpl4))) ;
+                        uint32x4_t c5 = vcgtq_f32 (vabdq_f32 (vnl5, vpl5), vfmaq_f32 (vabs, vrel, vabsq_f32 (vpl5))) ;
+                        uint32x4_t any = vorrq_u32 (vorrq_u32 (vorrq_u32 (c0, c1), vorrq_u32 (c2, c3)), vorrq_u32 (c4, c5)) ;
+                        if (__builtin_expect (vmaxvq_u32 (any) != 0u, 0))
+                        {
+                            l_prop = 1 ;
+                            if (r0 < fdr)
+                            {
+                                uint32x4_t hit_c = c0 ;
+                                int vi = 0 ;
+                                if      (vmaxvq_u32 (c0) != 0u) { hit_c = c0 ; vi = 0 ; }
+                                else if (vmaxvq_u32 (c1) != 0u) { hit_c = c1 ; vi = 1 ; }
+                                else if (vmaxvq_u32 (c2) != 0u) { hit_c = c2 ; vi = 2 ; }
+                                else if (vmaxvq_u32 (c3) != 0u) { hit_c = c3 ; vi = 3 ; }
+                                else if (vmaxvq_u32 (c4) != 0u) { hit_c = c4 ; vi = 4 ; }
+                                else                            { hit_c = c5 ; vi = 5 ; }
+                                uint64x2_t u64 = vreinterpretq_u64_u32 (hit_c) ;
+                                uint64_t lo = vgetq_lane_u64 (u64, 0) ;
+                                int lane = (lo != 0ULL)
+                                    ? (((lo & 0xFFFFFFFFULL) != 0ULL) ? 0 : 1)
+                                    : (((vgetq_lane_u64 (u64, 1) & 0xFFFFFFFFULL) != 0ULL) ? 2 : 3) ;
+                                int rhit = r0 + vi * 4 + lane ;
+                                if (rhit < fdr) fdr = rhit ;
+                            }
+                        }
+                        lp += 24 ;
+                    }
                     while (lp + 3 < llen && l_rows [lp + 3] == l_rows [lp] + 3)
                     {
                         int r0 = l_rows [lp] ;
@@ -2501,21 +2894,18 @@ static uint64_t klu_jit_flat_lu_inc_f32
                         float32x4_t vnl = vmulq_f32 (vx, vinv) ;
                         vst1q_f32 (lx + lp, vnl) ;
                         float32x4_t vpl = vld1q_f32 (lp_prev + lp) ;
-                        float32x4_t vdf = vabdq_f32 (vnl, vpl) ;
-                        float32x4_t vap = vabsq_f32 (vpl) ;
-                        uint32x4_t cmp  = vcgtq_f32 (vdf, vfmaq_f32 (vabs, vrel, vap)) ;
-                        if (vmaxvq_u32 (cmp) != 0u)
+                        uint32x4_t cmp  = vcgtq_f32 (vabdq_f32 (vnl, vpl), vfmaq_f32 (vabs, vrel, vabsq_f32 (vpl))) ;
+                        if (__builtin_expect (vmaxvq_u32 (cmp) != 0u, 0))
                         {
                             l_prop = 1 ;
-                            uint32_t lm [4] ;
-                            vst1q_u32 (lm, cmp) ;
-                            for (int k = 0 ; k < 4 ; k++)
+                            if (r0 < fdr)
                             {
-                                if (lm [k])
-                                {
-                                    if (r0 + k < fdr) fdr = r0 + k ;
-                                    break ;
-                                }
+                                uint64x2_t u64 = vreinterpretq_u64_u32 (cmp) ;
+                                uint64_t lo = vgetq_lane_u64 (u64, 0) ;
+                                int lane = (lo != 0ULL)
+                                    ? (((lo & 0xFFFFFFFFULL) != 0ULL) ? 0 : 1)
+                                    : (((vgetq_lane_u64 (u64, 1) & 0xFFFFFFFFULL) != 0ULL) ? 2 : 3) ;
+                                if (r0 + lane < fdr) fdr = r0 + lane ;
                             }
                         }
                         lp += 4 ;
@@ -2810,7 +3200,104 @@ static uint64_t klu_jit_flat_lu_inc_f64
                         const double * restrict lp_prev = lx_prev + (cm [kg].l_slot - n) ;
                         int fdr = nk + 1 ;
                         uint8_t l_prop = 0 ;
-                        for (int lp = 0 ; lp < llen ; lp++)
+                        int lp = 0 ;
+#if defined(__aarch64__)
+                        if (llen >= 2)
+                        {
+                            float64x2_t vzero = vdupq_n_f64 (0.0) ;
+                            float64x2_t vrel  = vdupq_n_f64 (lx_rel) ;
+                            float64x2_t vabs  = vdupq_n_f64 (lx_abs) ;
+                            float64x2_t vinvo = vdupq_n_f64 (inv_old) ;
+                            float64x2_t vukko = vdupq_n_f64 (ukk_old) ;
+                            float64x2_t vinvn = vdupq_n_f64 (inv_new) ;
+                            int zdukk = (dukk == 0.0) ;
+                            while (lp + 11 < llen && l_rows [lp + 11] == l_rows [lp] + 11)
+                            {
+                                int r0 = l_rows [lp] ;
+                                float64x2_t vdx0 = vld1q_f64 (X + r0),      vdx1 = vld1q_f64 (X + r0 + 2) ;
+                                float64x2_t vdx2 = vld1q_f64 (X + r0 + 4),  vdx3 = vld1q_f64 (X + r0 + 6) ;
+                                float64x2_t vdx4 = vld1q_f64 (X + r0 + 8),  vdx5 = vld1q_f64 (X + r0 + 10) ;
+                                vst1q_f64 (X + r0,      vzero) ; vst1q_f64 (X + r0 + 2,  vzero) ;
+                                vst1q_f64 (X + r0 + 4,  vzero) ; vst1q_f64 (X + r0 + 6,  vzero) ;
+                                vst1q_f64 (X + r0 + 8,  vzero) ; vst1q_f64 (X + r0 + 10, vzero) ;
+                                float64x2_t vlo0 = vld1q_f64 (lx + lp),      vlo1 = vld1q_f64 (lx + lp + 2) ;
+                                float64x2_t vlo2 = vld1q_f64 (lx + lp + 4),  vlo3 = vld1q_f64 (lx + lp + 6) ;
+                                float64x2_t vlo4 = vld1q_f64 (lx + lp + 8),  vlo5 = vld1q_f64 (lx + lp + 10) ;
+                                float64x2_t vnl0, vnl1, vnl2, vnl3, vnl4, vnl5 ;
+                                if (zdukk)
+                                {
+                                    vnl0 = vfmaq_f64 (vlo0, vdx0, vinvo) ; vnl1 = vfmaq_f64 (vlo1, vdx1, vinvo) ;
+                                    vnl2 = vfmaq_f64 (vlo2, vdx2, vinvo) ; vnl3 = vfmaq_f64 (vlo3, vdx3, vinvo) ;
+                                    vnl4 = vfmaq_f64 (vlo4, vdx4, vinvo) ; vnl5 = vfmaq_f64 (vlo5, vdx5, vinvo) ;
+                                }
+                                else
+                                {
+                                    vnl0 = vmulq_f64 (vfmaq_f64 (vdx0, vlo0, vukko), vinvn) ;
+                                    vnl1 = vmulq_f64 (vfmaq_f64 (vdx1, vlo1, vukko), vinvn) ;
+                                    vnl2 = vmulq_f64 (vfmaq_f64 (vdx2, vlo2, vukko), vinvn) ;
+                                    vnl3 = vmulq_f64 (vfmaq_f64 (vdx3, vlo3, vukko), vinvn) ;
+                                    vnl4 = vmulq_f64 (vfmaq_f64 (vdx4, vlo4, vukko), vinvn) ;
+                                    vnl5 = vmulq_f64 (vfmaq_f64 (vdx5, vlo5, vukko), vinvn) ;
+                                }
+                                vst1q_f64 (lx + lp,      vnl0) ; vst1q_f64 (lx + lp + 2,  vnl1) ;
+                                vst1q_f64 (lx + lp + 4,  vnl2) ; vst1q_f64 (lx + lp + 6,  vnl3) ;
+                                vst1q_f64 (lx + lp + 8,  vnl4) ; vst1q_f64 (lx + lp + 10, vnl5) ;
+                                float64x2_t vpl0 = vld1q_f64 (lp_prev + lp),      vpl1 = vld1q_f64 (lp_prev + lp + 2) ;
+                                float64x2_t vpl2 = vld1q_f64 (lp_prev + lp + 4),  vpl3 = vld1q_f64 (lp_prev + lp + 6) ;
+                                float64x2_t vpl4 = vld1q_f64 (lp_prev + lp + 8),  vpl5 = vld1q_f64 (lp_prev + lp + 10) ;
+                                uint64x2_t c0 = vcgtq_f64 (vabdq_f64 (vnl0, vpl0), vfmaq_f64 (vabs, vrel, vabsq_f64 (vpl0))) ;
+                                uint64x2_t c1 = vcgtq_f64 (vabdq_f64 (vnl1, vpl1), vfmaq_f64 (vabs, vrel, vabsq_f64 (vpl1))) ;
+                                uint64x2_t c2 = vcgtq_f64 (vabdq_f64 (vnl2, vpl2), vfmaq_f64 (vabs, vrel, vabsq_f64 (vpl2))) ;
+                                uint64x2_t c3 = vcgtq_f64 (vabdq_f64 (vnl3, vpl3), vfmaq_f64 (vabs, vrel, vabsq_f64 (vpl3))) ;
+                                uint64x2_t c4 = vcgtq_f64 (vabdq_f64 (vnl4, vpl4), vfmaq_f64 (vabs, vrel, vabsq_f64 (vpl4))) ;
+                                uint64x2_t c5 = vcgtq_f64 (vabdq_f64 (vnl5, vpl5), vfmaq_f64 (vabs, vrel, vabsq_f64 (vpl5))) ;
+                                uint64x2_t any = vorrq_u64 (vorrq_u64 (vorrq_u64 (c0, c1), vorrq_u64 (c2, c3)), vorrq_u64 (c4, c5)) ;
+                                if (__builtin_expect (vmaxvq_u32 (vreinterpretq_u32_u64 (any)) != 0u, 0))
+                                {
+                                    l_prop = 1 ;
+                                    if (r0 < fdr)
+                                    {
+                                        uint64x2_t hit_c = c0 ;
+                                        int vi = 0 ;
+                                        if      (vmaxvq_u32 (vreinterpretq_u32_u64 (c0)) != 0u) { hit_c = c0 ; vi = 0 ; }
+                                        else if (vmaxvq_u32 (vreinterpretq_u32_u64 (c1)) != 0u) { hit_c = c1 ; vi = 1 ; }
+                                        else if (vmaxvq_u32 (vreinterpretq_u32_u64 (c2)) != 0u) { hit_c = c2 ; vi = 2 ; }
+                                        else if (vmaxvq_u32 (vreinterpretq_u32_u64 (c3)) != 0u) { hit_c = c3 ; vi = 3 ; }
+                                        else if (vmaxvq_u32 (vreinterpretq_u32_u64 (c4)) != 0u) { hit_c = c4 ; vi = 4 ; }
+                                        else                                                    { hit_c = c5 ; vi = 5 ; }
+                                        int lane = (vgetq_lane_u64 (hit_c, 0) != 0ULL) ? 0 : 1 ;
+                                        int rhit = r0 + vi * 2 + lane ;
+                                        if (rhit < fdr) fdr = rhit ;
+                                    }
+                                }
+                                lp += 12 ;
+                            }
+                            while (lp + 1 < llen && l_rows [lp + 1] == l_rows [lp] + 1)
+                            {
+                                int r0 = l_rows [lp] ;
+                                float64x2_t vdx = vld1q_f64 (X + r0) ;
+                                vst1q_f64 (X + r0, vzero) ;
+                                float64x2_t vlo = vld1q_f64 (lx + lp) ;
+                                float64x2_t vnl = zdukk
+                                    ? vfmaq_f64 (vlo, vdx, vinvo)
+                                    : vmulq_f64 (vfmaq_f64 (vdx, vlo, vukko), vinvn) ;
+                                vst1q_f64 (lx + lp, vnl) ;
+                                float64x2_t vpl = vld1q_f64 (lp_prev + lp) ;
+                                uint64x2_t cmp  = vcgtq_f64 (vabdq_f64 (vnl, vpl), vfmaq_f64 (vabs, vrel, vabsq_f64 (vpl))) ;
+                                if (__builtin_expect (vmaxvq_u32 (vreinterpretq_u32_u64 (cmp)) != 0u, 0))
+                                {
+                                    l_prop = 1 ;
+                                    if (r0 < fdr)
+                                    {
+                                        int lane = (vgetq_lane_u64 (cmp, 0) != 0ULL) ? 0 : 1 ;
+                                        if (r0 + lane < fdr) fdr = r0 + lane ;
+                                    }
+                                }
+                                lp += 2 ;
+                            }
+                        }
+#endif
+                        for ( ; lp < llen ; lp++)
                         {
                             int rl = l_rows [lp] ;
                             double dx = X [rl] ;
@@ -2904,7 +3391,82 @@ static uint64_t klu_jit_flat_lu_inc_f64
             if (use_valcut)
             {
                 const double * restrict lp_prev = lx_prev + (cm [kg].l_slot - n) ;
-                for (int lp = 0 ; lp < llen ; lp++)
+                int lp = 0 ;
+#if defined(__aarch64__)
+                if (llen >= 2)
+                {
+                    float64x2_t vinv  = vdupq_n_f64 (inv_u) ;
+                    float64x2_t vzero = vdupq_n_f64 (0.0) ;
+                    float64x2_t vrel  = vdupq_n_f64 (lx_rel) ;
+                    float64x2_t vabs  = vdupq_n_f64 (lx_abs) ;
+                    while (lp + 11 < llen && l_rows [lp + 11] == l_rows [lp] + 11)
+                    {
+                        int r0 = l_rows [lp] ;
+                        float64x2_t vx0 = vld1q_f64 (X + r0),      vx1 = vld1q_f64 (X + r0 + 2) ;
+                        float64x2_t vx2 = vld1q_f64 (X + r0 + 4),  vx3 = vld1q_f64 (X + r0 + 6) ;
+                        float64x2_t vx4 = vld1q_f64 (X + r0 + 8),  vx5 = vld1q_f64 (X + r0 + 10) ;
+                        vst1q_f64 (X + r0,      vzero) ; vst1q_f64 (X + r0 + 2,  vzero) ;
+                        vst1q_f64 (X + r0 + 4,  vzero) ; vst1q_f64 (X + r0 + 6,  vzero) ;
+                        vst1q_f64 (X + r0 + 8,  vzero) ; vst1q_f64 (X + r0 + 10, vzero) ;
+                        float64x2_t vnl0 = vmulq_f64 (vx0, vinv), vnl1 = vmulq_f64 (vx1, vinv) ;
+                        float64x2_t vnl2 = vmulq_f64 (vx2, vinv), vnl3 = vmulq_f64 (vx3, vinv) ;
+                        float64x2_t vnl4 = vmulq_f64 (vx4, vinv), vnl5 = vmulq_f64 (vx5, vinv) ;
+                        vst1q_f64 (lx + lp,      vnl0) ; vst1q_f64 (lx + lp + 2,  vnl1) ;
+                        vst1q_f64 (lx + lp + 4,  vnl2) ; vst1q_f64 (lx + lp + 6,  vnl3) ;
+                        vst1q_f64 (lx + lp + 8,  vnl4) ; vst1q_f64 (lx + lp + 10, vnl5) ;
+                        float64x2_t vpl0 = vld1q_f64 (lp_prev + lp),      vpl1 = vld1q_f64 (lp_prev + lp + 2) ;
+                        float64x2_t vpl2 = vld1q_f64 (lp_prev + lp + 4),  vpl3 = vld1q_f64 (lp_prev + lp + 6) ;
+                        float64x2_t vpl4 = vld1q_f64 (lp_prev + lp + 8),  vpl5 = vld1q_f64 (lp_prev + lp + 10) ;
+                        uint64x2_t c0 = vcgtq_f64 (vabdq_f64 (vnl0, vpl0), vfmaq_f64 (vabs, vrel, vabsq_f64 (vpl0))) ;
+                        uint64x2_t c1 = vcgtq_f64 (vabdq_f64 (vnl1, vpl1), vfmaq_f64 (vabs, vrel, vabsq_f64 (vpl1))) ;
+                        uint64x2_t c2 = vcgtq_f64 (vabdq_f64 (vnl2, vpl2), vfmaq_f64 (vabs, vrel, vabsq_f64 (vpl2))) ;
+                        uint64x2_t c3 = vcgtq_f64 (vabdq_f64 (vnl3, vpl3), vfmaq_f64 (vabs, vrel, vabsq_f64 (vpl3))) ;
+                        uint64x2_t c4 = vcgtq_f64 (vabdq_f64 (vnl4, vpl4), vfmaq_f64 (vabs, vrel, vabsq_f64 (vpl4))) ;
+                        uint64x2_t c5 = vcgtq_f64 (vabdq_f64 (vnl5, vpl5), vfmaq_f64 (vabs, vrel, vabsq_f64 (vpl5))) ;
+                        uint64x2_t any = vorrq_u64 (vorrq_u64 (vorrq_u64 (c0, c1), vorrq_u64 (c2, c3)), vorrq_u64 (c4, c5)) ;
+                        if (__builtin_expect (vmaxvq_u32 (vreinterpretq_u32_u64 (any)) != 0u, 0))
+                        {
+                            l_prop = 1 ;
+                            if (r0 < fdr)
+                            {
+                                uint64x2_t hit_c = c0 ;
+                                int vi = 0 ;
+                                if      (vmaxvq_u32 (vreinterpretq_u32_u64 (c0)) != 0u) { hit_c = c0 ; vi = 0 ; }
+                                else if (vmaxvq_u32 (vreinterpretq_u32_u64 (c1)) != 0u) { hit_c = c1 ; vi = 1 ; }
+                                else if (vmaxvq_u32 (vreinterpretq_u32_u64 (c2)) != 0u) { hit_c = c2 ; vi = 2 ; }
+                                else if (vmaxvq_u32 (vreinterpretq_u32_u64 (c3)) != 0u) { hit_c = c3 ; vi = 3 ; }
+                                else if (vmaxvq_u32 (vreinterpretq_u32_u64 (c4)) != 0u) { hit_c = c4 ; vi = 4 ; }
+                                else                                                    { hit_c = c5 ; vi = 5 ; }
+                                int lane = (vgetq_lane_u64 (hit_c, 0) != 0ULL) ? 0 : 1 ;
+                                int rhit = r0 + vi * 2 + lane ;
+                                if (rhit < fdr) fdr = rhit ;
+                            }
+                        }
+                        lp += 12 ;
+                    }
+                    while (lp + 1 < llen && l_rows [lp + 1] == l_rows [lp] + 1)
+                    {
+                        int r0 = l_rows [lp] ;
+                        float64x2_t vx  = vld1q_f64 (X + r0) ;
+                        vst1q_f64 (X + r0, vzero) ;
+                        float64x2_t vnl = vmulq_f64 (vx, vinv) ;
+                        vst1q_f64 (lx + lp, vnl) ;
+                        float64x2_t vpl = vld1q_f64 (lp_prev + lp) ;
+                        uint64x2_t cmp  = vcgtq_f64 (vabdq_f64 (vnl, vpl), vfmaq_f64 (vabs, vrel, vabsq_f64 (vpl))) ;
+                        if (__builtin_expect (vmaxvq_u32 (vreinterpretq_u32_u64 (cmp)) != 0u, 0))
+                        {
+                            l_prop = 1 ;
+                            if (r0 < fdr)
+                            {
+                                int lane = (vgetq_lane_u64 (cmp, 0) != 0ULL) ? 0 : 1 ;
+                                if (r0 + lane < fdr) fdr = r0 + lane ;
+                            }
+                        }
+                        lp += 2 ;
+                    }
+                }
+#endif
+                for ( ; lp < llen ; lp++)
                 {
                     int rl = l_rows [lp] ;
                     double nl = X [rl] * inv_u ;
@@ -3124,6 +3686,51 @@ static inline double flat_dot_seq_f64
     double acc
 )
 {
+#if defined(__aarch64__)
+    int m = 0 ;
+    if (deg >= 12)
+    {
+        float64x2_t v0 = vdupq_n_f64 (0.0), v1 = v0, v2 = v0, v3 = v0, v4 = v0, v5 = v0 ;
+        for ( ; m + 11 < deg ; m += 12)
+        {
+            float64x2_t x0 = vcombine_f64 (vld1_f64 (X + cols [m + 0]),  vld1_f64 (X + cols [m + 1])) ;
+            float64x2_t x1 = vcombine_f64 (vld1_f64 (X + cols [m + 2]),  vld1_f64 (X + cols [m + 3])) ;
+            float64x2_t x2 = vcombine_f64 (vld1_f64 (X + cols [m + 4]),  vld1_f64 (X + cols [m + 5])) ;
+            float64x2_t x3 = vcombine_f64 (vld1_f64 (X + cols [m + 6]),  vld1_f64 (X + cols [m + 7])) ;
+            float64x2_t x4 = vcombine_f64 (vld1_f64 (X + cols [m + 8]),  vld1_f64 (X + cols [m + 9])) ;
+            float64x2_t x5 = vcombine_f64 (vld1_f64 (X + cols [m + 10]), vld1_f64 (X + cols [m + 11])) ;
+            v0 = vfmaq_f64 (v0, x0, vld1q_f64 (lv + m + 0)) ;
+            v1 = vfmaq_f64 (v1, x1, vld1q_f64 (lv + m + 2)) ;
+            v2 = vfmaq_f64 (v2, x2, vld1q_f64 (lv + m + 4)) ;
+            v3 = vfmaq_f64 (v3, x3, vld1q_f64 (lv + m + 6)) ;
+            v4 = vfmaq_f64 (v4, x4, vld1q_f64 (lv + m + 8)) ;
+            v5 = vfmaq_f64 (v5, x5, vld1q_f64 (lv + m + 10)) ;
+        }
+        for ( ; m + 3 < deg ; m += 4)
+        {
+            float64x2_t x0 = vcombine_f64 (vld1_f64 (X + cols [m + 0]), vld1_f64 (X + cols [m + 1])) ;
+            float64x2_t x1 = vcombine_f64 (vld1_f64 (X + cols [m + 2]), vld1_f64 (X + cols [m + 3])) ;
+            v0 = vfmaq_f64 (v0, x0, vld1q_f64 (lv + m + 0)) ;
+            v1 = vfmaq_f64 (v1, x1, vld1q_f64 (lv + m + 2)) ;
+        }
+        float64x2_t sum = vaddq_f64 (vaddq_f64 (vaddq_f64 (v0, v1), vaddq_f64 (v2, v3)), vaddq_f64 (v4, v5)) ;
+        acc -= vaddvq_f64 (sum) ;
+    }
+    else if (deg >= 6)
+    {
+        double s0 = acc, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, s5 = 0.0 ;
+        s0 -= X [cols [0]] * lv [0] ; s1 -= X [cols [1]] * lv [1] ;
+        s2 -= X [cols [2]] * lv [2] ; s3 -= X [cols [3]] * lv [3] ;
+        s4 -= X [cols [4]] * lv [4] ; s5 -= X [cols [5]] * lv [5] ;
+        acc = ((s0 + s1) + (s2 + s3)) + (s4 + s5) ;
+        m = 6 ;
+    }
+    for ( ; m + 1 < deg ; m += 2)
+        acc -= X [cols [m]] * lv [m] + X [cols [m + 1]] * lv [m + 1] ;
+    if (m < deg)
+        acc -= X [cols [m]] * lv [m] ;
+    return acc ;
+#else
     if (deg >= 4)
     {
         double s0 = acc, s1 = 0.0 ;
@@ -3140,6 +3747,7 @@ static inline double flat_dot_seq_f64
     for (int m = 0 ; m < deg ; m++)
         acc -= X [cols [m]] * lv [m] ;
     return acc ;
+#endif
 }
 
 KLU_JIT_AVX2_FMA
@@ -3152,6 +3760,50 @@ static inline double flat_dot_terms_f64
     double acc
 )
 {
+#if defined(__aarch64__)
+    int m = 0 ;
+    if (deg >= 12)
+    {
+        float64x2_t v0 = vdupq_n_f64 (0.0), v1 = v0, v2 = v0, v3 = v0, v4 = v0, v5 = v0 ;
+        for ( ; m + 11 < deg ; m += 12)
+        {
+            float64x2_t x0 = vcombine_f64 (vld1_f64 (X + terms [m + 0].col),  vld1_f64 (X + terms [m + 1].col)) ;
+            float64x2_t l0 = vcombine_f64 (vld1_f64 (lv + terms [m + 0].lu_slot), vld1_f64 (lv + terms [m + 1].lu_slot)) ;
+            float64x2_t x1 = vcombine_f64 (vld1_f64 (X + terms [m + 2].col),  vld1_f64 (X + terms [m + 3].col)) ;
+            float64x2_t l1 = vcombine_f64 (vld1_f64 (lv + terms [m + 2].lu_slot), vld1_f64 (lv + terms [m + 3].lu_slot)) ;
+            float64x2_t x2 = vcombine_f64 (vld1_f64 (X + terms [m + 4].col),  vld1_f64 (X + terms [m + 5].col)) ;
+            float64x2_t l2 = vcombine_f64 (vld1_f64 (lv + terms [m + 4].lu_slot), vld1_f64 (lv + terms [m + 5].lu_slot)) ;
+            float64x2_t x3 = vcombine_f64 (vld1_f64 (X + terms [m + 6].col),  vld1_f64 (X + terms [m + 7].col)) ;
+            float64x2_t l3 = vcombine_f64 (vld1_f64 (lv + terms [m + 6].lu_slot), vld1_f64 (lv + terms [m + 7].lu_slot)) ;
+            float64x2_t x4 = vcombine_f64 (vld1_f64 (X + terms [m + 8].col),  vld1_f64 (X + terms [m + 9].col)) ;
+            float64x2_t l4 = vcombine_f64 (vld1_f64 (lv + terms [m + 8].lu_slot), vld1_f64 (lv + terms [m + 9].lu_slot)) ;
+            float64x2_t x5 = vcombine_f64 (vld1_f64 (X + terms [m + 10].col), vld1_f64 (X + terms [m + 11].col)) ;
+            float64x2_t l5 = vcombine_f64 (vld1_f64 (lv + terms [m + 10].lu_slot), vld1_f64 (lv + terms [m + 11].lu_slot)) ;
+            v0 = vfmaq_f64 (v0, x0, l0) ; v1 = vfmaq_f64 (v1, x1, l1) ;
+            v2 = vfmaq_f64 (v2, x2, l2) ; v3 = vfmaq_f64 (v3, x3, l3) ;
+            v4 = vfmaq_f64 (v4, x4, l4) ; v5 = vfmaq_f64 (v5, x5, l5) ;
+        }
+        float64x2_t sum = vaddq_f64 (vaddq_f64 (vaddq_f64 (v0, v1), vaddq_f64 (v2, v3)), vaddq_f64 (v4, v5)) ;
+        acc -= vaddvq_f64 (sum) ;
+    }
+    if (m + 5 < deg)
+    {
+        double s0 = acc, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, s5 = 0.0 ;
+        for ( ; m + 5 < deg ; m += 6)
+        {
+            s0 -= X [terms [m + 0].col] * lv [terms [m + 0].lu_slot] ;
+            s1 -= X [terms [m + 1].col] * lv [terms [m + 1].lu_slot] ;
+            s2 -= X [terms [m + 2].col] * lv [terms [m + 2].lu_slot] ;
+            s3 -= X [terms [m + 3].col] * lv [terms [m + 3].lu_slot] ;
+            s4 -= X [terms [m + 4].col] * lv [terms [m + 4].lu_slot] ;
+            s5 -= X [terms [m + 5].col] * lv [terms [m + 5].lu_slot] ;
+        }
+        acc = ((s0 + s1) + (s2 + s3)) + (s4 + s5) ;
+    }
+    for ( ; m < deg ; m++)
+        acc -= X [terms [m].col] * lv [terms [m].lu_slot] ;
+    return acc ;
+#else
     if (deg >= 4)
     {
         double s0 = acc, s1 = 0.0 ;
@@ -3168,6 +3820,7 @@ static inline double flat_dot_terms_f64
     for (int m = 0 ; m < deg ; m++)
         acc -= X [terms [m].col] * lv [terms [m].lu_slot] ;
     return acc ;
+#endif
 }
 
 KLU_JIT_AVX2_FMA
@@ -3236,6 +3889,40 @@ static inline float flat_dot_seq_f32
 )
 {
     int m = 0 ;
+#if defined(__aarch64__)
+    if (deg >= 24)
+    {
+        float32x4_t v0 = vdupq_n_f32 (0.0f), v1 = v0, v2 = v0, v3 = v0, v4 = v0, v5 = v0 ;
+        for ( ; m + 23 < deg ; m += 24)
+        {
+            float32x4_t x0 = { X [cols [m + 0]],  X [cols [m + 1]],  X [cols [m + 2]],  X [cols [m + 3]] } ;
+            float32x4_t x1 = { X [cols [m + 4]],  X [cols [m + 5]],  X [cols [m + 6]],  X [cols [m + 7]] } ;
+            float32x4_t x2 = { X [cols [m + 8]],  X [cols [m + 9]],  X [cols [m + 10]], X [cols [m + 11]] } ;
+            float32x4_t x3 = { X [cols [m + 12]], X [cols [m + 13]], X [cols [m + 14]], X [cols [m + 15]] } ;
+            float32x4_t x4 = { X [cols [m + 16]], X [cols [m + 17]], X [cols [m + 18]], X [cols [m + 19]] } ;
+            float32x4_t x5 = { X [cols [m + 20]], X [cols [m + 21]], X [cols [m + 22]], X [cols [m + 23]] } ;
+            v0 = vfmaq_f32 (v0, x0, vld1q_f32 (lv + m + 0)) ;
+            v1 = vfmaq_f32 (v1, x1, vld1q_f32 (lv + m + 4)) ;
+            v2 = vfmaq_f32 (v2, x2, vld1q_f32 (lv + m + 8)) ;
+            v3 = vfmaq_f32 (v3, x3, vld1q_f32 (lv + m + 12)) ;
+            v4 = vfmaq_f32 (v4, x4, vld1q_f32 (lv + m + 16)) ;
+            v5 = vfmaq_f32 (v5, x5, vld1q_f32 (lv + m + 20)) ;
+        }
+        float32x4_t sum = vaddq_f32 (vaddq_f32 (vaddq_f32 (v0, v1), vaddq_f32 (v2, v3)), vaddq_f32 (v4, v5)) ;
+        acc -= vaddvq_f32 (sum) ;
+    }
+    if (m + 5 < deg)
+    {
+        float s0 = acc, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f ;
+        for ( ; m + 5 < deg ; m += 6)
+        {
+            s0 -= X [cols [m + 0]] * lv [m + 0] ; s1 -= X [cols [m + 1]] * lv [m + 1] ;
+            s2 -= X [cols [m + 2]] * lv [m + 2] ; s3 -= X [cols [m + 3]] * lv [m + 3] ;
+            s4 -= X [cols [m + 4]] * lv [m + 4] ; s5 -= X [cols [m + 5]] * lv [m + 5] ;
+        }
+        acc = ((s0 + s1) + (s2 + s3)) + (s4 + s5) ;
+    }
+#else
     if (deg >= 4)
     {
         float s0 = acc, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f ;
@@ -3248,6 +3935,7 @@ static inline float flat_dot_seq_f32
         }
         acc = (s0 + s1) + (s2 + s3) ;
     }
+#endif
     for ( ; m < deg ; m++)
         acc -= X [cols [m]] * lv [m] ;
     return acc ;
@@ -3264,6 +3952,22 @@ static inline float flat_dot_terms_f32
 )
 {
     int m = 0 ;
+#if defined(__aarch64__)
+    if (deg >= 6)
+    {
+        float s0 = acc, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f ;
+        for ( ; m + 5 < deg ; m += 6)
+        {
+            s0 -= X [terms [m + 0].col] * lv [terms [m + 0].lu_slot] ;
+            s1 -= X [terms [m + 1].col] * lv [terms [m + 1].lu_slot] ;
+            s2 -= X [terms [m + 2].col] * lv [terms [m + 2].lu_slot] ;
+            s3 -= X [terms [m + 3].col] * lv [terms [m + 3].lu_slot] ;
+            s4 -= X [terms [m + 4].col] * lv [terms [m + 4].lu_slot] ;
+            s5 -= X [terms [m + 5].col] * lv [terms [m + 5].lu_slot] ;
+        }
+        acc = ((s0 + s1) + (s2 + s3)) + (s4 + s5) ;
+    }
+#else
     if (deg >= 4)
     {
         float s0 = acc, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f ;
@@ -3276,6 +3980,7 @@ static inline float flat_dot_terms_f32
         }
         acc = (s0 + s1) + (s2 + s3) ;
     }
+#endif
     for ( ; m < deg ; m++)
         acc -= X [terms [m].col] * lv [terms [m].lu_slot] ;
     return acc ;
@@ -3912,42 +4617,152 @@ static void emit_row_dot_into_reg
 
     if (deg >= 4)
     {
-        if (is_fp32) emit_vxorps_rr (b, 0, 1, 1, 1) ;
-        else         emit_vxorpd_rr (b, 0, 1, 1, 1) ;
-        int m = 0 ;
-        for ( ; m + 1 < deg ; m += 2)
+#if defined(__aarch64__)
+        if (deg >= 12)
         {
-            int lb0, lb1 ;
-            int32_t ld0, ld1 ;
-            int s0 = (terms [m].lu_slot     >= csr_base_slot) ? 1 : 0 ;
-            int s1 = (terms [m + 1].lu_slot >= csr_base_slot) ? 1 : 0 ;
-            int m0 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m].col,
-                                                kind_mask, phase_up, row_r, k2,
-                                                l_max_reader, x_min_reader, 2, is_fp32) ;
-            int m1 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m + 1].col,
-                                                kind_mask, phase_up, row_r, k2,
-                                                l_max_reader, x_min_reader, 3, is_fp32) ;
+            /* 6 independent scalar accumulators (v0, v1, v26, v27, v28, v29) saturate
+             * Cortex-X925's 6 unified FP pipes on long CSR rows without touching
+             * Belady cache regs (v4..v7, v16..v22) or reg 15 abs_mask (v23, v30)! */
+            static const int acc_p [6] = { 0, 1, 26, 27, 28, 29 } ;
+            for (int k = 1 ; k < 6 ; k++)
+                a64_movi_zero_q (b, acc_p [k]) ;
+            int m = 0 ;
+            for ( ; m + 5 < deg ; m += 6)
+            {
+                for (int k = 0 ; k < 6 ; k += 2)
+                {
+                    int lb0, lb1 ; int32_t ld0, ld1 ;
+                    int s0 = (terms [m + k].lu_slot     >= csr_base_slot) ? 1 : 0 ;
+                    int s1 = (terms [m + k + 1].lu_slot >= csr_base_slot) ? 1 : 0 ;
+                    int m0 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m + k].col,
+                                                        kind_mask, phase_up, row_r, k2,
+                                                        l_max_reader, x_min_reader, 2, is_fp32) ;
+                    int m1 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m + k + 1].col,
+                                                        kind_mask, phase_up, row_r, k2,
+                                                        l_max_reader, x_min_reader, 3, is_fp32) ;
+                    anchor_resolve (b, lu_anchor, terms [m + k].lu_slot * esz, s0, &lb0, &ld0) ;
+                    emit_a64_fmsub_phys_mem (b, is_fp32, acc_p [k], m0, A64_VTMP0, lb0, ld0) ;
+                    anchor_resolve (b, lu_anchor, terms [m + k + 1].lu_slot * esz, s1, &lb1, &ld1) ;
+                    emit_a64_fmsub_phys_mem (b, is_fp32, acc_p [k + 1], m1, A64_VTMP1, lb1, ld1) ;
+                }
+            }
+            for (int k = 0 ; m < deg ; m++, k++)
+            {
+                int lb0 ; int32_t ld0 ;
+                int s0 = (terms [m].lu_slot >= csr_base_slot) ? 1 : 0 ;
+                int m0 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m].col,
+                                                    kind_mask, phase_up, row_r, k2,
+                                                    l_max_reader, x_min_reader, (k & 1) ? 3 : 2, is_fp32) ;
+                anchor_resolve (b, lu_anchor, terms [m].lu_slot * esz, s0, &lb0, &ld0) ;
+                emit_a64_fmsub_phys_mem (b, is_fp32, acc_p [k % 6], m0, (k & 1) ? A64_VTMP1 : A64_VTMP0, lb0, ld0) ;
+            }
+            int vout = a64_vreg (out_reg) ;
+            if (is_fp32)
+            {
+                a64_fadd_s (b, 0,  0,  1) ;
+                a64_fadd_s (b, 26, 26, 27) ;
+                a64_fadd_s (b, 28, 28, 29) ;
+                a64_fadd_s (b, 0,  0,  26) ;
+                a64_fadd_s (b, vout, 0, 28) ;
+            }
+            else
+            {
+                a64_fadd_d (b, 0,  0,  1) ;
+                a64_fadd_d (b, 26, 26, 27) ;
+                a64_fadd_d (b, 28, 28, 29) ;
+                a64_fadd_d (b, 0,  0,  26) ;
+                a64_fadd_d (b, vout, 0, 28) ;
+            }
+        }
+        else if (deg >= 6)
+        {
+            static const int acc_p [4] = { 0, 1, 26, 27 } ;
+            for (int k = 1 ; k < 4 ; k++)
+                a64_movi_zero_q (b, acc_p [k]) ;
+            int m = 0 ;
+            for ( ; m + 3 < deg ; m += 4)
+            {
+                for (int k = 0 ; k < 4 ; k += 2)
+                {
+                    int lb0, lb1 ; int32_t ld0, ld1 ;
+                    int s0 = (terms [m + k].lu_slot     >= csr_base_slot) ? 1 : 0 ;
+                    int s1 = (terms [m + k + 1].lu_slot >= csr_base_slot) ? 1 : 0 ;
+                    int m0 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m + k].col,
+                                                        kind_mask, phase_up, row_r, k2,
+                                                        l_max_reader, x_min_reader, 2, is_fp32) ;
+                    int m1 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m + k + 1].col,
+                                                        kind_mask, phase_up, row_r, k2,
+                                                        l_max_reader, x_min_reader, 3, is_fp32) ;
+                    anchor_resolve (b, lu_anchor, terms [m + k].lu_slot * esz, s0, &lb0, &ld0) ;
+                    emit_a64_fmsub_phys_mem (b, is_fp32, acc_p [k], m0, A64_VTMP0, lb0, ld0) ;
+                    anchor_resolve (b, lu_anchor, terms [m + k + 1].lu_slot * esz, s1, &lb1, &ld1) ;
+                    emit_a64_fmsub_phys_mem (b, is_fp32, acc_p [k + 1], m1, A64_VTMP1, lb1, ld1) ;
+                }
+            }
+            for (int k = 0 ; m < deg ; m++, k++)
+            {
+                int lb0 ; int32_t ld0 ;
+                int s0 = (terms [m].lu_slot >= csr_base_slot) ? 1 : 0 ;
+                int m0 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m].col,
+                                                    kind_mask, phase_up, row_r, k2,
+                                                    l_max_reader, x_min_reader, (k & 1) ? 3 : 2, is_fp32) ;
+                anchor_resolve (b, lu_anchor, terms [m].lu_slot * esz, s0, &lb0, &ld0) ;
+                emit_a64_fmsub_phys_mem (b, is_fp32, acc_p [k & 3], m0, (k & 1) ? A64_VTMP1 : A64_VTMP0, lb0, ld0) ;
+            }
+            int vout = a64_vreg (out_reg) ;
+            if (is_fp32)
+            {
+                a64_fadd_s (b, 0,  0,  1) ;
+                a64_fadd_s (b, 26, 26, 27) ;
+                a64_fadd_s (b, vout, 0, 26) ;
+            }
+            else
+            {
+                a64_fadd_d (b, 0,  0,  1) ;
+                a64_fadd_d (b, 26, 26, 27) ;
+                a64_fadd_d (b, vout, 0, 26) ;
+            }
+        }
+        else
+#endif
+        {
+            if (is_fp32) emit_vxorps_rr (b, 0, 1, 1, 1) ;
+            else         emit_vxorpd_rr (b, 0, 1, 1, 1) ;
+            int m = 0 ;
+            for ( ; m + 1 < deg ; m += 2)
+            {
+                int lb0, lb1 ;
+                int32_t ld0, ld1 ;
+                int s0 = (terms [m].lu_slot     >= csr_base_slot) ? 1 : 0 ;
+                int s1 = (terms [m + 1].lu_slot >= csr_base_slot) ? 1 : 0 ;
+                int m0 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m].col,
+                                                    kind_mask, phase_up, row_r, k2,
+                                                    l_max_reader, x_min_reader, 2, is_fp32) ;
+                int m1 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m + 1].col,
+                                                    kind_mask, phase_up, row_r, k2,
+                                                    l_max_reader, x_min_reader, 3, is_fp32) ;
 
-            anchor_resolve (b, lu_anchor, terms [m].lu_slot * esz,     s0, &lb0, &ld0) ;
-            if (is_fp32) emit_vfnmadd231ss_mem (b, 0, m0, lb0, ld0) ;
-            else         emit_vfnmadd231sd_mem (b, 0, m0, lb0, ld0) ;
-            anchor_resolve (b, lu_anchor, terms [m + 1].lu_slot * esz, s1, &lb1, &ld1) ;
-            if (is_fp32) emit_vfnmadd231ss_mem (b, 1, m1, lb1, ld1) ;
-            else         emit_vfnmadd231sd_mem (b, 1, m1, lb1, ld1) ;
+                anchor_resolve (b, lu_anchor, terms [m].lu_slot * esz,     s0, &lb0, &ld0) ;
+                if (is_fp32) emit_vfnmadd231ss_mem (b, 0, m0, lb0, ld0) ;
+                else         emit_vfnmadd231sd_mem (b, 0, m0, lb0, ld0) ;
+                anchor_resolve (b, lu_anchor, terms [m + 1].lu_slot * esz, s1, &lb1, &ld1) ;
+                if (is_fp32) emit_vfnmadd231ss_mem (b, 1, m1, lb1, ld1) ;
+                else         emit_vfnmadd231sd_mem (b, 1, m1, lb1, ld1) ;
+            }
+            if (m < deg)
+            {
+                int lb0 ; int32_t ld0 ;
+                int s0 = (terms [m].lu_slot >= csr_base_slot) ? 1 : 0 ;
+                int m0 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m].col,
+                                                    kind_mask, phase_up, row_r, k2,
+                                                    l_max_reader, x_min_reader, 2, is_fp32) ;
+                anchor_resolve (b, lu_anchor, terms [m].lu_slot * esz, s0, &lb0, &ld0) ;
+                if (is_fp32) emit_vfnmadd231ss_mem (b, 0, m0, lb0, ld0) ;
+                else         emit_vfnmadd231sd_mem (b, 0, m0, lb0, ld0) ;
+            }
+            if (is_fp32) emit_vaddss_rr (b, out_reg, 0, 1) ;
+            else         emit_vaddsd_rr (b, out_reg, 0, 1) ;
         }
-        if (m < deg)
-        {
-            int lb0 ; int32_t ld0 ;
-            int s0 = (terms [m].lu_slot >= csr_base_slot) ? 1 : 0 ;
-            int m0 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m].col,
-                                                kind_mask, phase_up, row_r, k2,
-                                                l_max_reader, x_min_reader, 2, is_fp32) ;
-            anchor_resolve (b, lu_anchor, terms [m].lu_slot * esz, s0, &lb0, &ld0) ;
-            if (is_fp32) emit_vfnmadd231ss_mem (b, 0, m0, lb0, ld0) ;
-            else         emit_vfnmadd231sd_mem (b, 0, m0, lb0, ld0) ;
-        }
-        if (is_fp32) emit_vaddss_rr (b, out_reg, 0, 1) ;
-        else         emit_vaddsd_rr (b, out_reg, 0, 1) ;
     }
     else
     {
@@ -4369,6 +5184,45 @@ static void emit_lu_unit_cols_fn
                     }
 
                     int32_t ddisp = (d0 - cs_mid) * esz ;
+#if defined(__aarch64__)
+                    {
+                        /* Fused Cortex-X925 6x/4x/2x/1x 128-bit scatter runs (ZERO MOV, LDP/STP pairs!) */
+                        int vlanes = is_fp32 ? 4 : 2 ;
+                        int max_run = 1 ;
+                        while (lp + max_run < jl_len && max_run < 6 * vlanes &&
+                               dst_slots_tmp [lp + max_run] == d0 + max_run &&
+                               slot_pin [d0 + max_run] < 0)
+                            max_run++ ;
+                        int nvec = max_run / vlanes ;
+                        if (nvec >= 6)      nvec = 6 ;
+                        else if (nvec >= 4) nvec = 4 ;
+                        else if (nvec >= 2) nvec = 2 ;
+                        if (nvec >= 1)
+                        {
+                            emit_a64_scatter_run (jb, is_fp32, nvec, lbreg, ldisp, GP_RDX, ddisp) ;
+                            if (nvec * vlanes >= 4) (*fma_mem_4w) += (nvec * vlanes) / 4 ;
+                            else                    (*fma_mem_2w)++ ;
+                            lp += nvec * vlanes ;
+                        }
+                        else
+                        {
+                            if (is_fp32)
+                            {
+                                emit_vmovss_ld        (jb, 1, lbreg, ldisp) ;
+                                emit_vfnmadd213ss_mem (jb, 1, u_scalar_reg, GP_RDX, ddisp) ;
+                                emit_vmovss_st        (jb, GP_RDX, ddisp, 1) ;
+                            }
+                            else
+                            {
+                                emit_vmovsd_ld        (jb, 1, lbreg, ldisp) ;
+                                emit_vfnmadd213sd_mem (jb, 1, u_scalar_reg, GP_RDX, ddisp) ;
+                                emit_vmovsd_st        (jb, GP_RDX, ddisp, 1) ;
+                            }
+                            (*fma_mem_1w)++ ;
+                            lp++ ;
+                        }
+                    }
+#else
                     if (is_fp32 && lp + 7 < jl_len && dst_slots_tmp [lp + 7] == d0 + 7 &&
                         slot_pin [d0 + 1] < 0 && slot_pin [d0 + 2] < 0 && slot_pin [d0 + 3] < 0 &&
                         slot_pin [d0 + 4] < 0 && slot_pin [d0 + 5] < 0 && slot_pin [d0 + 6] < 0 && slot_pin [d0 + 7] < 0)
@@ -4423,6 +5277,7 @@ static void emit_lu_unit_cols_fn
                         (*fma_mem_1w)++ ;
                         lp++ ;
                     }
+#endif
                 }
             }
 
@@ -4491,6 +5346,38 @@ static void emit_lu_unit_cols_fn
                     }
                     lp++ ;
                 }
+#if defined(__aarch64__)
+                else
+                {
+                    int vlanes = is_fp32 ? 4 : 2 ;
+                    int max_run = 1 ;
+                    while (lp + max_run < llen && max_run < 6 * vlanes && slot_pin [s + max_run] < 0)
+                        max_run++ ;
+                    int nvec = max_run / vlanes ;
+                    if (nvec >= 6)      nvec = 6 ;
+                    else if (nvec >= 4) nvec = 4 ;
+                    else if (nvec >= 2) nvec = 2 ;
+                    if (nvec >= 1)
+                    {
+                        emit_a64_scale_run (jb, is_fp32, nvec, GP_RDX, (s - cs_mid) * esz, lbreg, ldisp) ;
+                        lp += nvec * vlanes ;
+                    }
+                    else
+                    {
+                        if (is_fp32)
+                        {
+                            emit_vmulss_mem (jb, 1, 0, GP_RDX, (s - cs_mid) * 4) ;
+                            emit_vmovss_st  (jb, lbreg, ldisp, 1) ;
+                        }
+                        else
+                        {
+                            emit_vmulsd_mem (jb, 1, 0, GP_RDX, (s - cs_mid) * 8) ;
+                            emit_vmovsd_st  (jb, lbreg, ldisp, 1) ;
+                        }
+                        lp++ ;
+                    }
+                }
+#else
                 else if (is_fp32 && lp + 7 < llen &&
                          slot_pin [s + 1] < 0 && slot_pin [s + 2] < 0 && slot_pin [s + 3] < 0 &&
                          slot_pin [s + 4] < 0 && slot_pin [s + 5] < 0 && slot_pin [s + 6] < 0 && slot_pin [s + 7] < 0)
@@ -4533,6 +5420,7 @@ static void emit_lu_unit_cols_fn
                     }
                     lp++ ;
                 }
+#endif
             }
         }
     }
@@ -6841,6 +7729,59 @@ static void klu_jit_scan_and_scale_units
 
     if (rel_tol <= 0.0)
     {
+        /* 6x uint64x2_t (12 doubles/iter): 3x fewer vminvq_u32 cross-lane reductions! */
+        for ( ; p + 11 < nz ; p += 12)
+        {
+            uint64x2_t c0 = vld1q_u64 (az_u64 + p),      o0 = vld1q_u64 (prev_u64 + p) ;
+            uint64x2_t c1 = vld1q_u64 (az_u64 + p + 2),  o1 = vld1q_u64 (prev_u64 + p + 2) ;
+            uint64x2_t c2 = vld1q_u64 (az_u64 + p + 4),  o2 = vld1q_u64 (prev_u64 + p + 4) ;
+            uint64x2_t c3 = vld1q_u64 (az_u64 + p + 6),  o3 = vld1q_u64 (prev_u64 + p + 6) ;
+            uint64x2_t c4 = vld1q_u64 (az_u64 + p + 8),  o4 = vld1q_u64 (prev_u64 + p + 8) ;
+            uint64x2_t c5 = vld1q_u64 (az_u64 + p + 10), o5 = vld1q_u64 (prev_u64 + p + 10) ;
+            uint64x2_t e0 = vceqq_u64 (c0, o0), e1 = vceqq_u64 (c1, o1) ;
+            uint64x2_t e2 = vceqq_u64 (c2, o2), e3 = vceqq_u64 (c3, o3) ;
+            uint64x2_t e4 = vceqq_u64 (c4, o4), e5 = vceqq_u64 (c5, o5) ;
+            uint64x2_t eq = vandq_u64 (vandq_u64 (vandq_u64 (e0, e1), vandq_u64 (e2, e3)), vandq_u64 (e4, e5)) ;
+            if (__builtin_expect (vminvq_u32 (vreinterpretq_u32_u64 (eq)) != 0u, 1))
+                continue ;
+
+            vst1q_u64 (prev_u64 + p,      c0) ; vst1q_u64 (prev_u64 + p + 2,  c1) ;
+            vst1q_u64 (prev_u64 + p + 4,  c2) ; vst1q_u64 (prev_u64 + p + 6,  c3) ;
+            vst1q_u64 (prev_u64 + p + 8,  c4) ; vst1q_u64 (prev_u64 + p + 10, c5) ;
+            float64x2_t d0 = vreinterpretq_f64_u64 (c0), d1 = vreinterpretq_f64_u64 (c1) ;
+            float64x2_t d2 = vreinterpretq_f64_u64 (c2), d3 = vreinterpretq_f64_u64 (c3) ;
+            float64x2_t d4 = vreinterpretq_f64_u64 (c4), d5 = vreinterpretq_f64_u64 (c5) ;
+            if (has_scale || is_fp32)
+            {
+                d0 = vmulq_f64 (d0, vld1q_f64 (az_scale + p)) ;
+                d1 = vmulq_f64 (d1, vld1q_f64 (az_scale + p + 2)) ;
+                d2 = vmulq_f64 (d2, vld1q_f64 (az_scale + p + 4)) ;
+                d3 = vmulq_f64 (d3, vld1q_f64 (az_scale + p + 6)) ;
+                d4 = vmulq_f64 (d4, vld1q_f64 (az_scale + p + 8)) ;
+                d5 = vmulq_f64 (d5, vld1q_f64 (az_scale + p + 10)) ;
+            }
+            if (is_fp32)
+            {
+                vst1q_f32 (az_scaled_f32 + p,     vcvt_high_f32_f64 (vcvt_f32_f64 (d0), d1)) ;
+                vst1q_f32 (az_scaled_f32 + p + 4, vcvt_high_f32_f64 (vcvt_f32_f64 (d2), d3)) ;
+                vst1q_f32 (az_scaled_f32 + p + 8, vcvt_high_f32_f64 (vcvt_f32_f64 (d4), d5)) ;
+            }
+            else
+            {
+                vst1q_f64 (az_scaled + p,      d0) ; vst1q_f64 (az_scaled + p + 2,  d1) ;
+                vst1q_f64 (az_scaled + p + 4,  d2) ; vst1q_f64 (az_scaled + p + 6,  d3) ;
+                vst1q_f64 (az_scaled + p + 8,  d4) ; vst1q_f64 (az_scaled + p + 10, d5) ;
+            }
+#define KLU_MARK_EQ_PAIR(EV, OFF) do { \
+                if (vminvq_u32 (vreinterpretq_u32_u64 (EV)) == 0u) { \
+                    if (vgetq_lane_u64 ((EV), 0) == 0ULL) { uint16_t u = umap [p + (OFF) + 0] ; if (u < KLU_JIT_MAX_UNITS) dw [u >> 6] |= (1ULL << (u & 63)) ; } \
+                    if (vgetq_lane_u64 ((EV), 1) == 0ULL) { uint16_t u = umap [p + (OFF) + 1] ; if (u < KLU_JIT_MAX_UNITS) dw [u >> 6] |= (1ULL << (u & 63)) ; } \
+                } } while (0)
+            KLU_MARK_EQ_PAIR (e0, 0) ;  KLU_MARK_EQ_PAIR (e1, 2) ;
+            KLU_MARK_EQ_PAIR (e2, 4) ;  KLU_MARK_EQ_PAIR (e3, 6) ;
+            KLU_MARK_EQ_PAIR (e4, 8) ;  KLU_MARK_EQ_PAIR (e5, 10) ;
+#undef KLU_MARK_EQ_PAIR
+        }
         for ( ; p + 3 < nz ; p += 4)
         {
             uint64x2_t c0 = vld1q_u64 (az_u64 + p) ;
@@ -6895,6 +7836,54 @@ static void klu_jit_scan_and_scale_units
     else
     {
         float64x2_t vrel = vdupq_n_f64 (rel_tol) ;
+        for ( ; p + 11 < nz ; p += 12)
+        {
+            uint64x2_t c0 = vld1q_u64 (az_u64 + p),      o0 = vld1q_u64 (prev_u64 + p) ;
+            uint64x2_t c1 = vld1q_u64 (az_u64 + p + 2),  o1 = vld1q_u64 (prev_u64 + p + 2) ;
+            uint64x2_t c2 = vld1q_u64 (az_u64 + p + 4),  o2 = vld1q_u64 (prev_u64 + p + 4) ;
+            uint64x2_t c3 = vld1q_u64 (az_u64 + p + 6),  o3 = vld1q_u64 (prev_u64 + p + 6) ;
+            uint64x2_t c4 = vld1q_u64 (az_u64 + p + 8),  o4 = vld1q_u64 (prev_u64 + p + 8) ;
+            uint64x2_t c5 = vld1q_u64 (az_u64 + p + 10), o5 = vld1q_u64 (prev_u64 + p + 10) ;
+            uint64x2_t eq = vandq_u64 (
+                vandq_u64 (vandq_u64 (vceqq_u64 (c0, o0), vceqq_u64 (c1, o1)),
+                           vandq_u64 (vceqq_u64 (c2, o2), vceqq_u64 (c3, o3))),
+                vandq_u64 (vceqq_u64 (c4, o4), vceqq_u64 (c5, o5))) ;
+            if (__builtin_expect (vminvq_u32 (vreinterpretq_u32_u64 (eq)) != 0u, 1))
+                continue ;
+
+            float64x2_t cd0 = vreinterpretq_f64_u64 (c0), od0 = vreinterpretq_f64_u64 (o0) ;
+            float64x2_t cd1 = vreinterpretq_f64_u64 (c1), od1 = vreinterpretq_f64_u64 (o1) ;
+            float64x2_t cd2 = vreinterpretq_f64_u64 (c2), od2 = vreinterpretq_f64_u64 (o2) ;
+            float64x2_t cd3 = vreinterpretq_f64_u64 (c3), od3 = vreinterpretq_f64_u64 (o3) ;
+            float64x2_t cd4 = vreinterpretq_f64_u64 (c4), od4 = vreinterpretq_f64_u64 (o4) ;
+            float64x2_t cd5 = vreinterpretq_f64_u64 (c5), od5 = vreinterpretq_f64_u64 (o5) ;
+            uint64x2_t le0 = vcleq_f64 (vabdq_f64 (cd0, od0), vmulq_f64 (vabsq_f64 (od0), vrel)) ;
+            uint64x2_t le1 = vcleq_f64 (vabdq_f64 (cd1, od1), vmulq_f64 (vabsq_f64 (od1), vrel)) ;
+            uint64x2_t le2 = vcleq_f64 (vabdq_f64 (cd2, od2), vmulq_f64 (vabsq_f64 (od2), vrel)) ;
+            uint64x2_t le3 = vcleq_f64 (vabdq_f64 (cd3, od3), vmulq_f64 (vabsq_f64 (od3), vrel)) ;
+            uint64x2_t le4 = vcleq_f64 (vabdq_f64 (cd4, od4), vmulq_f64 (vabsq_f64 (od4), vrel)) ;
+            uint64x2_t le5 = vcleq_f64 (vabdq_f64 (cd5, od5), vmulq_f64 (vabsq_f64 (od5), vrel)) ;
+            uint64x2_t all_le = vandq_u64 (vandq_u64 (vandq_u64 (le0, le1), vandq_u64 (le2, le3)), vandq_u64 (le4, le5)) ;
+            if (vminvq_u32 (vreinterpretq_u32_u64 (all_le)) != 0u)
+                continue ;
+
+#define KLU_MARK_LE_PAIR(LV, OFF) do { \
+                if (vminvq_u32 (vreinterpretq_u32_u64 (LV)) == 0u) { \
+                    for (int lane = 0 ; lane < 2 ; lane++) { \
+                        uint64_t m = (lane == 0) ? vgetq_lane_u64 ((LV), 0) : vgetq_lane_u64 ((LV), 1) ; \
+                        if (!m) { \
+                            int idx = p + (OFF) + lane ; double c = Az [idx] ; az_prev [idx] = c ; \
+                            double sv = (has_scale || is_fp32) ? (c * az_scale [idx]) : c ; \
+                            if (is_fp32) az_scaled_f32 [idx] = (float) sv ; else az_scaled [idx] = sv ; \
+                            uint16_t u = umap [idx] ; if (u < KLU_JIT_MAX_UNITS) dw [u >> 6] |= (1ULL << (u & 63)) ; \
+                        } \
+                    } \
+                } } while (0)
+            KLU_MARK_LE_PAIR (le0, 0) ;  KLU_MARK_LE_PAIR (le1, 2) ;
+            KLU_MARK_LE_PAIR (le2, 4) ;  KLU_MARK_LE_PAIR (le3, 6) ;
+            KLU_MARK_LE_PAIR (le4, 8) ;  KLU_MARK_LE_PAIR (le5, 10) ;
+#undef KLU_MARK_LE_PAIR
+        }
         for ( ; p + 3 < nz ; p += 4)
         {
             uint64x2_t c0 = vld1q_u64 (az_u64 + p) ;

@@ -146,30 +146,59 @@ ni_save_super_lu_x(const CKTcircuit *ckt)
 }
 
 #if NGSPICE_OPT_APPLE && defined(__aarch64__) && defined(__ARM_NEON)
-/* 4-wide NEON max |a[k] - b[k]| over [start, end), skipping non-voltage nodes when isVolt != NULL.
+/* 12-wide (6x128-bit) NEON max |a[k] - b[k]| over [start, end), skipping non-voltage nodes when isVolt != NULL.
+ * Uses 6 independent accumulators to saturate Cortex-X925's 6 unified FP/ASIMD pipes.
  * Uses vmaxq_f64 (IEEE-754 NaN-propagating) so !isfinite(mx) catches both NaN and +/-Inf. */
 static inline double
 ni_max_abs_diff_neon(const double * restrict a, const double * restrict b,
                      const unsigned char * restrict isVolt,
                      int start, int end, int *has_nonfinite_out)
 {
-    float64x2_t acc0 = vdupq_n_f64(0.0);
-    float64x2_t acc1 = vdupq_n_f64(0.0);
+    float64x2_t acc0 = vdupq_n_f64(0.0), acc1 = vdupq_n_f64(0.0);
+    float64x2_t acc2 = vdupq_n_f64(0.0), acc3 = vdupq_n_f64(0.0);
+    float64x2_t acc4 = vdupq_n_f64(0.0), acc5 = vdupq_n_f64(0.0);
     int k = start;
     if (!isVolt) {
+        for (; k + 11 < end; k += 12) {
+            acc0 = vmaxq_f64(acc0, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 0),  vld1q_f64(b + k + 0))));
+            acc1 = vmaxq_f64(acc1, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 2),  vld1q_f64(b + k + 2))));
+            acc2 = vmaxq_f64(acc2, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 4),  vld1q_f64(b + k + 4))));
+            acc3 = vmaxq_f64(acc3, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 6),  vld1q_f64(b + k + 6))));
+            acc4 = vmaxq_f64(acc4, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 8),  vld1q_f64(b + k + 8))));
+            acc5 = vmaxq_f64(acc5, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 10), vld1q_f64(b + k + 10))));
+        }
         for (; k + 3 < end; k += 4) {
-            float64x2_t d0 = vabsq_f64(vsubq_f64(vld1q_f64(a + k),     vld1q_f64(b + k)));
-            float64x2_t d1 = vabsq_f64(vsubq_f64(vld1q_f64(a + k + 2), vld1q_f64(b + k + 2)));
-            acc0 = vmaxq_f64(acc0, d0);
-            acc1 = vmaxq_f64(acc1, d1);
+            acc0 = vmaxq_f64(acc0, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 0), vld1q_f64(b + k + 0))));
+            acc1 = vmaxq_f64(acc1, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 2), vld1q_f64(b + k + 2))));
         }
     } else {
+        for (; k + 11 < end; k += 12) {
+            unsigned char all_v = isVolt[k] & isVolt[k + 1] & isVolt[k + 2] & isVolt[k + 3] &
+                                  isVolt[k + 4] & isVolt[k + 5] & isVolt[k + 6] & isVolt[k + 7] &
+                                  isVolt[k + 8] & isVolt[k + 9] & isVolt[k + 10] & isVolt[k + 11];
+            if (all_v != 0) {
+                acc0 = vmaxq_f64(acc0, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 0),  vld1q_f64(b + k + 0))));
+                acc1 = vmaxq_f64(acc1, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 2),  vld1q_f64(b + k + 2))));
+                acc2 = vmaxq_f64(acc2, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 4),  vld1q_f64(b + k + 4))));
+                acc3 = vmaxq_f64(acc3, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 6),  vld1q_f64(b + k + 6))));
+                acc4 = vmaxq_f64(acc4, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 8),  vld1q_f64(b + k + 8))));
+                acc5 = vmaxq_f64(acc5, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 10), vld1q_f64(b + k + 10))));
+            } else {
+                for (int j = k; j < k + 12; j++) {
+                    if (!isVolt[j]) continue;
+                    double d = fabs(a[j] - b[j]);
+                    if (!isfinite(d)) {
+                        if (has_nonfinite_out) *has_nonfinite_out = 1;
+                        return 1.0e300;
+                    }
+                    acc0 = vmaxq_f64(acc0, vdupq_n_f64(d));
+                }
+            }
+        }
         for (; k + 3 < end; k += 4) {
             if ((isVolt[k] & isVolt[k + 1] & isVolt[k + 2] & isVolt[k + 3]) != 0) {
-                float64x2_t d0 = vabsq_f64(vsubq_f64(vld1q_f64(a + k),     vld1q_f64(b + k)));
-                float64x2_t d1 = vabsq_f64(vsubq_f64(vld1q_f64(a + k + 2), vld1q_f64(b + k + 2)));
-                acc0 = vmaxq_f64(acc0, d0);
-                acc1 = vmaxq_f64(acc1, d1);
+                acc0 = vmaxq_f64(acc0, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 0), vld1q_f64(b + k + 0))));
+                acc1 = vmaxq_f64(acc1, vabsq_f64(vsubq_f64(vld1q_f64(a + k + 2), vld1q_f64(b + k + 2))));
             } else {
                 for (int j = k; j < k + 4; j++) {
                     if (!isVolt[j]) continue;
@@ -178,13 +207,15 @@ ni_max_abs_diff_neon(const double * restrict a, const double * restrict b,
                         if (has_nonfinite_out) *has_nonfinite_out = 1;
                         return 1.0e300;
                     }
-                    float64x2_t dv = vdupq_n_f64(d);
-                    acc0 = vmaxq_f64(acc0, dv);
+                    acc0 = vmaxq_f64(acc0, vdupq_n_f64(d));
                 }
             }
         }
     }
-    float64x2_t acc = vmaxq_f64(acc0, acc1);
+    float64x2_t m01 = vmaxq_f64(acc0, acc1);
+    float64x2_t m23 = vmaxq_f64(acc2, acc3);
+    float64x2_t m45 = vmaxq_f64(acc4, acc5);
+    float64x2_t acc = vmaxq_f64(vmaxq_f64(m01, m23), m45);
     double mx0 = vgetq_lane_f64(acc, 0);
     double mx1 = vgetq_lane_f64(acc, 1);
     double mx = (!isfinite(mx0) || !isfinite(mx1)) ? mx0 + mx1 : (mx0 > mx1 ? mx0 : mx1);

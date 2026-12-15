@@ -700,24 +700,120 @@ extern void bsim4_arm64_eval_batch_f32_rhs_only(
     double out_rb[4],
     double out_rs[4]);
 
+/* Fissioned 6x128-bit (B=24 = 6 x float32x4_t) ARM64 NEON FP32 RHS-Only Kernel.
+ * Tuned for NVIDIA N1X Cortex-X925: 128B-stride L1D SoA tile (BSIM4F32Soa24) avoids
+ * 2x same-cache-line store hazards; 5 compact noinline SoA stages keep <= 24 NEON
+ * regs with 0 stack spills and exact bit-level parity with the 4-wide kernel. */
+extern void bsim4_arm64_eval_batch24_f32_rhs_only(
+    const BSIM4Arm64PParamF32 * restrict pp,
+    const BSIM4ApplePParam * restrict pp64,
+    const BSIM4Arm64JctF32 * const jpts[24],
+    BSIM4AppleCheck * const cpts[24],
+    BSIM4AppleStamp * const spts[24],
+    BSIM4AppleL2 * const l2pts[24],
+    int nact,
+    const double vds_in[24],
+    const double vgs_in[24],
+    const double vbs_in[24],
+    double ckt_gmin,
+    double ag0, double ag1, double ag2, double ag3,
+    int is_gear3, int is_gear2, int is_trap2,
+    uint32_t same_step_mask,
+    double * restrict s0,
+    const double * restrict s1,
+    const double * restrict s2,
+    const double * restrict s3,
+    double out_rd[24],
+    double out_rg_pos[24],
+    double out_rb[24],
+    double out_rs[24]);
+
 #ifdef B4_APPLE_DEFINE_KERNEL
 
-#define vf4_jct_gather(jpts, field) \
-    vld1q_f32((const float[4]){ (jpts)[0]->field, (jpts)[1]->field, (jpts)[2]->field, (jpts)[3]->field })
+#define B4F24_STRIDE 32 /* 32 floats = 128 B = 2x64B CLs (eliminates same-CL store hazard) */
 
-static inline vm4
-vf4_jct_mask(const BSIM4Arm64JctF32 * const jpts[4], uint16_t bit)
+typedef struct __attribute__((aligned(128))) {
+    float    vds[B4F24_STRIDE];
+    float    vgs[B4F24_STRIDE];
+    float    vbs[B4F24_STRIDE];
+    float    vbd[B4F24_STRIDE];
+    float    vgd[B4F24_STRIDE];
+    float    vgb[B4F24_STRIDE];
+    uint32_t m_fwd[B4F24_STRIDE];
+    float    Vds[B4F24_STRIDE];
+    float    Vbs[B4F24_STRIDE];
+    float    V_pri[B4F24_STRIDE];
+
+    float    cbs_diode[B4F24_STRIDE];
+    float    cbd_diode[B4F24_STRIDE];
+
+    float    Vbseff[B4F24_STRIDE];
+    float    sqrtPhis[B4F24_STRIDE];
+    float    invSqrtPhis[B4F24_STRIDE];
+    float    Xdep[B4F24_STRIDE];
+    float    Vth[B4F24_STRIDE];
+    float    n[B4F24_STRIDE];
+    float    Vgs_eff[B4F24_STRIDE];
+    float    Vgst[B4F24_STRIDE];
+    float    Vgsteff[B4F24_STRIDE];
+
+    float    Weff[B4F24_STRIDE];
+    float    Rds[B4F24_STRIDE];
+    float    Abulk0[B4F24_STRIDE];
+    float    Abulk[B4F24_STRIDE];
+    float    ueff[B4F24_STRIDE];
+    float    WVCoxRds[B4F24_STRIDE];
+    float    Esat[B4F24_STRIDE];
+    float    EsatL[B4F24_STRIDE];
+    float    invLam[B4F24_STRIDE];
+    float    Vdsat[B4F24_STRIDE];
+    float    Vdseff[B4F24_STRIDE];
+    float    dvdseff_dvd[B4F24_STRIDE];
+    float    diffVds[B4F24_STRIDE];
+
+    float    cdrain[B4F24_STRIDE];
+    float    Isub[B4F24_STRIDE];
+    float    Igidl[B4F24_STRIDE];
+    float    Igisl[B4F24_STRIDE];
+    float    Ids[B4F24_STRIDE];
+    float    Va[B4F24_STRIDE];
+
+    float    qg_st[B4F24_STRIDE];
+    float    qd_st[B4F24_STRIDE];
+    float    qb_st[B4F24_STRIDE];
+
+    double   vbd_d[24];
+    double   vgd_d[24];
+    double   vgb_d[24];
+    uint32_t fwd_bits;
+    uint16_t jct_any_flags;
+} BSIM4F32Soa24;
+
+static inline __attribute__((always_inline)) vf4
+vf4_gather4_f32(const float *p0, const float *p1, const float *p2, const float *p3)
 {
-    const uint32_t m[4] = {
-        (jpts[0]->flags & bit) ? ~0u : 0u,
-        (jpts[1]->flags & bit) ? ~0u : 0u,
-        (jpts[2]->flags & bit) ? ~0u : 0u,
-        (jpts[3]->flags & bit) ? ~0u : 0u
-    };
-    return vld1q_u32(m);
+    vf4 v = vld1q_dup_f32(p0);
+    v = vld1q_lane_f32(p1, v, 1);
+    v = vld1q_lane_f32(p2, v, 2);
+    v = vld1q_lane_f32(p3, v, 3);
+    return v;
 }
 
-static inline void
+#define vf4_jct_gather_at(jpts, off, field) \
+    vf4_gather4_f32(&(jpts)[(off) + 0]->field, &(jpts)[(off) + 1]->field, \
+                    &(jpts)[(off) + 2]->field, &(jpts)[(off) + 3]->field)
+
+static inline __attribute__((always_inline)) vm4
+vf4_jct_mask_at(const BSIM4Arm64JctF32 * const *jpts, int off, uint16_t bit)
+{
+    uint32x4_t v = vdupq_n_u32((jpts[off + 0]->flags & bit) ? ~0u : 0u);
+    v = vsetq_lane_u32((jpts[off + 1]->flags & bit) ? ~0u : 0u, v, 1);
+    v = vsetq_lane_u32((jpts[off + 2]->flags & bit) ? ~0u : 0u, v, 2);
+    v = vsetq_lane_u32((jpts[off + 3]->flags & bit) ? ~0u : 0u, v, 3);
+    return v;
+}
+
+static __attribute__((noinline, cold)) void
 vf4_trap_tunnel_cur_only(vm4 mask, vf4 vj, float vt_s, float invNvtm_s,
                          vf4 revSat, vf4 *c_io)
 {
@@ -753,7 +849,7 @@ vf4_trap_tunnel_cur_only(vm4 mask, vf4 vj, float vt_s, float invNvtm_s,
     *c_io = vf4_sel(mask, *c_io - revSat * Bm1, *c_io);
 }
 
-static inline vf4
+static inline __attribute__((always_inline)) vf4
 vf4_poly_depletion_val(float phi_vfb_s, float invPolyT1_s, vf4 Vgs)
 {
     const vf4 phi_vfb = vf4_set1(phi_vfb_s);
@@ -780,49 +876,268 @@ vf4_poly_depletion_val(float phi_vfb_s, float invPolyT1_s, vf4 Vgs)
     return vf4_sel(m, Vgs - T5, Vgs);
 }
 
-static inline vf4
-vf4_jct_q_component(vm4 m, vf4 vj, float invPhi_s, float mj_s,
-                    float phi_inv1m_s, uint8_t is_half, vf4 cz)
+static __attribute__((noinline, noclone)) void
+b4f24_jct_q_pow_acc(
+    const BSIM4Arm64JctF32 * const * restrict jpts_pad,
+    const float * restrict vj_arr,
+    float * restrict dst_arr,
+    int off,
+    uint16_t bit,
+    float invPhi_s,
+    float mj_s,
+    float phi_inv1m_s,
+    int is_src_kind)
+{
+    const vf4 z0 = vf4_set1(0.0f);
+    vf4 vj = vf4_load(vj_arr + off);
+    vm4 m = vf4_jct_mask_at(jpts_pad, off, bit) & vf4_lt(vj, z0);
+    if (!vf4_any(m))
+        return;
+    vf4 cz;
+    if (is_src_kind == 0)      cz = vf4_jct_gather_at(jpts_pad, off, czbs);
+    else if (is_src_kind == 1) cz = vf4_jct_gather_at(jpts_pad, off, czbssw);
+    else if (is_src_kind == 2) cz = vf4_jct_gather_at(jpts_pad, off, czbsswg);
+    else if (is_src_kind == 3) cz = vf4_jct_gather_at(jpts_pad, off, czbd);
+    else if (is_src_kind == 4) cz = vf4_jct_gather_at(jpts_pad, off, czbdsw);
+    else                       cz = vf4_jct_gather_at(jpts_pad, off, czbdswg);
+    vf4 u     = vf4_sel(m, -vj * vf4_set1(invPhi_s), z0);
+    vf4 qcoef = cz * vf4_set1(phi_inv1m_s);
+    vf4 ln_a  = vf4_log1p_pos(u);
+    vf4 om_as = -vf4_expm1_clamped(vf4_set1(1.0f - mj_s) * ln_a, -80.0f, 80.0f);
+    vf4 add   = vf4_sel(m, qcoef * om_as, z0);
+    vf4_store(dst_arr + off, vf4_load(dst_arr + off) + add);
+}
+
+static inline __attribute__((always_inline)) void
+b4f24_jct_q_acc_half(
+    const BSIM4Arm64JctF32 * const * restrict jpts_pad,
+    const float * restrict vj_arr,
+    float * restrict dst_arr,
+    int off,
+    uint16_t bit,
+    float invPhi_s,
+    float phi_inv1m_s,
+    vf4 cz)
 {
     const vf4 z0  = vf4_set1(0.0f);
     const vf4 one = vf4_set1(1.0f);
-    vf4 u = vf4_sel(m, -vj * vf4_set1(invPhi_s), z0);
+    vf4 vj = vf4_load(vj_arr + off);
+    vm4 m = vf4_jct_mask_at(jpts_pad, off, bit) & vf4_lt(vj, z0);
+    if (!vf4_any(m))
+        return;
+    vf4 u     = vf4_sel(m, -vj * vf4_set1(invPhi_s), z0);
     vf4 qcoef = cz * vf4_set1(phi_inv1m_s);
-    if (is_half) {
-        vf4 sq = vf4_sqrt(one + u);
-        /* 1 - sqrt(1 + u) == -u / (1 + sqrt(1 + u)) -> zero cancellation! */
-        return vf4_sel(m, -qcoef * vf4_div(u, one + sq), z0);
-    } else {
-        vf4 ln_a  = vf4_log1p_pos(u);
-        vf4 om_as = -vf4_expm1_clamped(vf4_set1(1.0f - mj_s) * ln_a, -80.0f, 80.0f);
-        return vf4_sel(m, qcoef * om_as, z0);
+    vf4 sq    = vf4_sqrt(one + u);
+    vf4 add   = vf4_sel(m, -qcoef * vf4_div(u, one + sq), z0);
+    vf4_store(dst_arr + off, vf4_load(dst_arr + off) + add);
+}
+
+/* ========================================================================= */
+/* 4. Fissioned 6x128-bit (B=24 = 6 x float32x4_t) Noinline SoA Stages       */
+/*    Shared by bsim4_arm64_eval_batch24_f32_rhs_only (nv=1..6, spec nv=6)   */
+/*    and bsim4_arm64_eval_batch_f32_rhs_only (nv=1, 4-wide tail).           */
+/* ========================================================================= */
+
+/* Cold trap-assisted tunneling helper (separate from stage0 hot diode loop -> 0 Q-spills) */
+static __attribute__((noinline, noclone, cold)) void
+b4f24_stage0_trap_tunnel(
+    const BSIM4Arm64PParamF32 * restrict pp,
+    const BSIM4Arm64JctF32 * const * restrict jpts_pad,
+    BSIM4F32Soa24 * restrict t,
+    int nv)
+{
+    const uint16_t jct_any_flags = t->jct_any_flags;
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        if (jct_any_flags & B4A_JF_TT_S) {
+            vf4 c = vf4_load(t->cbs_diode + off);
+            vf4_trap_tunnel_cur_only(vf4_jct_mask_at(jpts_pad, off, B4A_JF_TT_S), vf4_load(t->vbs + off),
+                                     pp->vtss, pp->invNvtmrs_s,
+                                     vf4_jct_gather_at(jpts_pad, off, SjctRevSat), &c);
+            vf4_store(t->cbs_diode + off, c);
+        }
+        if (jct_any_flags & B4A_JF_TT_D) {
+            vf4 c = vf4_load(t->cbd_diode + off);
+            vf4_trap_tunnel_cur_only(vf4_jct_mask_at(jpts_pad, off, B4A_JF_TT_D), vf4_load(t->vbd + off),
+                                     pp->vtsd, pp->invNvtmrs_d,
+                                     vf4_jct_gather_at(jpts_pad, off, DjctRevSat), &c);
+            vf4_store(t->cbd_diode + off, c);
+        }
+        if (jct_any_flags & B4A_JF_TT_SSW) {
+            vf4 c = vf4_load(t->cbs_diode + off);
+            vf4_trap_tunnel_cur_only(vf4_jct_mask_at(jpts_pad, off, B4A_JF_TT_SSW), vf4_load(t->vbs + off),
+                                     pp->vtssws, pp->invNvtmrssw_s,
+                                     vf4_jct_gather_at(jpts_pad, off, SswRevSat), &c);
+            vf4_store(t->cbs_diode + off, c);
+        }
+        if (jct_any_flags & B4A_JF_TT_DSW) {
+            vf4 c = vf4_load(t->cbd_diode + off);
+            vf4_trap_tunnel_cur_only(vf4_jct_mask_at(jpts_pad, off, B4A_JF_TT_DSW), vf4_load(t->vbd + off),
+                                     pp->vtsswd, pp->invNvtmrssw_d,
+                                     vf4_jct_gather_at(jpts_pad, off, DswRevSat), &c);
+            vf4_store(t->cbd_diode + off, c);
+        }
+        if (jct_any_flags & B4A_JF_TT_SSWG) {
+            vf4 c = vf4_load(t->cbs_diode + off);
+            vf4_trap_tunnel_cur_only(vf4_jct_mask_at(jpts_pad, off, B4A_JF_TT_SSWG), vf4_load(t->vbs + off),
+                                     pp->vtsswgs, pp->invNvtmrsswg_s,
+                                     vf4_jct_gather_at(jpts_pad, off, SswgRevSat), &c);
+            vf4_store(t->cbs_diode + off, c);
+        }
+        if (jct_any_flags & B4A_JF_TT_DSWG) {
+            vf4 c = vf4_load(t->cbd_diode + off);
+            vf4_trap_tunnel_cur_only(vf4_jct_mask_at(jpts_pad, off, B4A_JF_TT_DSWG), vf4_load(t->vbd + off),
+                                     pp->vtsswgd, pp->invNvtmrsswg_d,
+                                     vf4_jct_gather_at(jpts_pad, off, DswgRevSat), &c);
+            vf4_store(t->cbd_diode + off, c);
+        }
     }
 }
 
-void
-bsim4_arm64_eval_batch_f32_rhs_only(
+/* Stage 0: Exact fp64 voltage diffs, narrowing to fp32, mode swap, and junction diodes */
+static __attribute__((noinline, noclone)) void
+b4f24_stage0_setup_diodes(
     const BSIM4Arm64PParamF32 * restrict pp,
-    const BSIM4ApplePParam * restrict pp64,
-    const BSIM4Arm64JctF32 * const jpts[4],
-    BSIM4AppleCheck * const cpts[4],
-    BSIM4AppleStamp * const spts[4],
-    BSIM4AppleL2 * const l2pts[4],
+    const BSIM4Arm64JctF32 * const * restrict jpts_pad,
+    BSIM4F32Soa24 * restrict t,
     int nact,
-    const double vds_in[4],
-    const double vgs_in[4],
-    const double vbs_in[4],
-    double cur_gmin,
-    double ag0, double ag1, double ag2, double ag3,
-    int is_gear3, int is_gear2, int is_trap2,
-    unsigned int same_step_mask,
-    double * restrict s0,
-    const double * restrict s1,
-    const double * restrict s2,
-    const double * restrict s3,
-    double out_rd[4],
-    double out_rg_pos[4],
-    double out_rb[4],
-    double out_rs[4])
+    int nv,
+    const double * restrict vds_in,
+    const double * restrict vgs_in,
+    const double * restrict vbs_in)
+{
+    uint32_t fwd_bits = 0u;
+    uint16_t jct_any_flags = 0u;
+
+    for (int l = 0; l < nact; l++) {
+        double vd = vds_in[l], vg = vgs_in[l], vb = vbs_in[l];
+        t->vbd_d[l] = vb - vd;
+        t->vgd_d[l] = vg - vd;
+        t->vgb_d[l] = vg - vb;
+        if (vd >= 0.0) {
+            fwd_bits |= (1u << l);
+            t->m_fwd[l] = ~0u;
+        } else {
+            t->m_fwd[l] = 0u;
+        }
+        jct_any_flags |= jpts_pad[l]->flags;
+    }
+    const int nvec_lanes = nv * 4;
+    const int last = nact - 1;
+    for (int l = nact; l < nvec_lanes; l++) {
+        t->vbd_d[l] = t->vbd_d[last];
+        t->vgd_d[l] = t->vgd_d[last];
+        t->vgb_d[l] = t->vgb_d[last];
+        t->m_fwd[l] = t->m_fwd[last];
+    }
+    t->fwd_bits      = fwd_bits;
+    t->jct_any_flags = jct_any_flags;
+
+    /* Narrow fp64 -> fp32 & compute Vds, Vbs, V_pri (zero stack arrays for inputs!) */
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 vds, vgs, vbs;
+        if (__builtin_expect(off + 4 <= nact, 1)) {
+            vds = vf4_from_d4(vds_in + off);
+            vgs = vf4_from_d4(vgs_in + off);
+            vbs = vf4_from_d4(vbs_in + off);
+        } else {
+            double td[4], tg[4], tb[4];
+            for (int r = 0; r < 4; r++) {
+                int idx = (off + r < nact) ? (off + r) : (nact - 1);
+                td[r] = vds_in[idx];
+                tg[r] = vgs_in[idx];
+                tb[r] = vbs_in[idx];
+            }
+            vds = vf4_from_d4(td);
+            vgs = vf4_from_d4(tg);
+            vbs = vf4_from_d4(tb);
+        }
+        vf4 vbd = vf4_from_d4(t->vbd_d + off);
+        vf4 vgd = vf4_from_d4(t->vgd_d + off);
+        vf4 vgb = vf4_from_d4(t->vgb_d + off);
+        vm4 m_fwd = vld1q_u32(t->m_fwd + off);
+
+        vf4_store(t->vds   + off, vds);
+        vf4_store(t->vgs   + off, vgs);
+        vf4_store(t->vbs   + off, vbs);
+        vf4_store(t->vbd   + off, vbd);
+        vf4_store(t->vgd   + off, vgd);
+        vf4_store(t->vgb   + off, vgb);
+        vf4_store(t->Vds   + off, vf4_sel(m_fwd, vds, -vds));
+        vf4_store(t->Vbs   + off, vf4_sel(m_fwd, vbs, vbd));
+        vf4_store(t->V_pri + off, vf4_sel(m_fwd, vgs, vgd));
+    }
+
+    /* Source/Drain Junction Diodes (diode currents ONLY; cur_gmin*v added in exact fp64!) */
+    const vf4 z0      = vf4_set1(0.0f);
+    const vf4 nexp_th = vf4_set1(-B4F_EXP_THRESHOLD);
+
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 vbs = vf4_load(t->vbs + off);
+        vf4 vbd = vf4_load(t->vbd + off);
+        vf4 cbs_diode = z0, cbd_diode = z0;
+
+        if (jct_any_flags & B4A_JF_SRC_SAT) {
+            vm4 m_src_pos = vf4_jct_mask_at(jpts_pad, off, B4A_JF_SRC_SAT);
+            vf4 invNvtms  = vf4_set1(pp->invNvtms);
+            vf4 srcSat    = vf4_jct_gather_at(jpts_pad, off, SourceSatCurrent);
+            vf4 vjsmFwd   = vf4_jct_gather_at(jpts_pad, off, vjsmFwd);
+            vf4 T2        = vbs * invNvtms;
+            vm4 m_low     = vf4_lt(T2, nexp_th);
+            vm4 m_mid     = (~m_low) & vf4_le(vbs, vjsmFwd) & m_src_pos;
+            vm4 m_exp     = m_mid & (~vf4_eq(vbs, z0));
+            vf4 em1       = z0;
+            if (vf4_any(m_exp))
+                em1 = vf4_sel(m_exp, vf4_expm1_clamped(T2, -B4F_EXP_THRESHOLD, 80.0f), z0);
+            vf4 c_low = srcSat * vf4_set1(B4F_MIN_EXP - 1.0f);
+            vf4 c_mid = srcSat * em1;
+            vm4 m_hi  = (~m_low) & (~m_mid) & m_src_pos;
+            vf4 c_hi  = z0;
+            if (__builtin_expect(vf4_any(m_hi), 0)) {
+                vf4 IVjsmFwd = vf4_jct_gather_at(jpts_pad, off, IVjsmFwd);
+                c_hi = IVjsmFwd - srcSat + (IVjsmFwd * invNvtms) * (vbs - vjsmFwd);
+            }
+            cbs_diode = vf4_sel(m_src_pos, vf4_sel(m_low, c_low, vf4_sel(m_mid, c_mid, c_hi)), z0);
+        }
+        if (jct_any_flags & B4A_JF_DRN_SAT) {
+            vm4 m_drn_pos = vf4_jct_mask_at(jpts_pad, off, B4A_JF_DRN_SAT);
+            vf4 invNvtmd  = vf4_set1(pp->invNvtmd);
+            vf4 drnSat    = vf4_jct_gather_at(jpts_pad, off, DrainSatCurrent);
+            vf4 vjdmFwd   = vf4_jct_gather_at(jpts_pad, off, vjdmFwd);
+            vf4 T2        = vbd * invNvtmd;
+            vm4 m_low     = vf4_lt(T2, nexp_th);
+            vm4 m_mid     = (~m_low) & vf4_le(vbd, vjdmFwd) & m_drn_pos;
+            vm4 m_exp     = m_mid & (~vf4_eq(vbd, z0));
+            vf4 em1       = z0;
+            if (vf4_any(m_exp))
+                em1 = vf4_sel(m_exp, vf4_expm1_clamped(T2, -B4F_EXP_THRESHOLD, 80.0f), z0);
+            vf4 c_low = drnSat * vf4_set1(B4F_MIN_EXP - 1.0f);
+            vf4 c_mid = drnSat * em1;
+            vm4 m_hi  = (~m_low) & (~m_mid) & m_drn_pos;
+            vf4 c_hi  = z0;
+            if (__builtin_expect(vf4_any(m_hi), 0)) {
+                vf4 IVjdmFwd = vf4_jct_gather_at(jpts_pad, off, IVjdmFwd);
+                c_hi = IVjdmFwd - drnSat + (IVjdmFwd * invNvtmd) * (vbd - vjdmFwd);
+            }
+            cbd_diode = vf4_sel(m_drn_pos, vf4_sel(m_low, c_low, vf4_sel(m_mid, c_mid, c_hi)), z0);
+        }
+        vf4_store(t->cbs_diode + off, cbs_diode);
+        vf4_store(t->cbd_diode + off, cbd_diode);
+    }
+
+    if (__builtin_expect(pp->has_trap_tunnel, 0))
+        b4f24_stage0_trap_tunnel(pp, jpts_pad, t, nv);
+}
+
+/* Stage 1: Vbseff, Phis, Xdep, Vth, n, Poly Depletion, Vgsteff
+ * Split into 3 tight SoA sub-loops so live NEON regs stay <= 20 (0 Q-spills). */
+static __attribute__((noinline, noclone)) void
+b4f24_stage1_vth_vgsteff(
+    const BSIM4Arm64PParamF32 * restrict pp,
+    BSIM4F32Soa24 * restrict t,
+    int nv)
 {
     const vf4 z0      = vf4_set1(0.0f);
     const vf4 one     = vf4_set1(1.0f);
@@ -832,240 +1147,202 @@ bsim4_arm64_eval_batch_f32_rhs_only(
     const vf4 min_exp = vf4_set1(B4F_MIN_EXP);
     const vf4 exp_th  = vf4_set1(B4F_EXP_THRESHOLD);
     const vf4 nexp_th = vf4_set1(-B4F_EXP_THRESHOLD);
-    const vf4 epssi   = vf4_set1(B4F_EPSSI);
+    const vf4 pfloor  = vf4_set1(B4F_POS_FLOOR);
 
-    /* Compute terminal voltage differences in exact fp64 BEFORE narrowing to fp32 */
-    double vbd_d[4], vgd_d[4], vgb_d[4];
-    for (int l = 0; l < 4; l++) {
-        vbd_d[l] = vbs_in[l] - vds_in[l];
-        vgd_d[l] = vgs_in[l] - vds_in[l];
-        vgb_d[l] = vgs_in[l] - vbs_in[l];
-    }
+    /* Sub-pass 1a: Vbseff, Phis, sqrtPhis, invSqrtPhis, Xdep (2-way paired for nv==6 -> 0 spills) */
+    if (__builtin_expect(nv == 6, 1)) {
+        for (int b = 0; b < 6; b += 2) {
+            int o0 = (b + 0) * 4, o1 = (b + 1) * 4;
+            vf4 vbsc  = vf4_set1(pp->vbsc);
+            vf4 c_001 = vf4_set1(0.001f);
+            vf4 T0_0  = vf4_load(t->Vbs + o0) - vbsc - c_001;
+            vf4 T0_1  = vf4_load(t->Vbs + o1) - vbsc - c_001;
+            vf4 c_m004v = vf4_set1(-0.004f * pp->vbsc);
+            vf4 T1_0  = vf4_sqrt(vf4_max(T0_0 * T0_0 + c_m004v, pfloor));
+            vf4 T1_1  = vf4_sqrt(vf4_max(T0_1 * T0_1 + c_m004v, pfloor));
+            vm4 m0 = vf4_ge(T0_0, z0), m1 = vf4_ge(T0_1, z0);
+            vf4 Vb0 = vbsc + half * (T0_0 + T1_0);
+            vf4 Vb1 = vbsc + half * (T0_1 + T1_1);
+            if (__builtin_expect(!vf4_all(m0 & m1), 0)) {
+                if (!vf4_all(m0)) Vb0 = vf4_sel(m0, Vb0, vbsc * (one + vf4_div(vf4_set1(-0.002f), T1_0 - T0_0)));
+                if (!vf4_all(m1)) Vb1 = vf4_sel(m1, Vb1, vbsc * (one + vf4_div(vf4_set1(-0.002f), T1_1 - T0_1)));
+            }
 
-    vf4 vds = vf4_from_d4(vds_in);
-    vf4 vgs = vf4_from_d4(vgs_in);
-    vf4 vbs = vf4_from_d4(vbs_in);
-    vf4 vbd = vf4_from_d4(vbd_d);
-    vf4 vgd = vf4_from_d4(vgd_d);
-    vf4 vgb = vf4_from_d4(vgb_d);
+            vf4 T9 = vf4_set1(pp->phi_095);
+            vf4 c_004t9 = vf4_set1(0.004f * pp->phi_095);
+            T0_0 = T9 - Vb0 - c_001;
+            T0_1 = T9 - Vb1 - c_001;
+            T1_0 = vf4_sqrt(vf4_max(T0_0 * T0_0 + c_004t9, pfloor));
+            T1_1 = vf4_sqrt(vf4_max(T0_1 * T0_1 + c_004t9, pfloor));
+            m0 = vf4_ge(T0_0, z0); m1 = vf4_ge(T0_1, z0);
+            vf4 s0v = T0_0 + T1_0, s1v = T0_1 + T1_1;
+            if (__builtin_expect(!vf4_all(m0 & m1), 0)) {
+                if (!vf4_all(m0)) s0v = vf4_sel(m0, s0v, vf4_div(c_004t9, T1_0 - T0_0));
+                if (!vf4_all(m1)) s1v = vf4_sel(m1, s1v, vf4_div(c_004t9, T1_1 - T0_1));
+            }
+            Vb0 = T9 - half * s0v;
+            Vb1 = T9 - half * s1v;
+            vf4_store(t->Vbseff + o0, Vb0);
+            vf4_store(t->Vbseff + o1, Vb1);
 
-    /* 1. Forward / Reverse mode swap (exact fp64 vds >= 0 sign) */
-    const unsigned int fwd_bits =
-        ((vds_in[0] >= 0.0) ? 1u : 0u) |
-        ((vds_in[1] >= 0.0) ? 2u : 0u) |
-        ((vds_in[2] >= 0.0) ? 4u : 0u) |
-        ((vds_in[3] >= 0.0) ? 8u : 0u);
-    const uint32_t fwd_arr[4] = {
-        (fwd_bits & 1u) ? ~0u : 0u,
-        (fwd_bits & 2u) ? ~0u : 0u,
-        (fwd_bits & 4u) ? ~0u : 0u,
-        (fwd_bits & 8u) ? ~0u : 0u
-    };
-    const vm4 m_fwd = vld1q_u32(fwd_arr);
-    vf4 Vds = vf4_sel(m_fwd, vds, -vds);
-    vf4 Vbs = vf4_sel(m_fwd, vbs, vbd);
-
-    const uint16_t jct_any_flags = (uint16_t)(
-        jpts[0]->flags | jpts[1]->flags | jpts[2]->flags | jpts[3]->flags);
-
-    /* 2. Source/Drain Junction Diodes (diode currents ONLY; cur_gmin*v added in exact fp64!) */
-    vf4 cbs_diode = z0, cbd_diode = z0;
-    if (jct_any_flags & B4A_JF_SRC_SAT) {
-        vm4 m_src_pos = vf4_jct_mask(jpts, B4A_JF_SRC_SAT);
-        vf4 invNvtms  = vf4_set1(pp->invNvtms);
-        vf4 srcSat    = vf4_jct_gather(jpts, SourceSatCurrent);
-        vf4 vjsmFwd   = vf4_jct_gather(jpts, vjsmFwd);
-        vf4 T2        = vbs * invNvtms;
-        vm4 m_low     = vf4_lt(T2, nexp_th);
-        vm4 m_mid     = (~m_low) & vf4_le(vbs, vjsmFwd) & m_src_pos;
-        vm4 m_exp     = m_mid & (~vf4_eq(vbs, z0));
-        vf4 em1       = z0;
-        if (vf4_any(m_exp))
-            em1 = vf4_sel(m_exp, vf4_expm1_clamped(T2, -B4F_EXP_THRESHOLD, 80.0f), z0);
-        vf4 c_low = srcSat * vf4_set1(B4F_MIN_EXP - 1.0f);
-        vf4 c_mid = srcSat * em1;
-        vm4 m_hi  = (~m_low) & (~m_mid) & m_src_pos;
-        vf4 c_hi  = z0;
-        if (__builtin_expect(vf4_any(m_hi), 0)) {
-            vf4 IVjsmFwd = vf4_jct_gather(jpts, IVjsmFwd);
-            c_hi = IVjsmFwd - srcSat + (IVjsmFwd * invNvtms) * (vbs - vjsmFwd);
+            vf4 b_phi = vf4_set1(pp->phi);
+            vf4 sq0, rsq0, sq1, rsq1;
+            vf4_sqrt_rsqrt_pos(vf4_max(b_phi - Vb0, pfloor), &sq0, &rsq0);
+            vf4_sqrt_rsqrt_pos(vf4_max(b_phi - Vb1, pfloor), &sq1, &rsq1);
+            vf4 b_xdep = vf4_set1(pp->xdep0OverSqrtPhi);
+            vf4_store(t->sqrtPhis    + o0, sq0);
+            vf4_store(t->sqrtPhis    + o1, sq1);
+            vf4_store(t->invSqrtPhis + o0, rsq0);
+            vf4_store(t->invSqrtPhis + o1, rsq1);
+            vf4_store(t->Xdep        + o0, b_xdep * sq0);
+            vf4_store(t->Xdep        + o1, b_xdep * sq1);
         }
-        cbs_diode = vf4_sel(m_src_pos, vf4_sel(m_low, c_low, vf4_sel(m_mid, c_mid, c_hi)), z0);
-    }
-    if (jct_any_flags & B4A_JF_DRN_SAT) {
-        vm4 m_drn_pos = vf4_jct_mask(jpts, B4A_JF_DRN_SAT);
-        vf4 invNvtmd  = vf4_set1(pp->invNvtmd);
-        vf4 drnSat    = vf4_jct_gather(jpts, DrainSatCurrent);
-        vf4 vjdmFwd   = vf4_jct_gather(jpts, vjdmFwd);
-        vf4 T2        = vbd * invNvtmd;
-        vm4 m_low     = vf4_lt(T2, nexp_th);
-        vm4 m_mid     = (~m_low) & vf4_le(vbd, vjdmFwd) & m_drn_pos;
-        vm4 m_exp     = m_mid & (~vf4_eq(vbd, z0));
-        vf4 em1       = z0;
-        if (vf4_any(m_exp))
-            em1 = vf4_sel(m_exp, vf4_expm1_clamped(T2, -B4F_EXP_THRESHOLD, 80.0f), z0);
-        vf4 c_low = drnSat * vf4_set1(B4F_MIN_EXP - 1.0f);
-        vf4 c_mid = drnSat * em1;
-        vm4 m_hi  = (~m_low) & (~m_mid) & m_drn_pos;
-        vf4 c_hi  = z0;
-        if (__builtin_expect(vf4_any(m_hi), 0)) {
-            vf4 IVjdmFwd = vf4_jct_gather(jpts, IVjdmFwd);
-            c_hi = IVjdmFwd - drnSat + (IVjdmFwd * invNvtmd) * (vbd - vjdmFwd);
-        }
-        cbd_diode = vf4_sel(m_drn_pos, vf4_sel(m_low, c_low, vf4_sel(m_mid, c_mid, c_hi)), z0);
-    }
-    if (pp->has_trap_tunnel) {
-        if (jct_any_flags & B4A_JF_TT_S)
-            vf4_trap_tunnel_cur_only(vf4_jct_mask(jpts, B4A_JF_TT_S), vbs,
-                                     pp->vtss, pp->invNvtmrs_s,
-                                     vf4_jct_gather(jpts, SjctRevSat), &cbs_diode);
-        if (jct_any_flags & B4A_JF_TT_D)
-            vf4_trap_tunnel_cur_only(vf4_jct_mask(jpts, B4A_JF_TT_D), vbd,
-                                     pp->vtsd, pp->invNvtmrs_d,
-                                     vf4_jct_gather(jpts, DjctRevSat), &cbd_diode);
-        if (jct_any_flags & B4A_JF_TT_SSW)
-            vf4_trap_tunnel_cur_only(vf4_jct_mask(jpts, B4A_JF_TT_SSW), vbs,
-                                     pp->vtssws, pp->invNvtmrssw_s,
-                                     vf4_jct_gather(jpts, SswRevSat), &cbs_diode);
-        if (jct_any_flags & B4A_JF_TT_DSW)
-            vf4_trap_tunnel_cur_only(vf4_jct_mask(jpts, B4A_JF_TT_DSW), vbd,
-                                     pp->vtsswd, pp->invNvtmrssw_d,
-                                     vf4_jct_gather(jpts, DswRevSat), &cbd_diode);
-        if (jct_any_flags & B4A_JF_TT_SSWG)
-            vf4_trap_tunnel_cur_only(vf4_jct_mask(jpts, B4A_JF_TT_SSWG), vbs,
-                                     pp->vtsswgs, pp->invNvtmrsswg_s,
-                                     vf4_jct_gather(jpts, SswgRevSat), &cbs_diode);
-        if (jct_any_flags & B4A_JF_TT_DSWG)
-            vf4_trap_tunnel_cur_only(vf4_jct_mask(jpts, B4A_JF_TT_DSWG), vbd,
-                                     pp->vtsswgd, pp->invNvtmrsswg_d,
-                                     vf4_jct_gather(jpts, DswgRevSat), &cbd_diode);
-    }
-
-    /* 3. Vbseff, Phis, Xdep, Vth, n (values only, fp32-rationalized) */
-    vf4 Vbseff;
-    {
-        vf4 vbsc = vf4_set1(pp->vbsc);
-        vf4 T0   = Vbs - vbsc - vf4_set1(0.001f);
-        vf4 T1   = vf4_sqrt(vf4_max(T0 * T0 - vf4_set1(0.004f) * vbsc, vf4_set1(B4F_POS_FLOOR)));
-        vm4 m_ge0 = vf4_ge(T0, z0);
-        Vbseff = vbsc + half * (T0 + T1);
-        if (__builtin_expect(!vf4_all(m_ge0), 0)) {
-            vf4 T2 = vf4_div(vf4_set1(-0.002f), T1 - T0);
-            Vbseff = vf4_sel(m_ge0, Vbseff, vbsc * (one + T2));
-        }
-
-        vf4 T9 = vf4_set1(pp->phi_095);
-        T0 = T9 - Vbseff - vf4_set1(0.001f);
-        T1 = vf4_sqrt(vf4_max(T0 * T0 + vf4_set1(0.004f) * T9, vf4_set1(B4F_POS_FLOOR)));
-        vm4 m_ge9 = vf4_ge(T0, z0);
-        vf4 sum9 = T0 + T1;
-        if (__builtin_expect(!vf4_all(m_ge9), 0))
-            sum9 = vf4_sel(m_ge9, sum9, vf4_div(vf4_set1(0.004f) * T9, T1 - T0));
-        Vbseff = T9 - half * sum9;
-    }
-
-    vf4 Phis = vf4_set1(pp->phi) - Vbseff;
-    vf4 sqrtPhis, invSqrtPhis;
-    vf4_sqrt_rsqrt_pos(vf4_max(Phis, vf4_set1(B4F_POS_FLOOR)), &sqrtPhis, &invSqrtPhis);
-    vf4 Xdep     = vf4_set1(pp->xdep0OverSqrtPhi) * sqrtPhis;
-    vf4 sqrtXdep = vf4_sqrt(vf4_max(Xdep, vf4_set1(B4F_POS_FLOOR)));
-    vf4 invXdep  = vf4_set1(pp->inv_xdep0OverSqrtPhi) * invSqrtPhis;
-
-    /* lt1 */
-    vf4 lt1;
-    {
-        vf4 T0 = vf4_set1(pp->dvt2) * Vbseff;
-        vm4 m_ge = vf4_ge(T0, vf4_set1(-0.5f));
-        vf4 T1 = one + T0;
-        if (__builtin_expect(!vf4_all(m_ge), 0))
-            T1 = vf4_sel(m_ge, T1, vf4_div(one + vf4_set1(3.0f) * T0, vf4_set1(3.0f) + vf4_set1(8.0f) * T0));
-        lt1 = vf4_set1(pp->factor1) * sqrtXdep * T1;
-    }
-
-    /* Theta0 (using B4F_SCE_EXP_TH = 18.0f so T4 never overflows fp32!) */
-    vf4 Theta0;
-    {
-        vf4 T0 = vf4_div(vf4_set1(pp->dvt1_leff), lt1);
-        vm4 m_lt = vf4_lt(T0, vf4_set1(B4F_SCE_EXP_TH));
-        vf4 th_hi = vf4_set1(B4F_SCE_TH_HI);
-        if (vf4_any(m_lt)) {
-            vf4 T1 = vf4_exp_clamped(T0, -80.0f, B4F_SCE_EXP_TH);
-            vf4 T2 = T1 - one;
-            vf4 T4 = T2 * T2 + two * T1 * min_exp;
-            Theta0 = vf4_sel(m_lt, vf4_div(T1, T4), th_hi);
-        } else {
-            Theta0 = th_hi;
+    } else {
+        for (int k = 0; k < nv; k++) {
+            const int off = k * 4;
+            vf4 Vbs  = vf4_load(t->Vbs + off);
+            vf4 vbsc = vf4_set1(pp->vbsc);
+            vf4 T0   = Vbs - vbsc - vf4_set1(0.001f);
+            vf4 T1   = vf4_sqrt(vf4_max(T0 * T0 - vf4_set1(0.004f) * vbsc, pfloor));
+            vm4 m_ge0 = vf4_ge(T0, z0);
+            vf4 Vbseff = vbsc + half * (T0 + T1);
+            if (__builtin_expect(!vf4_all(m_ge0), 0)) {
+                vf4 T2 = vf4_div(vf4_set1(-0.002f), T1 - T0);
+                Vbseff = vf4_sel(m_ge0, Vbseff, vbsc * (one + T2));
+            }
+            vf4 T9 = vf4_set1(pp->phi_095);
+            T0 = T9 - Vbseff - vf4_set1(0.001f);
+            T1 = vf4_sqrt(vf4_max(T0 * T0 + vf4_set1(0.004f) * T9, pfloor));
+            vm4 m_ge9 = vf4_ge(T0, z0);
+            vf4 sum9 = T0 + T1;
+            if (__builtin_expect(!vf4_all(m_ge9), 0))
+                sum9 = vf4_sel(m_ge9, sum9, vf4_div(vf4_set1(0.004f) * T9, T1 - T0));
+            Vbseff = T9 - half * sum9;
+            vf4 Phis = vf4_set1(pp->phi) - Vbseff;
+            vf4 sqrtPhis, invSqrtPhis;
+            vf4_sqrt_rsqrt_pos(vf4_max(Phis, pfloor), &sqrtPhis, &invSqrtPhis);
+            vf4_store(t->Vbseff      + off, Vbseff);
+            vf4_store(t->sqrtPhis    + off, sqrtPhis);
+            vf4_store(t->invSqrtPhis + off, invSqrtPhis);
+            vf4_store(t->Xdep        + off, vf4_set1(pp->xdep0OverSqrtPhi) * sqrtPhis);
         }
     }
-    vf4 Delt_vth = vf4_set1(pp->dvt0_V0) * Theta0;
 
-    vf4 T2_dvt0w = z0;
-    if (pp->f_dvt0w) {
-        vf4 T0w = vf4_set1(pp->dvt2w) * Vbseff;
-        vm4 m_ge = vf4_ge(T0w, vf4_set1(-0.5f));
-        vf4 T1w = one + T0w;
-        if (__builtin_expect(!vf4_all(m_ge), 0))
-            T1w = vf4_sel(m_ge, T1w, vf4_div(one + vf4_set1(3.0f) * T0w, vf4_set1(3.0f) + vf4_set1(8.0f) * T0w));
-        vf4 ltw = vf4_set1(pp->factor1) * sqrtXdep * T1w;
-        vf4 T0  = vf4_div(vf4_set1(pp->dvt1w_weff_leff), ltw);
-        vm4 m_lt = vf4_lt(T0, vf4_set1(B4F_SCE_EXP_TH));
-        vf4 t5_hi = vf4_set1(B4F_SCE_TH_HI);
-        vf4 T5 = t5_hi;
-        if (vf4_any(m_lt)) {
-            vf4 T1 = vf4_exp_clamped(T0, -80.0f, B4F_SCE_EXP_TH);
-            vf4 T2 = T1 - one;
-            vf4 T4 = T2 * T2 + two * T1 * min_exp;
-            T5 = vf4_sel(m_lt, vf4_div(T1, T4), t5_hi);
+    /* Sub-pass 1b: lt1, Theta0, dvt0w, DIBL, Vth, n, dvtp0 */
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 Vbseff      = vf4_load(t->Vbseff + off);
+        vf4 sqrtPhis    = vf4_load(t->sqrtPhis + off);
+        vf4 invSqrtPhis = vf4_load(t->invSqrtPhis + off);
+        vf4 Xdep        = vf4_load(t->Xdep + off);
+        vf4 Vds         = vf4_load(t->Vds + off);
+
+        vf4 sqrtXdep = vf4_sqrt(vf4_max(Xdep, pfloor));
+        vf4 invXdep  = vf4_set1(pp->inv_xdep0OverSqrtPhi) * invSqrtPhis;
+
+        vf4 lt1;
+        {
+            vf4 T0 = vf4_set1(pp->dvt2) * Vbseff;
+            vm4 m_ge = vf4_ge(T0, vf4_set1(-0.5f));
+            vf4 T1 = one + T0;
+            if (__builtin_expect(!vf4_all(m_ge), 0))
+                T1 = vf4_sel(m_ge, T1, vf4_div(one + vf4_set1(3.0f) * T0, vf4_set1(3.0f) + vf4_set1(8.0f) * T0));
+            lt1 = vf4_set1(pp->factor1) * sqrtXdep * T1;
         }
-        T2_dvt0w = vf4_set1(pp->dvt0w_V0) * T5;
+
+        vf4 Theta0;
+        {
+            vf4 T0 = vf4_div(vf4_set1(pp->dvt1_leff), lt1);
+            vm4 m_lt = vf4_lt(T0, vf4_set1(B4F_SCE_EXP_TH));
+            vf4 th_hi = vf4_set1(B4F_SCE_TH_HI);
+            if (vf4_any(m_lt)) {
+                vf4 T1 = vf4_exp_clamped(T0, -80.0f, B4F_SCE_EXP_TH);
+                vf4 T2 = T1 - one;
+                vf4 T4 = T2 * T2 + two * T1 * min_exp;
+                Theta0 = vf4_sel(m_lt, vf4_div(T1, T4), th_hi);
+            } else {
+                Theta0 = th_hi;
+            }
+        }
+        vf4 Delt_vth = vf4_set1(pp->dvt0_V0) * Theta0;
+
+        vf4 T2_dvt0w = z0;
+        if (pp->f_dvt0w) {
+            vf4 T0w = vf4_set1(pp->dvt2w) * Vbseff;
+            vm4 m_ge = vf4_ge(T0w, vf4_set1(-0.5f));
+            vf4 T1w = one + T0w;
+            if (__builtin_expect(!vf4_all(m_ge), 0))
+                T1w = vf4_sel(m_ge, T1w, vf4_div(one + vf4_set1(3.0f) * T0w, vf4_set1(3.0f) + vf4_set1(8.0f) * T0w));
+            vf4 ltw = vf4_set1(pp->factor1) * sqrtXdep * T1w;
+            vf4 T0  = vf4_div(vf4_set1(pp->dvt1w_weff_leff), ltw);
+            vm4 m_lt = vf4_lt(T0, vf4_set1(B4F_SCE_EXP_TH));
+            vf4 t5_hi = vf4_set1(B4F_SCE_TH_HI);
+            vf4 T5 = t5_hi;
+            if (vf4_any(m_lt)) {
+                vf4 T1 = vf4_exp_clamped(T0, -80.0f, B4F_SCE_EXP_TH);
+                vf4 T2 = T1 - one;
+                vf4 T4 = T2 * T2 + two * T1 * min_exp;
+                T5 = vf4_sel(m_lt, vf4_div(T1, T4), t5_hi);
+            }
+            T2_dvt0w = vf4_set1(pp->dvt0w_V0) * T5;
+        }
+
+        vf4 DIBL_Sft;
+        {
+            vf4 T3 = vf4_set1(pp->eta0) + vf4_set1(pp->etab) * Vbseff;
+            vm4 m_lt = vf4_lt(T3, vf4_set1(1.0e-4f));
+            if (__builtin_expect(vf4_any(m_lt), 0))
+                T3 = vf4_sel(m_lt, vf4_div(vf4_set1(2.0e-4f) - T3, vf4_set1(3.0f) - vf4_set1(2.0e4f) * T3), T3);
+            DIBL_Sft = T3 * vf4_set1(pp->theta0vb0) * Vds;
+        }
+
+        vf4 Vth = vf4_set1(pp->vth_const_T1) + vf4_set1(pp->k1ox_lpeb) * sqrtPhis
+                + vf4_set1(pp->vth_vb_coeff) * Vbseff - Delt_vth - T2_dvt0w - DIBL_Sft;
+
+        vf4 n;
+        {
+            vf4 tmp2 = vf4_set1(pp->nfactor_epssi) * invXdep;
+            vf4 tmp3 = pp->f_cdsc_bd
+                ? (vf4_set1(pp->cdsc) + vf4_set1(pp->cdscb) * Vbseff + vf4_set1(pp->cdscd) * Vds)
+                : vf4_set1(pp->cdsc);
+            vf4 tmp4 = (tmp2 + tmp3 * Theta0 + vf4_set1(pp->cit)) * vf4_set1(pp->invCoxe);
+            vm4 m_ge = vf4_ge(tmp4, vf4_set1(-0.5f));
+            n = one + tmp4;
+            if (__builtin_expect(!vf4_all(m_ge), 0))
+                n = vf4_sel(m_ge, n, vf4_div(one + vf4_set1(3.0f) * tmp4, vf4_set1(3.0f) + vf4_set1(8.0f) * tmp4));
+        }
+
+        if (pp->f_dvtp0) {
+            vf4 T0 = vf4_set1(-pp->dvtp1) * Vds;
+            vm4 m_ge = vf4_ge(T0, nexp_th);
+            vf4 T2 = min_exp;
+            if (vf4_any(m_ge))
+                T2 = vf4_sel(m_ge, vf4_exp_clamped(T0, -B4F_EXP_THRESHOLD, 80.0f), min_exp);
+            vf4 T4 = vf4_set1(-pp->vtm) * vf4_log1p_pos(vf4_set1(pp->dvtp0 * pp->invLeff) * (one + T2));
+            Vth = Vth - n * T4;
+        }
+
+        vf4_store(t->Vth + off, Vth);
+        vf4_store(t->n   + off, n);
     }
 
-    vf4 DIBL_Sft;
-    {
-        vf4 T3 = vf4_set1(pp->eta0) + vf4_set1(pp->etab) * Vbseff;
-        vm4 m_lt = vf4_lt(T3, vf4_set1(1.0e-4f));
-        if (__builtin_expect(vf4_any(m_lt), 0))
-            T3 = vf4_sel(m_lt, vf4_div(vf4_set1(2.0e-4f) - T3, vf4_set1(3.0f) - vf4_set1(2.0e4f) * T3), T3);
-        DIBL_Sft = T3 * vf4_set1(pp->theta0vb0) * Vds;
+    /* Sub-pass 1c: Poly Depletion (separate so 0 live regs across cold poly call) & Vgsteff */
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 V_pri = vf4_load(t->V_pri + off);
+        vf4 Vgs_eff = pp->f_ngate_valid
+            ? vf4_poly_depletion_val(pp->vfb_plus_phi, pp->invPolyT1, V_pri)
+            : V_pri;
+        vf4_store(t->Vgs_eff + off, Vgs_eff);
     }
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 Vgs_eff  = vf4_load(t->Vgs_eff + off);
+        vf4 Vth      = vf4_load(t->Vth + off);
+        vf4 n        = vf4_load(t->n + off);
+        vf4 Vgst     = Vgs_eff - Vth;
+        vf4 inv_nvtm = vf4_rcp(n) * vf4_set1(pp->inv_vtm);
 
-    vf4 Vth = vf4_set1(pp->vth_const_T1) + vf4_set1(pp->k1ox_lpeb) * sqrtPhis
-            + vf4_set1(pp->vth_vb_coeff) * Vbseff - Delt_vth - T2_dvt0w - DIBL_Sft;
-
-    vf4 n;
-    {
-        vf4 tmp2 = vf4_set1(pp->nfactor_epssi) * invXdep;
-        vf4 tmp3 = pp->f_cdsc_bd
-            ? (vf4_set1(pp->cdsc) + vf4_set1(pp->cdscb) * Vbseff + vf4_set1(pp->cdscd) * Vds)
-            : vf4_set1(pp->cdsc);
-        vf4 tmp4 = (tmp2 + tmp3 * Theta0 + vf4_set1(pp->cit)) * vf4_set1(pp->invCoxe);
-        vm4 m_ge = vf4_ge(tmp4, vf4_set1(-0.5f));
-        n = one + tmp4;
-        if (__builtin_expect(!vf4_all(m_ge), 0))
-            n = vf4_sel(m_ge, n, vf4_div(one + vf4_set1(3.0f) * tmp4, vf4_set1(3.0f) + vf4_set1(8.0f) * tmp4));
-    }
-
-    if (pp->f_dvtp0) {
-        vf4 T0 = vf4_set1(-pp->dvtp1) * Vds;
-        vm4 m_ge = vf4_ge(T0, nexp_th);
-        vf4 T2 = min_exp;
-        if (vf4_any(m_ge))
-            T2 = vf4_sel(m_ge, vf4_exp_clamped(T0, -B4F_EXP_THRESHOLD, 80.0f), min_exp);
-        /* Cancellation-free log(leff / (leff + dvtp0*(1+T2))) = -log1p(dvtp0*(1+T2)/leff) */
-        vf4 T4 = vf4_set1(-pp->vtm) * vf4_log1p_pos(vf4_set1(pp->dvtp0 * pp->invLeff) * (one + T2));
-        Vth = Vth - n * T4;
-    }
-
-    /* 4. Poly Depletion & Vgsteff */
-    vf4 V_pri = vf4_sel(m_fwd, vgs, vgd);
-    vf4 Vgs_eff = pp->f_ngate_valid
-        ? vf4_poly_depletion_val(pp->vfb_plus_phi, pp->invPolyT1, V_pri)
-        : V_pri;
-    vf4 Vgst     = Vgs_eff - Vth;
-    vf4 inv_nvtm = vf4_rcp(n) * vf4_set1(pp->inv_vtm);
-
-    vf4 Vgsteff;
-    {
         vf4 b_mstar = vf4_set1(pp->mstar);
         vf4 b_vtm   = vf4_set1(pp->vtm);
         vf4 T1 = b_mstar * Vgst;
@@ -1089,344 +1366,608 @@ bsim4_arm64_eval_batch_f32_rhs_only(
             vf4 ex = vf4_exp_clamped(T2b, -B4F_EXP_THRESHOLD, B4F_EXP_THRESHOLD);
             T9 = vf4_sel(m2_mid, b_mstar + n * b_coxe_cdep * ex, T9);
         }
-        Vgsteff = vf4_div(T10, T9);
+
+        vf4_store(t->Vgst    + off, Vgst);
+        vf4_store(t->Vgsteff + off, vf4_div(T10, T9));
     }
+}
 
-    /* 5. Weff, Rds, Abulk */
-    vf4 T9_phi = sqrtPhis - vf4_set1(pp->sqrtPhi);
-    vf4 Weff = vf4_set1(pp->weff) - two * (vf4_set1(pp->dwg) * Vgsteff + vf4_set1(pp->dwb) * T9_phi);
-    {
-        vm4 m_w = vf4_lt(Weff, vf4_set1(2.0e-8f));
-        if (__builtin_expect(vf4_any(m_w), 0))
-            Weff = vf4_sel(m_w, vf4_div(vf4_set1(2.0e-8f) * (vf4_set1(4.0e-8f) - Weff),
-                                        vf4_set1(6.0e-8f) - two * Weff), Weff);
-    }
+/* Stage 2: Weff, Rds, Abulk, Mobility, EsatL, Lambda, Vdsat, Vdseff, dvdseff_dvd, diffVds */
+static __attribute__((noinline, noclone)) void
+b4f24_stage2_mob_vdseff(
+    const BSIM4Arm64PParamF32 * restrict pp,
+    BSIM4F32Soa24 * restrict t,
+    int nv)
+{
+    const vf4 z0     = vf4_set1(0.0f);
+    const vf4 one    = vf4_set1(1.0f);
+    const vf4 half   = vf4_set1(0.5f);
+    const vf4 two    = vf4_set1(2.0f);
+    const vf4 pfloor = vf4_set1(B4F_POS_FLOOR);
 
-    vf4 Rds;
-    {
-        vf4 T2 = vf4_rcp(one + vf4_set1(pp->prwg) * Vgsteff) + vf4_set1(pp->prwb) * T9_phi;
-        vf4 sq_rds = vf4_sqrt(T2 * T2 + vf4_set1(0.01f));
-        vf4 T3 = T2 + sq_rds;
-        vm4 m_neg = vf4_lt(T2, z0);
-        if (__builtin_expect(vf4_any(m_neg), 0))
-            T3 = vf4_sel(m_neg, vf4_div(vf4_set1(0.01f), sq_rds - T2), T3);
-        Rds = vf4_set1(pp->rdswmin) + T3 * vf4_set1(pp->rds0_half);
-    }
+    /* Sub-pass 2a: Weff, Rds, Abulk0, Abulk (2-way paired for nv==6 -> stp q,q + 0 spills) */
+    if (__builtin_expect(nv == 6, 1)) {
+        /* Pass 2a1: Weff & Rds in 3x2-vector pairs (emits stp q,q, 0 spills) */
+        for (int b = 0; b < 6; b += 2) {
+            int o0 = (b + 0) * 4, o1 = (b + 1) * 4;
+            vf4 Vge0 = vf4_load(t->Vgsteff + o0), Vge1 = vf4_load(t->Vgsteff + o1);
+            vf4 T9_0 = vf4_load(t->sqrtPhis + o0) - vf4_set1(pp->sqrtPhi);
+            vf4 T9_1 = vf4_load(t->sqrtPhis + o1) - vf4_set1(pp->sqrtPhi);
 
-    vf4 Abulk0, Abulk;
-    {
-        vf4 T1  = half * vf4_set1(pp->k1ox_lpeb) * invSqrtPhis + vf4_set1(pp->k2ox_m_k3b);
-        vf4 T9x = vf4_sqrt_nonneg(vf4_set1(pp->xj) * Xdep);
-        vf4 b_leff = vf4_set1(pp->leff);
-        vf4 T5 = vf4_div(b_leff, b_leff + two * T9x);
-        vf4 T2 = vf4_set1(pp->a0) * T5 + vf4_set1(pp->b0_ov_wb1);
-        Abulk0 = one + T1 * T2;
-        Abulk  = Abulk0 - T1 * vf4_set1(pp->ags_a0) * (T5 * T5 * T5) * Vgsteff;
+            vf4 W0 = vf4_set1(pp->weff) - two * (vf4_set1(pp->dwg) * Vge0 + vf4_set1(pp->dwb) * T9_0);
+            vf4 W1 = vf4_set1(pp->weff) - two * (vf4_set1(pp->dwg) * Vge1 + vf4_set1(pp->dwb) * T9_1);
+            vf4 c_2e8 = vf4_set1(2.0e-8f);
+            vm4 mw0 = vf4_lt(W0, c_2e8), mw1 = vf4_lt(W1, c_2e8);
+            if (__builtin_expect(vf4_any(mw0 | mw1), 0)) {
+                if (vf4_any(mw0)) W0 = vf4_sel(mw0, vf4_div(c_2e8 * (vf4_set1(4.0e-8f) - W0), vf4_set1(6.0e-8f) - two * W0), W0);
+                if (vf4_any(mw1)) W1 = vf4_sel(mw1, vf4_div(c_2e8 * (vf4_set1(4.0e-8f) - W1), vf4_set1(6.0e-8f) - two * W1), W1);
+            }
+            vf4_store(t->Weff + o0, W0);
+            vf4_store(t->Weff + o1, W1);
 
-        vm4 m_a0 = vf4_lt(Abulk0, vf4_set1(0.1f));
-        if (__builtin_expect(vf4_any(m_a0), 0))
-            Abulk0 = vf4_sel(m_a0, vf4_div(vf4_set1(0.2f) - Abulk0, vf4_set1(3.0f) - vf4_set1(20.0f) * Abulk0), Abulk0);
-        vm4 m_ab = vf4_lt(Abulk, vf4_set1(0.1f));
-        if (__builtin_expect(vf4_any(m_ab), 0))
-            Abulk = vf4_sel(m_ab, vf4_div(vf4_set1(0.2f) - Abulk, vf4_set1(3.0f) - vf4_set1(20.0f) * Abulk), Abulk);
-
-        vf4 Tk = vf4_set1(pp->keta) * Vbseff;
-        vm4 m_k = vf4_ge(Tk, vf4_set1(-0.9f));
-        vf4 T0 = vf4_rcp(one + Tk);
-        if (__builtin_expect(!vf4_all(m_k), 0))
-            T0 = vf4_sel(m_k, T0, vf4_div(vf4_set1(17.0f) + vf4_set1(20.0f) * Tk, vf4_set1(0.8f) + Tk));
-        Abulk  = Abulk * T0;
-        Abulk0 = Abulk0 * T0;
-    }
-
-    /* 6. Mobility, EsatL, Vdsat, Vdseff, dvdseff_dvd */
-    vf4 ueff, inv_ueff;
-    {
-        vf4 T0 = Vgsteff + Vth + Vth;
-        vf4 T2 = vf4_set1(pp->ua) + vf4_set1(pp->uc) * Vbseff;
-        vf4 T3 = T0 * vf4_set1(pp->invToxe);
-        vf4 T5;
-        if (!pp->has_ud) {
-            T5 = T3 * (T2 + vf4_set1(pp->ub) * T3);
-        } else if (!pp->is_v6) {
-            vm4 m_t0z = vf4_eq(T0, z0);
-            vf4 T0_safe = vf4_sel(m_t0z, one, T0);
-            vf4 invT3 = vf4_rcp(T0_safe * vf4_set1(pp->invToxe));
-            vf4 T6 = vf4_sel(m_t0z, z0, vf4_set1(pp->ud) * invT3 * invT3 * Vth * Vth);
-            T5 = T3 * (T2 + vf4_set1(pp->ub) * T3) + T6;
-        } else {
-            vf4 T12 = vf4_sqrt(Vth * Vth + vf4_set1(0.0001f));
-            vf4 T10 = vf4_div(vf4_set1(pp->toxe), Vgsteff + two * T12);
-            T5 = T3 * (T2 + vf4_set1(pp->ub) * T3) + vf4_set1(pp->ud) * T10 * T10 * Vth * Vth;
+            vf4 r2_0 = vf4_rcp(one + vf4_set1(pp->prwg) * Vge0) + vf4_set1(pp->prwb) * T9_0;
+            vf4 r2_1 = vf4_rcp(one + vf4_set1(pp->prwg) * Vge1) + vf4_set1(pp->prwb) * T9_1;
+            vf4 c_001 = vf4_set1(0.01f);
+            vf4 sq0  = vf4_sqrt(r2_0 * r2_0 + c_001);
+            vf4 sq1  = vf4_sqrt(r2_1 * r2_1 + c_001);
+            vf4 r3_0 = r2_0 + sq0, r3_1 = r2_1 + sq1;
+            vm4 mn0 = vf4_lt(r2_0, z0), mn1 = vf4_lt(r2_1, z0);
+            if (__builtin_expect(vf4_any(mn0 | mn1), 0)) {
+                if (vf4_any(mn0)) r3_0 = vf4_sel(mn0, vf4_div(c_001, sq0 - r2_0), r3_0);
+                if (vf4_any(mn1)) r3_1 = vf4_sel(mn1, vf4_div(c_001, sq1 - r2_1), r3_1);
+            }
+            vf4_store(t->Rds + o0, vf4_set1(pp->rdswmin) + r3_0 * vf4_set1(pp->rds0_half));
+            vf4_store(t->Rds + o1, vf4_set1(pp->rdswmin) + r3_1 * vf4_set1(pp->rds0_half));
         }
-        vm4 m_den = vf4_ge(T5, vf4_set1(-0.8f));
-        vf4 Denomi = one + T5;
-        if (__builtin_expect(!vf4_all(m_den), 0))
-            Denomi = vf4_sel(m_den, Denomi, vf4_div(vf4_set1(0.6f) + T5, vf4_set1(7.0f) + vf4_set1(10.0f) * T5));
-        ueff     = vf4_div(vf4_set1(pp->u0temp), Denomi);
-        inv_ueff = Denomi * vf4_set1(pp->inv_u0temp);
+
+        /* Pass 2a2: Abulk0 & Abulk in 3x2-vector pairs (emits stp q,q, 0 spills) */
+        for (int b = 0; b < 6; b += 2) {
+            int o0 = (b + 0) * 4, o1 = (b + 1) * 4;
+            vf4 b_leff = vf4_set1(pp->leff);
+            vf4 T1_0 = vf4_set1(0.5f * pp->k1ox_lpeb) * vf4_load(t->invSqrtPhis + o0) + vf4_set1(pp->k2ox_m_k3b);
+            vf4 T1_1 = vf4_set1(0.5f * pp->k1ox_lpeb) * vf4_load(t->invSqrtPhis + o1) + vf4_set1(pp->k2ox_m_k3b);
+            vf4 T9_0 = vf4_sqrt_nonneg(vf4_set1(pp->xj) * vf4_load(t->Xdep + o0));
+            vf4 T9_1 = vf4_sqrt_nonneg(vf4_set1(pp->xj) * vf4_load(t->Xdep + o1));
+            vf4 T5_0 = vf4_div(b_leff, b_leff + two * T9_0);
+            vf4 T5_1 = vf4_div(b_leff, b_leff + two * T9_1);
+
+            vf4 Ab0_0 = one + T1_0 * (vf4_set1(pp->a0) * T5_0 + vf4_set1(pp->b0_ov_wb1));
+            vf4 Ab0_1 = one + T1_1 * (vf4_set1(pp->a0) * T5_1 + vf4_set1(pp->b0_ov_wb1));
+            vf4 Ab_0  = Ab0_0 - T1_0 * vf4_set1(pp->ags_a0) * (T5_0 * T5_0 * T5_0) * vf4_load(t->Vgsteff + o0);
+            vf4 Ab_1  = Ab0_1 - T1_1 * vf4_set1(pp->ags_a0) * (T5_1 * T5_1 * T5_1) * vf4_load(t->Vgsteff + o1);
+
+            vf4 c_01 = vf4_set1(0.1f);
+            vm4 ma0 = vf4_lt(Ab0_0, c_01) | vf4_lt(Ab0_1, c_01);
+            if (__builtin_expect(vf4_any(ma0), 0)) {
+                vm4 m;
+                m = vf4_lt(Ab0_0, c_01); if (vf4_any(m)) Ab0_0 = vf4_sel(m, vf4_div(vf4_set1(0.2f) - Ab0_0, vf4_set1(3.0f) - vf4_set1(20.0f) * Ab0_0), Ab0_0);
+                m = vf4_lt(Ab0_1, c_01); if (vf4_any(m)) Ab0_1 = vf4_sel(m, vf4_div(vf4_set1(0.2f) - Ab0_1, vf4_set1(3.0f) - vf4_set1(20.0f) * Ab0_1), Ab0_1);
+            }
+            vm4 mab = vf4_lt(Ab_0, c_01) | vf4_lt(Ab_1, c_01);
+            if (__builtin_expect(vf4_any(mab), 0)) {
+                vm4 m;
+                m = vf4_lt(Ab_0, c_01); if (vf4_any(m)) Ab_0 = vf4_sel(m, vf4_div(vf4_set1(0.2f) - Ab_0, vf4_set1(3.0f) - vf4_set1(20.0f) * Ab_0), Ab_0);
+                m = vf4_lt(Ab_1, c_01); if (vf4_any(m)) Ab_1 = vf4_sel(m, vf4_div(vf4_set1(0.2f) - Ab_1, vf4_set1(3.0f) - vf4_set1(20.0f) * Ab_1), Ab_1);
+            }
+
+            vf4 Tk0 = vf4_set1(pp->keta) * vf4_load(t->Vbseff + o0);
+            vf4 Tk1 = vf4_set1(pp->keta) * vf4_load(t->Vbseff + o1);
+            vf4 c_m09 = vf4_set1(-0.9f);
+            vm4 mk0 = vf4_ge(Tk0, c_m09), mk1 = vf4_ge(Tk1, c_m09);
+            vf4 T0_0 = vf4_rcp(one + Tk0), T0_1 = vf4_rcp(one + Tk1);
+            if (__builtin_expect(!vf4_all(mk0 & mk1), 0)) {
+                if (!vf4_all(mk0)) T0_0 = vf4_sel(mk0, T0_0, vf4_div(vf4_set1(17.0f) + vf4_set1(20.0f) * Tk0, vf4_set1(0.8f) + Tk0));
+                if (!vf4_all(mk1)) T0_1 = vf4_sel(mk1, T0_1, vf4_div(vf4_set1(17.0f) + vf4_set1(20.0f) * Tk1, vf4_set1(0.8f) + Tk1));
+            }
+            vf4_store(t->Abulk  + o0, Ab_0  * T0_0);
+            vf4_store(t->Abulk  + o1, Ab_1  * T0_1);
+            vf4_store(t->Abulk0 + o0, Ab0_0 * T0_0);
+            vf4_store(t->Abulk0 + o1, Ab0_1 * T0_1);
+        }
+    } else {
+        for (int k = 0; k < nv; k++) {
+            const int off = k * 4;
+            vf4 Vgsteff     = vf4_load(t->Vgsteff + off);
+            vf4 sqrtPhis    = vf4_load(t->sqrtPhis + off);
+            vf4 invSqrtPhis = vf4_load(t->invSqrtPhis + off);
+            vf4 Xdep        = vf4_load(t->Xdep + off);
+            vf4 Vbseff      = vf4_load(t->Vbseff + off);
+
+            vf4 T9_phi = sqrtPhis - vf4_set1(pp->sqrtPhi);
+            vf4 Weff = vf4_set1(pp->weff) - two * (vf4_set1(pp->dwg) * Vgsteff + vf4_set1(pp->dwb) * T9_phi);
+            {
+                vm4 m_w = vf4_lt(Weff, vf4_set1(2.0e-8f));
+                if (__builtin_expect(vf4_any(m_w), 0))
+                    Weff = vf4_sel(m_w, vf4_div(vf4_set1(2.0e-8f) * (vf4_set1(4.0e-8f) - Weff),
+                                                vf4_set1(6.0e-8f) - two * Weff), Weff);
+            }
+            vf4 Rds;
+            {
+                vf4 T2 = vf4_rcp(one + vf4_set1(pp->prwg) * Vgsteff) + vf4_set1(pp->prwb) * T9_phi;
+                vf4 sq_rds = vf4_sqrt(T2 * T2 + vf4_set1(0.01f));
+                vf4 T3 = T2 + sq_rds;
+                vm4 m_neg = vf4_lt(T2, z0);
+                if (__builtin_expect(vf4_any(m_neg), 0))
+                    T3 = vf4_sel(m_neg, vf4_div(vf4_set1(0.01f), sq_rds - T2), T3);
+                Rds = vf4_set1(pp->rdswmin) + T3 * vf4_set1(pp->rds0_half);
+            }
+            vf4 Abulk0, Abulk;
+            {
+                vf4 T1  = half * vf4_set1(pp->k1ox_lpeb) * invSqrtPhis + vf4_set1(pp->k2ox_m_k3b);
+                vf4 T9x = vf4_sqrt_nonneg(vf4_set1(pp->xj) * Xdep);
+                vf4 b_leff = vf4_set1(pp->leff);
+                vf4 T5 = vf4_div(b_leff, b_leff + two * T9x);
+                vf4 T2 = vf4_set1(pp->a0) * T5 + vf4_set1(pp->b0_ov_wb1);
+                Abulk0 = one + T1 * T2;
+                Abulk  = Abulk0 - T1 * vf4_set1(pp->ags_a0) * (T5 * T5 * T5) * Vgsteff;
+
+                vm4 m_a0 = vf4_lt(Abulk0, vf4_set1(0.1f));
+                if (__builtin_expect(vf4_any(m_a0), 0))
+                    Abulk0 = vf4_sel(m_a0, vf4_div(vf4_set1(0.2f) - Abulk0, vf4_set1(3.0f) - vf4_set1(20.0f) * Abulk0), Abulk0);
+                vm4 m_ab = vf4_lt(Abulk, vf4_set1(0.1f));
+                if (__builtin_expect(vf4_any(m_ab), 0))
+                    Abulk = vf4_sel(m_ab, vf4_div(vf4_set1(0.2f) - Abulk, vf4_set1(3.0f) - vf4_set1(20.0f) * Abulk), Abulk);
+
+                vf4 Tk = vf4_set1(pp->keta) * Vbseff;
+                vm4 m_k = vf4_ge(Tk, vf4_set1(-0.9f));
+                vf4 T0 = vf4_rcp(one + Tk);
+                if (__builtin_expect(!vf4_all(m_k), 0))
+                    T0 = vf4_sel(m_k, T0, vf4_div(vf4_set1(17.0f) + vf4_set1(20.0f) * Tk, vf4_set1(0.8f) + Tk));
+                Abulk  = Abulk * T0;
+                Abulk0 = Abulk0 * T0;
+            }
+            vf4_store(t->Weff   + off, Weff);
+            vf4_store(t->Rds    + off, Rds);
+            vf4_store(t->Abulk0 + off, Abulk0);
+            vf4_store(t->Abulk  + off, Abulk);
+        }
     }
 
-    vf4 WVCoxRds = Weff * vf4_set1(pp->vsattemp_coxe) * Rds;
-    vf4 Esat     = vf4_set1(2.0f * pp->vsattemp) * inv_ueff;
-    vf4 EsatL    = Esat * vf4_set1(pp->leff);
+    /* Sub-pass 2b1: Mobility, WVCoxRds, Esat, EsatL, Lambda, invLam (0 spills) */
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 Vgsteff = vf4_load(t->Vgsteff + off);
+        vf4 Vth     = vf4_load(t->Vth + off);
+        vf4 Vbseff  = vf4_load(t->Vbseff + off);
+        vf4 Weff    = vf4_load(t->Weff + off);
+        vf4 Rds     = vf4_load(t->Rds + off);
 
-    vf4 Lambda = vf4_set1(pp->a2), invLam = vf4_set1(pp->inv_a2);
-    if (pp->f_has_a1) {
-        if (pp->a1 > 0.0f) {
-            vf4 T0 = vf4_set1(1.0f - pp->a2);
-            vf4 T1 = T0 - vf4_set1(pp->a1) * Vgsteff - vf4_set1(0.0001f);
-            vf4 T2 = vf4_sqrt(vf4_max(T1 * T1 + vf4_set1(0.0004f) * T0, vf4_set1(B4F_POS_FLOOR)));
+        vf4 ueff, inv_ueff;
+        {
+            vf4 T0 = Vgsteff + Vth + Vth;
+            vf4 T2 = vf4_set1(pp->ua) + vf4_set1(pp->uc) * Vbseff;
+            vf4 T3 = T0 * vf4_set1(pp->invToxe);
+            vf4 T5;
+            if (!pp->has_ud) {
+                T5 = T3 * (T2 + vf4_set1(pp->ub) * T3);
+            } else if (!pp->is_v6) {
+                vm4 m_t0z = vf4_eq(T0, z0);
+                vf4 T0_safe = vf4_sel(m_t0z, one, T0);
+                vf4 invT3 = vf4_rcp(T0_safe * vf4_set1(pp->invToxe));
+                vf4 T6 = vf4_sel(m_t0z, z0, vf4_set1(pp->ud) * invT3 * invT3 * Vth * Vth);
+                T5 = T3 * (T2 + vf4_set1(pp->ub) * T3) + T6;
+            } else {
+                vf4 T12 = vf4_sqrt(Vth * Vth + vf4_set1(0.0001f));
+                vf4 T10 = vf4_div(vf4_set1(pp->toxe), Vgsteff + two * T12);
+                T5 = T3 * (T2 + vf4_set1(pp->ub) * T3) + vf4_set1(pp->ud) * T10 * T10 * Vth * Vth;
+            }
+            vm4 m_den = vf4_ge(T5, vf4_set1(-0.8f));
+            vf4 Denomi = one + T5;
+            if (__builtin_expect(!vf4_all(m_den), 0))
+                Denomi = vf4_sel(m_den, Denomi, vf4_div(vf4_set1(0.6f) + T5, vf4_set1(7.0f) + vf4_set1(10.0f) * T5));
+            ueff     = vf4_div(vf4_set1(pp->u0temp), Denomi);
+            inv_ueff = Denomi * vf4_set1(pp->inv_u0temp);
+        }
+
+        vf4 WVCoxRds = Weff * vf4_set1(pp->vsattemp_coxe) * Rds;
+        vf4 Esat     = vf4_set1(2.0f * pp->vsattemp) * inv_ueff;
+        vf4 EsatL    = Esat * vf4_set1(pp->leff);
+
+        vf4 Lambda = vf4_set1(pp->a2), invLam = vf4_set1(pp->inv_a2);
+        if (pp->f_has_a1) {
+            if (pp->a1 > 0.0f) {
+                vf4 T0 = vf4_set1(1.0f - pp->a2);
+                vf4 T1 = T0 - vf4_set1(pp->a1) * Vgsteff - vf4_set1(0.0001f);
+                vf4 T2 = vf4_sqrt(vf4_max(T1 * T1 + vf4_set1(0.0004f) * T0, pfloor));
+                vm4 m_ge = vf4_ge(T1, z0);
+                vf4 s12 = T1 + T2;
+                if (!vf4_all(m_ge))
+                    s12 = vf4_sel(m_ge, s12, vf4_div(vf4_set1(0.0004f) * T0, T2 - T1));
+                Lambda = one - half * s12;
+            } else {
+                vf4 b_a2 = vf4_set1(pp->a2);
+                vf4 T1 = b_a2 + vf4_set1(pp->a1) * Vgsteff - vf4_set1(0.0001f);
+                vf4 T2 = vf4_sqrt(vf4_max(T1 * T1 + vf4_set1(0.0004f) * b_a2, pfloor));
+                vm4 m_ge = vf4_ge(T1, z0);
+                vf4 s12 = T1 + T2;
+                if (!vf4_all(m_ge))
+                    s12 = vf4_sel(m_ge, s12, vf4_div(vf4_set1(0.0004f) * b_a2, T2 - T1));
+                Lambda = half * s12;
+            }
+            invLam = vf4_rcp(Lambda);
+        }
+
+        vf4_store(t->ueff     + off, ueff);
+        vf4_store(t->WVCoxRds + off, WVCoxRds);
+        vf4_store(t->Esat     + off, Esat);
+        vf4_store(t->EsatL    + off, EsatL);
+        vf4_store(t->invLam   + off, invLam);
+        vf4_store(t->V_pri    + off, Lambda);    /* temp slot for 2b2 */
+        if (pp->f_lambda)
+            vf4_store(t->Vbs  + off, inv_ueff);  /* temp slot for 2b2 */
+    }
+
+    /* Sub-pass 2b2: Vdsat, Vdseff, dvdseff_dvd, diffVds, f_lambda EsatL update (0 spills) */
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 Vgsteff  = vf4_load(t->Vgsteff + off);
+        vf4 Rds      = vf4_load(t->Rds + off);
+        vf4 Abulk    = vf4_load(t->Abulk + off);
+        vf4 Vds      = vf4_load(t->Vds + off);
+        vf4 WVCoxRds = vf4_load(t->WVCoxRds + off);
+        vf4 EsatL    = vf4_load(t->EsatL + off);
+        vf4 invLam   = vf4_load(t->invLam + off);
+        vf4 Lambda   = vf4_load(t->V_pri + off);
+        vf4 Vgst2Vtm = Vgsteff + vf4_set1(2.0f * pp->vtm);
+
+        vf4 Vdsat;
+        {
+            vm4 m_simple = vf4_eq(Rds, z0) & vf4_eq(Lambda, one);
+            if (vf4_all(m_simple)) {
+                Vdsat = vf4_div(EsatL * Vgst2Vtm, Abulk * EsatL + Vgst2Vtm);
+            } else {
+                vf4 T9 = Abulk * WVCoxRds;
+                vf4 T6 = Vgst2Vtm * WVCoxRds;
+                vf4 T0 = two * Abulk * (T9 - one + invLam);
+                vf4 T1 = Vgst2Vtm * (two * invLam - one) + Abulk * EsatL + vf4_set1(3.0f) * Vgst2Vtm * T9;
+                vf4 T2 = Vgst2Vtm * (EsatL + two * T6);
+                vf4 T3 = vf4_sqrt(vf4_max(T1 * T1 - two * T0 * T2, pfloor));
+                Vdsat = vf4_div(two * T2, T1 + T3);
+                if (vf4_any(m_simple))
+                    Vdsat = vf4_sel(m_simple, vf4_div(EsatL * Vgst2Vtm, Abulk * EsatL + Vgst2Vtm), Vdsat);
+            }
+        }
+
+        vf4 Vdseff, dvdseff_dvd;
+        {
+            vf4 b_delta = vf4_set1(pp->delta);
+            vf4 T1 = Vdsat - Vds - b_delta;
+            vf4 T2, invT2;
+            vf4_sqrt_rsqrt_pos(vf4_max(T1 * T1 + vf4_set1(4.0f) * b_delta * Vdsat, pfloor), &T2, &invT2);
             vm4 m_ge = vf4_ge(T1, z0);
-            vf4 s12 = T1 + T2;
-            if (!vf4_all(m_ge))
-                s12 = vf4_sel(m_ge, s12, vf4_div(vf4_set1(0.0004f) * T0, T2 - T1));
-            Lambda = one - half * s12;
-        } else {
-            vf4 b_a2 = vf4_set1(pp->a2);
-            vf4 T1 = b_a2 + vf4_set1(pp->a1) * Vgsteff - vf4_set1(0.0001f);
-            vf4 T2 = vf4_sqrt(vf4_max(T1 * T1 + vf4_set1(0.0004f) * b_a2, vf4_set1(B4F_POS_FLOOR)));
-            vm4 m_ge = vf4_ge(T1, z0);
-            vf4 s12 = T1 + T2;
-            if (!vf4_all(m_ge))
-                s12 = vf4_sel(m_ge, s12, vf4_div(vf4_set1(0.0004f) * b_a2, T2 - T1));
-            Lambda = half * s12;
+            Vdseff      = Vdsat - half * (T1 + T2);
+            dvdseff_dvd = half * (one + T1 * invT2);
+            if (!vf4_all(m_ge)) {
+                vf4 inv_diff = vf4_rcp(T2 - T1);
+                vf4 T4 = (two * b_delta) * inv_diff;
+                Vdseff      = vf4_sel(m_ge, Vdseff, Vdsat * (one - T4));
+                dvdseff_dvd = vf4_sel(m_ge, dvdseff_dvd, Vdsat * T4 * invT2);
+            }
+            Vdseff = vf4_min(vf4_sel(vf4_eq(Vds, z0), z0, Vdseff), Vds);
         }
-        invLam = vf4_rcp(Lambda);
-    }
+        vf4 diffVds = Vds - Vdseff;
 
-    vf4 Vgst2Vtm    = Vgsteff + vf4_set1(2.0f * pp->vtm);
-    vf4 invVgst2Vtm = vf4_rcp(Vgst2Vtm);
-
-    vf4 Vdsat;
-    {
-        vm4 m_simple = vf4_eq(Rds, z0) & vf4_eq(Lambda, one);
-        if (vf4_all(m_simple)) {
-            Vdsat = vf4_div(EsatL * Vgst2Vtm, Abulk * EsatL + Vgst2Vtm);
-        } else {
-            vf4 T9 = Abulk * WVCoxRds;
-            vf4 T6 = Vgst2Vtm * WVCoxRds;
-            vf4 T0 = two * Abulk * (T9 - one + invLam);
-            vf4 T1 = Vgst2Vtm * (two * invLam - one) + Abulk * EsatL + vf4_set1(3.0f) * Vgst2Vtm * T9;
-            vf4 T2 = Vgst2Vtm * (EsatL + two * T6);
-            vf4 T3 = vf4_sqrt(vf4_max(T1 * T1 - two * T0 * T2, vf4_set1(B4F_POS_FLOOR)));
-            /* Rationalized Vdsat = 2*T2 / (T1 + T3) avoids T1 - T3 cancellation in fp32! */
-            Vdsat = vf4_div(two * T2, T1 + T3);
-            if (vf4_any(m_simple))
-                Vdsat = vf4_sel(m_simple, vf4_div(EsatL * Vgst2Vtm, Abulk * EsatL + Vgst2Vtm), Vdsat);
+        if (pp->f_lambda) {
+            vf4 Esat = vf4_load(t->Esat + off);
+            vf4 T2   = vf4_set1(pp->lambda * pp->invLeff) * vf4_load(t->Vbs + off);
+            vf4 T6   = one + vf4_div(diffVds, Esat * vf4_set1(pp->litl));
+            vf4 T8   = one - vf4_div(two, T6 * T6 + one);
+            vf4 T10  = one + T2 * T8;
+            EsatL = EsatL * T10;
+            vf4_store(t->EsatL + off, EsatL);
+            if (pp->is_v6)
+                vf4_store(t->Esat + off, EsatL * vf4_set1(pp->invLeff));
         }
+
+        vf4_store(t->Vdsat       + off, Vdsat);
+        vf4_store(t->Vdseff      + off, Vdseff);
+        vf4_store(t->dvdseff_dvd + off, dvdseff_dvd);
+        vf4_store(t->diffVds     + off, diffVds);
     }
+}
 
-    vf4 Vdseff, dvdseff_dvd;
-    {
-        vf4 b_delta = vf4_set1(pp->delta);
-        vf4 T1 = Vdsat - Vds - b_delta;
-        vf4 T2, invT2;
-        vf4_sqrt_rsqrt_pos(vf4_max(T1 * T1 + vf4_set1(4.0f) * b_delta * Vdsat, vf4_set1(B4F_POS_FLOOR)), &T2, &invT2);
-        vm4 m_ge = vf4_ge(T1, z0);
-        Vdseff      = Vdsat - half * (T1 + T2);
-        dvdseff_dvd = half * (one + T1 * invT2);
-        if (!vf4_all(m_ge)) {
-            vf4 inv_diff = vf4_rcp(T2 - T1);
-            vf4 T4 = (two * b_delta) * inv_diff;
-            Vdseff      = vf4_sel(m_ge, Vdseff, Vdsat * (one - T4));
-            dvdseff_dvd = vf4_sel(m_ge, dvdseff_dvd, Vdsat * T4 * invT2);
-        }
-        Vdseff = vf4_min(vf4_sel(vf4_eq(Vds, z0), z0, Vdseff), Vds);
-    }
-    vf4 diffVds = Vds - Vdseff;
-
-    if (pp->f_lambda) {
-        vf4 T2  = vf4_set1(pp->lambda * pp->invLeff) * inv_ueff;
-        vf4 T6  = one + vf4_div(diffVds, Esat * vf4_set1(pp->litl));
-        vf4 T8  = one - vf4_div(two, T6 * T6 + one);
-        vf4 T10 = one + T2 * T8;
-        EsatL = EsatL * T10;
-        if (pp->is_v6)
-            Esat = EsatL * vf4_set1(pp->invLeff);
-    }
-
-    /* 7. Vasat, Idl, CLM, DIBL, DITS, Isub, SCBE, cdrain, Fsevl */
-    vf4 invEsatL = vf4_rcp(EsatL);
-    vf4 Vasat;
-    {
-        vf4 tmp4 = one - half * Abulk * Vdsat * invVgst2Vtm;
-        vf4 T0   = EsatL + Vdsat + two * WVCoxRds * Vgsteff * tmp4;
-        vf4 T1   = two * invLam - one + WVCoxRds * Abulk;
-        Vasat    = vf4_div(T0, T1);
-    }
-
-    vf4 CoxeffWovL, Idl;
-    {
-        vf4 T0     = (Vgsteff + vf4_set1(pp->vtfbphi2)) * vf4_set1(pp->inv_2e8_toxp);
-        vf4 tmp3   = vf4_exp(vf4_set1(pp->bdos0p7) * vf4_log_pos(T0));
-        vf4 Tcen   = vf4_div(vf4_set1(pp->ados1p9), one + tmp3);
-        vf4 b_coxp = vf4_set1(pp->coxp);
-        vf4 Coxeff = vf4_div(epssi * b_coxp, epssi + b_coxp * Tcen);
-        CoxeffWovL = Coxeff * Weff * vf4_set1(pp->invLeff);
-        vf4 beta   = ueff * CoxeffWovL;
-        vf4 fgche1 = Vgsteff * (one - half * Vdseff * Abulk * invVgst2Vtm);
-        vf4 fgche2 = one + Vdseff * invEsatL;
-        vf4 gche   = vf4_div(beta * fgche1, fgche2);
-        Idl        = vf4_div(gche, one + gche * Rds);
-    }
-
-    vf4 FP = pp->f_fprout
-        ? vf4_rcp(one + vf4_set1(pp->fprout_sqrtLeff) * invVgst2Vtm)
-        : one;
-
-    vf4 PvagTerm = one;
-    if (pp->f_pvag) {
-        vf4 T9 = vf4_set1(pp->pvag) * invEsatL * Vgsteff;
-        vm4 m_gt = vf4_gt(T9, vf4_set1(-0.9f));
-        PvagTerm = one + T9;
-        if (__builtin_expect(!vf4_all(m_gt), 0))
-            PvagTerm = vf4_sel(m_gt, PvagTerm, vf4_div(vf4_set1(0.8f) + T9, vf4_set1(17.0f) + vf4_set1(20.0f) * T9));
-    }
-
-    vf4 Cclm = max_exp, VACLM = max_exp;
-    if (pp->f_pclm) {
-        vm4 m_clm = vf4_gt(diffVds, vf4_set1(1.0e-10f));
-        if (vf4_any(m_clm)) {
-            vf4 T0      = one + Rds * Idl;
-            vf4 invEsat = (pp->f_lambda && !pp->is_v6) ? vf4_rcp(Esat) : (vf4_set1(pp->leff) * invEsatL);
-            vf4 T1      = vf4_set1(pp->leff) + Vdsat * invEsat;
-            vf4 cc      = FP * PvagTerm * T0 * T1 * vf4_set1(pp->inv_pclm_litl);
-            Cclm        = vf4_sel(m_clm, cc, max_exp);
-            VACLM       = vf4_sel(m_clm, cc * diffVds, max_exp);
-        }
-    }
-
-    vf4 Idsa = Idl;
-    if (pp->f_thetaRout) {
-        vf4 T8 = Abulk * Vdsat;
-        /* Cancellation-free Vgst2Vtm - Vgst2Vtm*T8/(Vgst2Vtm + T8) == Vgst2Vtm^2 / (Vgst2Vtm + T8) */
-        vf4 va = vf4_div(Vgst2Vtm * Vgst2Vtm, Vgst2Vtm + T8) * vf4_set1(pp->inv_thetaRout);
-        if (pp->f_pdiblb) {
-            vf4 T7 = vf4_set1(pp->pdiblb) * Vbseff;
-            vm4 m_ge = vf4_ge(T7, vf4_set1(-0.9f));
-            vf4 T3 = vf4_rcp(one + T7);
-            if (__builtin_expect(!vf4_all(m_ge), 0))
-                T3 = vf4_sel(m_ge, T3, vf4_div(vf4_set1(17.0f) + vf4_set1(20.0f) * T7, vf4_set1(0.8f) + T7));
-            va = va * T3;
-        }
-        if (pp->f_pvag)
-            va = va * PvagTerm;
-        Idsa = Idl * (one + vf4_div(diffVds, va));
-    }
-
-    vf4 Va = Vasat + VACLM;
-
-    if (pp->f_pdits) {
-        vf4 T1 = one;
-        if (pp->f_pditsd) {
-            vf4 T0 = vf4_set1(pp->pditsd) * Vds;
-            vm4 m_le = vf4_le(T0, exp_th);
-            T1 = max_exp;
-            if (vf4_any(m_le))
-                T1 = vf4_sel(m_le, vf4_exp_clamped(T0, -80.0f, B4F_EXP_THRESHOLD), max_exp);
-        }
-        vf4 VADITS = (one + vf4_set1(pp->pditsl_term) * T1) * vf4_set1(pp->inv_pdits) * FP;
-        Idsa = Idsa * (one + vf4_div(diffVds, VADITS));
-    }
-
-    /* Add CLM using cancellation-free log1p(VACLM / Vasat) */
-    Idsa = Idsa * (one + vf4_div(vf4_log1p_pos(vf4_div(VACLM, Vasat)), Cclm));
-
-    vf4 Isub = z0;
-    if (pp->f_isub) {
-        vf4 thr = vf4_set1(pp->beta0 * (1.0f / B4F_EXP_THRESHOLD));
-        vm4 m_exp = vf4_gt(diffVds, thr);
-        vf4 T1 = vf4_set1(pp->alpha_ov_leff * B4F_MIN_EXP) * diffVds;
-        if (vf4_any(m_exp)) {
-            vf4 diff_safe = vf4_max(diffVds, vf4_set1(B4F_POS_FLOOR));
-            vf4 T0 = vf4_div(vf4_set1(-pp->beta0), diff_safe);
-            T1 = vf4_sel(m_exp, vf4_set1(pp->alpha_ov_leff) * diff_safe *
-                                vf4_exp_clamped(T0, -B4F_EXP_THRESHOLD, 0.0f), T1);
-        }
-        Isub = T1 * Idsa * Vdseff;
-    }
-
-    vf4 Ids = Idsa;
-    if (pp->f_pscbe) {
-        vf4 scbe_hi = vf4_set1(B4F_MAX_EXP * pp->leff * pp->inv_pscbe2);
-        vf4 thr = vf4_set1(pp->pscbe1_litl * (1.0f / B4F_EXP_THRESHOLD));
-        vm4 m_act = vf4_gt(diffVds, thr);
-        vf4 VASCBE = scbe_hi;
-        if (vf4_any(m_act)) {
-            vf4 T0 = vf4_div(vf4_set1(pp->pscbe1_litl), vf4_max(diffVds, vf4_set1(B4F_POS_FLOOR)));
-            VASCBE = vf4_sel(m_act, vf4_set1(pp->leff * pp->inv_pscbe2) *
-                                    vf4_exp_clamped(T0, -80.0f, B4F_EXP_THRESHOLD), VASCBE);
-        }
-        Ids = Idsa * (one + vf4_div(diffVds, VASCBE));
-    }
-    vf4 cdrain = Ids * Vdseff;
-
-    if (pp->f_vtl) {
-        vf4 invVgsteff = vf4_rcp(vf4_max(Vgsteff, vf4_set1(1.0e-33f)));
-        vf4 vs = vf4_div(cdrain * vf4_set1(pp->invLeff), CoxeffWovL) * invVgsteff;
-        vf4 T1 = vf4_min(vs * vf4_set1(pp->inv_vtl_tfactor), vf4_set1(1.0e5f));
-        vm4 m_act = vf4_gt(T1, z0);
-        if (vf4_any(m_act)) {
-            vf4 t2_vtl = T1 * T1;
-            vf4 t6_vtl = t2_vtl * t2_vtl * t2_vtl;
-            vf4 Fsevl  = vf4_exp(vf4_set1(-1.0f / 6.0f) * vf4_log1p_pos(t6_vtl));
-            cdrain = vf4_sel(m_act, cdrain * Fsevl, cdrain);
-        }
-    }
-
-    /* 8. GIDL / GISL currents only */
-    vf4 Igidl = z0;
+/* Cold GIDL/GISL helper (separate from stage3 hot drain-current path -> 0 Q-spills) */
+static __attribute__((noinline, noclone)) void
+b4f24_stage3_gidl_gisl(
+    const BSIM4Arm64PParamF32 * restrict pp,
+    BSIM4F32Soa24 * restrict t,
+    int nv)
+{
+    const vf4 z0     = vf4_set1(0.0f);
+    const vf4 pfloor = vf4_set1(B4F_POS_FLOOR);
     if (pp->f_gidl_en) {
-        vf4 Vgs_gidl = pp->f_ngate_valid
-            ? vf4_sel(m_fwd, Vgs_eff, vf4_poly_depletion_val(pp->vfb_plus_phi, pp->invPolyT1, vgs))
-            : vgs;
-        vf4 T1 = (vds - Vgs_gidl - vf4_set1(pp->egidl)) * vf4_set1(pp->inv_3toxe);
-        vm4 m_act = vf4_gt(T1, z0) & vf4_le(vbd, z0);
-        if (vf4_any(m_act)) {
-            vf4 T1s = vf4_max(T1, vf4_set1(B4F_POS_FLOOR));
-            vf4 T2  = vf4_div(vf4_set1(pp->bgidl), T1s);
-            vm4 m_e = m_act & vf4_lt(T2, vf4_set1(85.0f));
-            vf4 ig  = z0;
-            if (vf4_any(m_e))
-                ig = vf4_sel(m_e, vf4_set1(pp->agidl_weffCJ) * T1s *
-                                  vf4_exp_clamped(-T2, -85.0f, 0.0f), z0);
-            vf4 T5 = -vbd * vbd * vbd;
-            Igidl = vf4_sel(m_act, vf4_div(ig * T5, vf4_set1(pp->cgidl) + T5), z0);
+        for (int k = 0; k < nv; k++) {
+            const int off = k * 4;
+            vf4 vgs = vf4_load(t->vgs + off);
+            vf4 Vgs_gidl = pp->f_ngate_valid
+                ? vf4_sel(vld1q_u32(t->m_fwd + off), vf4_load(t->Vgs_eff + off),
+                          vf4_poly_depletion_val(pp->vfb_plus_phi, pp->invPolyT1, vgs))
+                : vgs;
+            vf4 vds = vf4_load(t->vds + off);
+            vf4 vbd = vf4_load(t->vbd + off);
+            vf4 T1 = (vds - Vgs_gidl - vf4_set1(pp->egidl)) * vf4_set1(pp->inv_3toxe);
+            vm4 m_act = vf4_gt(T1, z0) & vf4_le(vbd, z0);
+            vf4 Igidl = z0;
+            if (vf4_any(m_act)) {
+                vf4 T1s = vf4_max(T1, pfloor);
+                vf4 T2  = vf4_div(vf4_set1(pp->bgidl), T1s);
+                vm4 m_e = m_act & vf4_lt(T2, vf4_set1(85.0f));
+                vf4 ig  = z0;
+                if (vf4_any(m_e))
+                    ig = vf4_sel(m_e, vf4_set1(pp->agidl_weffCJ) * T1s *
+                                      vf4_exp_clamped(-T2, -85.0f, 0.0f), z0);
+                vf4 T5 = -vbd * vbd * vbd;
+                Igidl = vf4_sel(m_act, vf4_div(ig * T5, vf4_set1(pp->cgidl) + T5), z0);
+            }
+            if (pp->f_nf_ne1) Igidl = Igidl * vf4_set1(pp->nf);
+            vf4_store(t->Igidl + off, Igidl);
         }
     }
-
-    vf4 Igisl = z0;
     if (pp->f_gisl_en) {
-        vf4 Vgd_gisl = pp->f_ngate_valid
-            ? vf4_sel(m_fwd, vf4_poly_depletion_val(pp->vfb_plus_phi, pp->invPolyT1, vgd), Vgs_eff)
-            : vgd;
-        vf4 T1 = (-vds - Vgd_gisl - vf4_set1(pp->egisl)) * vf4_set1(pp->inv_3toxe);
-        vm4 m_act = vf4_gt(T1, z0) & vf4_le(vbs, z0);
-        if (vf4_any(m_act)) {
-            vf4 T1s = vf4_max(T1, vf4_set1(B4F_POS_FLOOR));
-            vf4 T2  = vf4_div(vf4_set1(pp->bgisl), T1s);
-            vm4 m_e = m_act & vf4_lt(T2, vf4_set1(85.0f));
-            vf4 ig  = z0;
-            if (vf4_any(m_e))
-                ig = vf4_sel(m_e, vf4_set1(pp->agisl_weffCJ) * T1s *
-                                  vf4_exp_clamped(-T2, -85.0f, 0.0f), z0);
-            vf4 T5 = -vbs * vbs * vbs;
-            Igisl = vf4_sel(m_act, vf4_div(ig * T5, vf4_set1(pp->cgisl) + T5), z0);
+        for (int k = 0; k < nv; k++) {
+            const int off = k * 4;
+            vf4 vgd = vf4_load(t->vgd + off);
+            vf4 Vgd_gisl = pp->f_ngate_valid
+                ? vf4_sel(vld1q_u32(t->m_fwd + off),
+                          vf4_poly_depletion_val(pp->vfb_plus_phi, pp->invPolyT1, vgd),
+                          vf4_load(t->Vgs_eff + off))
+                : vgd;
+            vf4 vds = vf4_load(t->vds + off);
+            vf4 vbs = vf4_load(t->vbs + off);
+            vf4 T1 = (-vds - Vgd_gisl - vf4_set1(pp->egisl)) * vf4_set1(pp->inv_3toxe);
+            vm4 m_act = vf4_gt(T1, z0) & vf4_le(vbs, z0);
+            vf4 Igisl = z0;
+            if (vf4_any(m_act)) {
+                vf4 T1s = vf4_max(T1, pfloor);
+                vf4 T2  = vf4_div(vf4_set1(pp->bgisl), T1s);
+                vm4 m_e = m_act & vf4_lt(T2, vf4_set1(85.0f));
+                vf4 ig  = z0;
+                if (vf4_any(m_e))
+                    ig = vf4_sel(m_e, vf4_set1(pp->agisl_weffCJ) * T1s *
+                                      vf4_exp_clamped(-T2, -85.0f, 0.0f), z0);
+                vf4 T5 = -vbs * vbs * vbs;
+                Igisl = vf4_sel(m_act, vf4_div(ig * T5, vf4_set1(pp->cgisl) + T5), z0);
+            }
+            if (pp->f_nf_ne1) Igisl = Igisl * vf4_set1(pp->nf);
+            vf4_store(t->Igisl + off, Igisl);
         }
     }
+}
 
-    if (pp->f_nf_ne1) {
-        vf4 b_nf = vf4_set1(pp->nf);
-        cdrain = cdrain * b_nf;
-        if (pp->f_isub)    Isub  = Isub  * b_nf;
-        if (pp->f_gidl_en) Igidl = Igidl * b_nf;
-        if (pp->f_gisl_en) Igisl = Igisl * b_nf;
+/* Stage 3: Vasat, Idl, CLM, DIBL, DITS, Isub, SCBE, cdrain, Fsevl, GIDL/GISL
+ * Reuses dead Stage-1 slot t->Vbs for CoxeffWovL (zero local stack arrays, 0 Q-spills). */
+static __attribute__((noinline, noclone)) void
+b4f24_stage3_drain_gidl(
+    const BSIM4Arm64PParamF32 * restrict pp,
+    BSIM4F32Soa24 * restrict t,
+    int nv)
+{
+    const vf4 z0      = vf4_set1(0.0f);
+    const vf4 one     = vf4_set1(1.0f);
+    const vf4 half    = vf4_set1(0.5f);
+    const vf4 two     = vf4_set1(2.0f);
+    const vf4 max_exp = vf4_set1(B4F_MAX_EXP);
+    const vf4 exp_th  = vf4_set1(B4F_EXP_THRESHOLD);
+    const vf4 epssi   = vf4_set1(B4F_EPSSI);
+    const vf4 pfloor  = vf4_set1(B4F_POS_FLOOR);
+
+    /* Sub-pass 3a1: Vasat, CoxeffWovL, Idl (stores Vasat->Va, Idl->Ids, CoxeffWovL->Vbs) */
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 Vgsteff  = vf4_load(t->Vgsteff + off);
+        vf4 Weff     = vf4_load(t->Weff + off);
+        vf4 Rds      = vf4_load(t->Rds + off);
+        vf4 Abulk    = vf4_load(t->Abulk + off);
+        vf4 ueff     = vf4_load(t->ueff + off);
+        vf4 WVCoxRds = vf4_load(t->WVCoxRds + off);
+        vf4 EsatL    = vf4_load(t->EsatL + off);
+        vf4 invLam   = vf4_load(t->invLam + off);
+        vf4 Vdsat    = vf4_load(t->Vdsat + off);
+        vf4 Vdseff   = vf4_load(t->Vdseff + off);
+
+        vf4 invVgst2Vtm = vf4_rcp(Vgsteff + vf4_set1(2.0f * pp->vtm));
+        vf4 invEsatL    = vf4_rcp(EsatL);
+
+        vf4 Vasat;
+        {
+            vf4 tmp4 = one - half * Abulk * Vdsat * invVgst2Vtm;
+            vf4 T0   = EsatL + Vdsat + two * WVCoxRds * Vgsteff * tmp4;
+            vf4 T1   = two * invLam - one + WVCoxRds * Abulk;
+            Vasat    = vf4_div(T0, T1);
+        }
+
+        vf4 CoxeffWovL, Idl;
+        {
+            vf4 T0     = (Vgsteff + vf4_set1(pp->vtfbphi2)) * vf4_set1(pp->inv_2e8_toxp);
+            vf4 tmp3   = vf4_exp(vf4_set1(pp->bdos0p7) * vf4_log_pos(T0));
+            vf4 Tcen   = vf4_div(vf4_set1(pp->ados1p9), one + tmp3);
+            vf4 b_coxp = vf4_set1(pp->coxp);
+            vf4 Coxeff = vf4_div(epssi * b_coxp, epssi + b_coxp * Tcen);
+            CoxeffWovL = Coxeff * Weff * vf4_set1(pp->invLeff);
+            vf4 beta   = ueff * CoxeffWovL;
+            vf4 fgche1 = Vgsteff * (one - half * Vdseff * Abulk * invVgst2Vtm);
+            vf4 fgche2 = one + Vdseff * invEsatL;
+            vf4 gche   = vf4_div(beta * fgche1, fgche2);
+            Idl        = vf4_div(gche, one + gche * Rds);
+        }
+        vf4_store(t->Va  + off, Vasat);
+        vf4_store(t->Ids + off, Idl);
+        if (pp->f_vtl)
+            vf4_store(t->Vbs + off, CoxeffWovL);
     }
 
-    /* 9. Intrinsic C-V Charges ONLY (capMod == 2, fp32-rationalized) */
-    vf4 VgsteffCV;
-    {
+    /* Sub-pass 3a2: FP, Pvag, CLM, DIBL, DITS, Va, Idsa */
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 Vgsteff  = vf4_load(t->Vgsteff + off);
+        vf4 Vbseff   = vf4_load(t->Vbseff + off);
+        vf4 Vds      = vf4_load(t->Vds + off);
+        vf4 Rds      = vf4_load(t->Rds + off);
+        vf4 Abulk    = vf4_load(t->Abulk + off);
+        vf4 EsatL    = vf4_load(t->EsatL + off);
+        vf4 Vdsat    = vf4_load(t->Vdsat + off);
+        vf4 diffVds  = vf4_load(t->diffVds + off);
+        vf4 Vasat    = vf4_load(t->Va + off);
+        vf4 Idl      = vf4_load(t->Ids + off);
+
+        vf4 Vgst2Vtm    = Vgsteff + vf4_set1(2.0f * pp->vtm);
+        vf4 invVgst2Vtm = vf4_rcp(Vgst2Vtm);
+        vf4 invEsatL    = vf4_rcp(EsatL);
+
+        vf4 FP = pp->f_fprout
+            ? vf4_rcp(one + vf4_set1(pp->fprout_sqrtLeff) * invVgst2Vtm)
+            : one;
+
+        vf4 PvagTerm = one;
+        if (pp->f_pvag) {
+            vf4 T9 = vf4_set1(pp->pvag) * invEsatL * Vgsteff;
+            vm4 m_gt = vf4_gt(T9, vf4_set1(-0.9f));
+            PvagTerm = one + T9;
+            if (__builtin_expect(!vf4_all(m_gt), 0))
+                PvagTerm = vf4_sel(m_gt, PvagTerm, vf4_div(vf4_set1(0.8f) + T9, vf4_set1(17.0f) + vf4_set1(20.0f) * T9));
+        }
+
+        vf4 Cclm = max_exp, VACLM = max_exp;
+        if (pp->f_pclm) {
+            vm4 m_clm = vf4_gt(diffVds, vf4_set1(1.0e-10f));
+            if (vf4_any(m_clm)) {
+                vf4 T0      = one + Rds * Idl;
+                vf4 invEsat = (pp->f_lambda && !pp->is_v6)
+                    ? vf4_rcp(vf4_load(t->Esat + off))
+                    : (vf4_set1(pp->leff) * invEsatL);
+                vf4 T1      = vf4_set1(pp->leff) + Vdsat * invEsat;
+                vf4 cc      = FP * PvagTerm * T0 * T1 * vf4_set1(pp->inv_pclm_litl);
+                Cclm        = vf4_sel(m_clm, cc, max_exp);
+                VACLM       = vf4_sel(m_clm, cc * diffVds, max_exp);
+            }
+        }
+
+        vf4 Idsa = Idl;
+        if (pp->f_thetaRout) {
+            vf4 T8 = Abulk * Vdsat;
+            vf4 va = vf4_div(Vgst2Vtm * Vgst2Vtm, Vgst2Vtm + T8) * vf4_set1(pp->inv_thetaRout);
+            if (pp->f_pdiblb) {
+                vf4 T7 = vf4_set1(pp->pdiblb) * Vbseff;
+                vm4 m_ge = vf4_ge(T7, vf4_set1(-0.9f));
+                vf4 T3 = vf4_rcp(one + T7);
+                if (__builtin_expect(!vf4_all(m_ge), 0))
+                    T3 = vf4_sel(m_ge, T3, vf4_div(vf4_set1(17.0f) + vf4_set1(20.0f) * T7, vf4_set1(0.8f) + T7));
+                va = va * T3;
+            }
+            if (pp->f_pvag)
+                va = va * PvagTerm;
+            Idsa = Idl * (one + vf4_div(diffVds, va));
+        }
+
+        vf4 Va = Vasat + VACLM;
+
+        if (pp->f_pdits) {
+            vf4 T1 = one;
+            if (pp->f_pditsd) {
+                vf4 T0 = vf4_set1(pp->pditsd) * Vds;
+                vm4 m_le = vf4_le(T0, exp_th);
+                T1 = max_exp;
+                if (vf4_any(m_le))
+                    T1 = vf4_sel(m_le, vf4_exp_clamped(T0, -80.0f, B4F_EXP_THRESHOLD), max_exp);
+            }
+            vf4 VADITS = (one + vf4_set1(pp->pditsl_term) * T1) * vf4_set1(pp->inv_pdits) * FP;
+            Idsa = Idsa * (one + vf4_div(diffVds, VADITS));
+        }
+
+        Idsa = Idsa * (one + vf4_div(vf4_log1p_pos(vf4_div(VACLM, Vasat)), Cclm));
+
+        vf4_store(t->Va  + off, Va);
+        vf4_store(t->Ids + off, Idsa);
+    }
+
+    /* Sub-pass 3b: Isub, SCBE, cdrain, Fsevl, nf-scaling */
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 Idsa    = vf4_load(t->Ids + off);
+        vf4 Vdseff  = vf4_load(t->Vdseff + off);
+        vf4 diffVds = vf4_load(t->diffVds + off);
+
+        vf4 Isub = z0;
+        if (pp->f_isub) {
+            vf4 thr = vf4_set1(pp->beta0 * (1.0f / B4F_EXP_THRESHOLD));
+            vm4 m_exp = vf4_gt(diffVds, thr);
+            vf4 T1 = vf4_set1(pp->alpha_ov_leff * B4F_MIN_EXP) * diffVds;
+            if (vf4_any(m_exp)) {
+                vf4 diff_safe = vf4_max(diffVds, pfloor);
+                vf4 T0 = vf4_div(vf4_set1(-pp->beta0), diff_safe);
+                T1 = vf4_sel(m_exp, vf4_set1(pp->alpha_ov_leff) * diff_safe *
+                                    vf4_exp_clamped(T0, -B4F_EXP_THRESHOLD, 0.0f), T1);
+            }
+            Isub = T1 * Idsa * Vdseff;
+        }
+
+        vf4 Ids = Idsa;
+        if (pp->f_pscbe) {
+            vf4 scbe_hi = vf4_set1(B4F_MAX_EXP * pp->leff * pp->inv_pscbe2);
+            vf4 thr = vf4_set1(pp->pscbe1_litl * (1.0f / B4F_EXP_THRESHOLD));
+            vm4 m_act = vf4_gt(diffVds, thr);
+            vf4 VASCBE = scbe_hi;
+            if (vf4_any(m_act)) {
+                vf4 T0 = vf4_div(vf4_set1(pp->pscbe1_litl), vf4_max(diffVds, pfloor));
+                VASCBE = vf4_sel(m_act, vf4_set1(pp->leff * pp->inv_pscbe2) *
+                                        vf4_exp_clamped(T0, -80.0f, B4F_EXP_THRESHOLD), VASCBE);
+            }
+            Ids = Idsa * (one + vf4_div(diffVds, VASCBE));
+        }
+        vf4 cdrain = Ids * Vdseff;
+
+        if (pp->f_vtl) {
+            vf4 Vgsteff    = vf4_load(t->Vgsteff + off);
+            vf4 CoxeffWovL = vf4_load(t->Vbs + off);
+            vf4 invVgsteff = vf4_rcp(vf4_max(Vgsteff, vf4_set1(1.0e-33f)));
+            vf4 vs = vf4_div(cdrain * vf4_set1(pp->invLeff), CoxeffWovL) * invVgsteff;
+            vf4 T1 = vf4_min(vs * vf4_set1(pp->inv_vtl_tfactor), vf4_set1(1.0e5f));
+            vm4 m_act = vf4_gt(T1, z0);
+            if (vf4_any(m_act)) {
+                vf4 t2_vtl = T1 * T1;
+                vf4 t6_vtl = t2_vtl * t2_vtl * t2_vtl;
+                vf4 Fsevl  = vf4_exp(vf4_set1(-1.0f / 6.0f) * vf4_log1p_pos(t6_vtl));
+                cdrain = vf4_sel(m_act, cdrain * Fsevl, cdrain);
+            }
+        }
+
+        if (pp->f_nf_ne1) {
+            vf4 b_nf = vf4_set1(pp->nf);
+            cdrain = cdrain * b_nf;
+            if (pp->f_isub) Isub = Isub * b_nf;
+        }
+
+        vf4_store(t->Ids    + off, Ids);
+        vf4_store(t->cdrain + off, cdrain);
+        if (pp->f_isub) vf4_store(t->Isub + off, Isub);
+    }
+
+    if (pp->f_gidl_en || pp->f_gisl_en)
+        b4f24_stage3_gidl_gisl(pp, t, nv);
+}
+
+/* Stage 4a: Intrinsic C-V Charges (capMod==2). Reuses dead slots t->Vbs, t->V_pri, t->Xdep -> 0 stack arrays, 0 Q-spills. */
+static __attribute__((noinline, noclone)) void
+b4f24_stage4a_cv(
+    const BSIM4Arm64PParamF32 * restrict pp,
+    BSIM4F32Soa24 * restrict t,
+    int nv)
+{
+    const vf4 z0      = vf4_set1(0.0f);
+    const vf4 one     = vf4_set1(1.0f);
+    const vf4 half    = vf4_set1(0.5f);
+    const vf4 max_exp = vf4_set1(B4F_MAX_EXP);
+    const vf4 min_exp = vf4_set1(B4F_MIN_EXP);
+    const vf4 exp_th  = vf4_set1(B4F_EXP_THRESHOLD);
+    const vf4 nexp_th = vf4_set1(-B4F_EXP_THRESHOLD);
+    const vf4 epssi   = vf4_set1(B4F_EPSSI);
+    const vf4 pfloor  = vf4_set1(B4F_POS_FLOOR);
+
+    /* Sub-pass 4a0: VgsteffCV (-> t->Vbs) (0 spills) */
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 n       = vf4_load(t->n + off);
+        vf4 Vgst    = vf4_load(t->Vgst + off);
         vf4 noff    = n * vf4_set1(pp->noff);
         vf4 T0      = vf4_set1(pp->vtm) * noff;
         vf4 dVg_off = Vgst - vf4_set1(pp->voffcv);
@@ -1434,22 +1975,27 @@ bsim4_arm64_eval_batch_f32_rhs_only(
         vm4 m_hi    = vf4_gt(VgstNVt, exp_th);
         vm4 m_lo    = vf4_lt(VgstNVt, nexp_th);
         vm4 m_mid   = (~m_hi) & (~m_lo);
-        VgsteffCV   = vf4_sel(m_hi, dVg_off, T0 * vf4_set1(B4F_LOG1P_MIN_EXP));
+        vf4 VgsteffCV = vf4_sel(m_hi, dVg_off, T0 * vf4_set1(B4F_LOG1P_MIN_EXP));
         if (vf4_any(m_mid)) {
             vf4 ex = vf4_exp_clamped(VgstNVt, -B4F_EXP_THRESHOLD, B4F_EXP_THRESHOLD);
             VgsteffCV = vf4_sel(m_mid, T0 * vf4_log1p_pos(ex), VgsteffCV);
         }
+        vf4_store(t->Vbs + off, VgsteffCV);
     }
 
-    vf4 qgate, qbulk, qdrn;
-    {
-        vf4 VbseffCV = Vbseff;
-        vf4 b_vfbzb  = vf4_set1(pp->vfbzb);
-        vf4 V3       = b_vfbzb - Vgs_eff + VbseffCV - vf4_set1(B4F_DELTA_3);
-        vf4 f4_vfb   = vf4_set1((pp->f_vfbzb_le0 ? (-4.0f * B4F_DELTA_3) : (4.0f * B4F_DELTA_3)) * pp->vfbzb);
-        vf4 T0_fb    = vf4_sqrt(vf4_max(V3 * V3 + f4_vfb, vf4_set1(B4F_POS_FLOOR)));
-        vm4 m_v3ge   = vf4_ge(V3, z0);
-        vf4 sum_fb   = V3 + T0_fb;
+    /* Sub-pass 4a1: Vfbeff, Accumulation Tcen, Qac0 + Qsub0 (-> t->Xdep) (0 spills) */
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 Vgs_eff  = vf4_load(t->Vgs_eff + off);
+        vf4 VbseffCV = vf4_load(t->Vbseff + off);
+        vf4 VgsteffCV = vf4_load(t->Vbs + off);
+
+        vf4 b_vfbzb = vf4_set1(pp->vfbzb);
+        vf4 V3      = b_vfbzb - Vgs_eff + VbseffCV - vf4_set1(B4F_DELTA_3);
+        vf4 f4_vfb  = vf4_set1((pp->f_vfbzb_le0 ? (-4.0f * B4F_DELTA_3) : (4.0f * B4F_DELTA_3)) * pp->vfbzb);
+        vf4 T0_fb   = vf4_sqrt(vf4_max(V3 * V3 + f4_vfb, pfloor));
+        vm4 m_v3ge  = vf4_ge(V3, z0);
+        vf4 sum_fb  = V3 + T0_fb;
         if (!vf4_all(m_v3ge))
             sum_fb = vf4_sel(m_v3ge, sum_fb, vf4_div(f4_vfb, T0_fb - V3));
         vf4 Vfbeff_m_vfbzb = -half * sum_fb;
@@ -1466,7 +2012,7 @@ bsim4_arm64_eval_batch_f32_rhs_only(
 
         vf4 V3l   = b_ldeb - Tcen - vf4_set1(pp->link_ctm);
         vf4 f4_l  = vf4_set1(4.0f * pp->link_ctm * pp->ldeb);
-        vf4 V4l   = vf4_sqrt(vf4_max(V3l * V3l + f4_l, vf4_set1(B4F_POS_FLOOR)));
+        vf4 V4l   = vf4_sqrt(vf4_max(V3l * V3l + f4_l, pfloor));
         vm4 m_v3l = vf4_ge(V3l, z0);
         vf4 sum_l = V3l + V4l;
         if (!vf4_all(m_v3l))
@@ -1474,54 +2020,66 @@ bsim4_arm64_eval_batch_f32_rhs_only(
         Tcen = b_ldeb - half * sum_l;
 
         vf4 b_coxp   = vf4_set1(pp->coxp);
-        vf4 b_CoxWLc = vf4_set1(pp->CoxWL_ov_coxe);
         vf4 Coxeff   = vf4_div(epssi * b_coxp, epssi + b_coxp * Tcen);
-        vf4 CoxWLcen = b_CoxWLc * Coxeff;
+        vf4 CoxWLcen = vf4_set1(pp->CoxWL_ov_coxe) * Coxeff;
         vf4 Qac0     = CoxWLcen * Vfbeff_m_vfbzb;
 
         vf4 Qsub0 = z0;
         if (!pp->f_k1ox_zero) {
-            vf4 b_k1ox  = vf4_set1(pp->k1ox);
-            vf4 T0s     = half * b_k1ox;
-            vf4 T3s     = Vgs_eff - Vfbeff - VbseffCV - VgsteffCV;
-            vm4 m_t3neg = vf4_lt(T3s, z0);
-            vf4 T1_pos  = vf4_sqrt(vf4_max(T0s * T0s + T3s, vf4_set1(B4F_POS_FLOOR)));
-            /* Rationalized T1_pos - T0s == T3s / (T1_pos + T0s) avoids cancellation! */
+            vf4 b_k1ox   = vf4_set1(pp->k1ox);
+            vf4 T0s      = half * b_k1ox;
+            vf4 T3s      = Vgs_eff - Vfbeff - VbseffCV - VgsteffCV;
+            vm4 m_t3neg  = vf4_lt(T3s, z0);
+            vf4 T1_pos   = vf4_sqrt(vf4_max(T0s * T0s + T3s, pfloor));
             vf4 diff_T1s = vf4_sel(m_t3neg, T3s * vf4_set1(pp->inv_k1ox), vf4_div(T3s, T1_pos + T0s));
             Qsub0 = CoxWLcen * b_k1ox * diff_T1s;
         }
+        vf4_store(t->Xdep + off, Qac0 + Qsub0);
+    }
 
-        /* DeltaPhi & VgDP */
+    /* Sub-pass 4a2: DeltaPhi, VgDP (-> t->V_pri), Inversion CoxWLcen_i (-> t->Weff) (0 spills) */
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 VgsteffCV = vf4_load(t->Vbs + off);
+
         vf4 prod_dp  = (vf4_set1(2.0f * pp->T0_dp) + VgsteffCV) * VgsteffCV;
         vf4 DeltaPhi = vf4_set1(pp->vtm) * vf4_log1p_pos(prod_dp * vf4_set1(pp->inv_Den_dp));
         vf4 T0_vg    = VgsteffCV - DeltaPhi - vf4_set1(0.001f);
         vf4 f4_vg    = VgsteffCV * vf4_set1(0.004f);
-        vf4 T1_vg    = vf4_sqrt(vf4_max(T0_vg * T0_vg + f4_vg, vf4_set1(B4F_POS_FLOOR)));
+        vf4 T1_vg    = vf4_sqrt(vf4_max(T0_vg * T0_vg + f4_vg, pfloor));
         vm4 m_vgge   = vf4_ge(T0_vg, z0);
         vf4 sum_vg   = T0_vg + T1_vg;
         if (!vf4_all(m_vgge))
             sum_vg = vf4_sel(m_vgge, sum_vg, vf4_div(f4_vg, T1_vg - T0_vg));
-        vf4 VgDP = half * sum_vg;
+        vf4_store(t->V_pri + off, half * sum_vg);
 
-        /* Inversion Tcen & Coxeff */
+        vf4 b_coxp     = vf4_set1(pp->coxp);
         vf4 T0_i       = (VgsteffCV + vf4_set1(pp->vtfbphi2)) * vf4_set1(pp->inv_2e8_toxp);
         vf4 tmp_i      = vf4_exp(vf4_set1(pp->bdos0p7) * vf4_log_pos(T0_i));
         vf4 Tcen_i     = vf4_div(vf4_set1(pp->ados1p9), one + tmp_i);
         vf4 Coxeff_i   = vf4_div(epssi * b_coxp, epssi + b_coxp * Tcen_i);
-        vf4 CoxWLcen_i = b_CoxWLc * Coxeff_i;
+        vf4_store(t->Weff + off, vf4_set1(pp->CoxWL_ov_coxe) * Coxeff_i);
+    }
 
-        /* VdsatCV & VdseffCV */
+    /* Sub-pass 4a3: VdsatCV, VdseffCV, Channel qgate/qbulk/qdrn (0 spills) */
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 VgDP       = vf4_load(t->V_pri + off);
+        vf4 CoxWLcen_i = vf4_load(t->Weff + off);
+        vf4 QacSub     = vf4_load(t->Xdep + off);
+        vf4 Abulk0     = vf4_load(t->Abulk0 + off);
+        vf4 Vds        = vf4_load(t->Vds + off);
+
         vf4 AbulkCV = Abulk0 * vf4_set1(pp->abulkCVfactor);
         vf4 VdsatCV = vf4_div(VgDP, AbulkCV);
         vf4 T0_v    = VdsatCV - Vds - vf4_set1(B4F_DELTA_4);
-        vf4 T1_v    = vf4_sqrt(vf4_max(T0_v * T0_v + vf4_set1(4.0f * B4F_DELTA_4) * VdsatCV, vf4_set1(B4F_POS_FLOOR)));
+        vf4 T1_v    = vf4_sqrt(vf4_max(T0_v * T0_v + vf4_set1(4.0f * B4F_DELTA_4) * VdsatCV, pfloor));
         vm4 m_ge    = vf4_ge(T0_v, z0);
         vf4 VdseffCV = VdsatCV - half * (T0_v + T1_v);
         if (!vf4_all(m_ge))
             VdseffCV = vf4_sel(m_ge, VdseffCV, VdsatCV * (one - vf4_div(vf4_set1(2.0f * B4F_DELTA_4), T1_v - T0_v)));
         VdseffCV = vf4_sel(vf4_eq(Vds, z0), z0, VdseffCV);
 
-        /* Channel charges (1.0e-12f floor prevents invT2p^2 overflow in fp32!) */
         vf4 T0_q    = AbulkCV * VdseffCV;
         vf4 T1_q    = VgDP;
         vf4 T2p     = T1_q - half * T0_q + vf4_set1(1.0e-12f);
@@ -1529,8 +2087,8 @@ bsim4_arm64_eval_batch_f32_rhs_only(
         vf4 invT2_q = invT2p * vf4_set1(1.0f / 12.0f);
         vf4 T3_q    = T0_q * invT2_q;
 
-        qgate = CoxWLcen_i * (T1_q - T0_q * (half - T3_q));
-        qbulk = CoxWLcen_i * (one - AbulkCV) * (half * VdseffCV - T0_q * VdseffCV * invT2_q);
+        vf4 qgate = CoxWLcen_i * (T1_q - T0_q * (half - T3_q));
+        vf4 qbulk = CoxWLcen_i * (one - AbulkCV) * (half * VdseffCV - T0_q * VdseffCV * invT2_q);
 
         vf4 qsrc;
         if (pp->xpart_mode == 0) {
@@ -1544,143 +2102,226 @@ bsim4_arm64_eval_batch_f32_rhs_only(
             qsrc = -CoxWLcen_i * (half * T1_q + vf4_set1(0.25f) * T0_q - half * T0_q * T0_q * invT2_q);
         }
 
-        qgate = qgate + Qac0 + Qsub0 - qbulk;
-        qbulk = qbulk - (Qac0 + Qsub0);
-        qdrn  = -(qgate + qbulk + qsrc);
-    }
+        qgate = qgate + QacSub - qbulk;
+        qbulk = qbulk - QacSub;
+        vf4 qdrn = -(qgate + qbulk + qsrc);
 
-    /* 10. Junction Depletion Charges ONLY (rationalized 1 - arg*sarg for small vbs/vbd!) */
-    vf4 qbs, qbd;
-    {
+        vf4_store(t->qg_st + off, qgate);
+        vf4_store(t->qb_st + off, qbulk);
+        vf4_store(t->qd_st + off, qdrn);
+    }
+}
+
+/* Stage 4b: Junction Depletion Q + Overlap Q + Total Terminal Q Assembly (0 Q-spills) */
+static __attribute__((noinline, noclone)) void
+b4f24_stage4b_jct_ovlp(
+    const BSIM4Arm64PParamF32 * restrict pp,
+    const BSIM4Arm64JctF32 * const * restrict jpts_pad,
+    BSIM4F32Soa24 * restrict t,
+    int nv)
+{
+    const vf4 z0     = vf4_set1(0.0f);
+    const vf4 one    = vf4_set1(1.0f);
+    const vf4 half   = vf4_set1(0.5f);
+    const vf4 pfloor = vf4_set1(B4F_POS_FLOOR);
+    const uint16_t jct_any_flags = t->jct_any_flags;
+
+    /* Sub-pass 4b1: Junction Depletion Q (stores qbs->t->Vbs, qbd->t->V_pri; 0 live regs across pow calls!) */
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 vbs = vf4_load(t->vbs + off);
         vm4 m_neg = vf4_lt(vbs, z0);
-        qbs = vbs * (vf4_jct_gather(jpts, jctS_sum) + half * vbs * vf4_jct_gather(jpts, jctS_lin));
-        if (vf4_any(m_neg)) {
-            vf4 q_n = z0;
+        vf4 q_pos = vbs * (vf4_jct_gather_at(jpts_pad, off, jctS_sum) + half * vbs * vf4_jct_gather_at(jpts_pad, off, jctS_lin));
+        if (!vf4_any(m_neg)) {
+            vf4_store(t->Vbs + off, q_pos);
+        } else {
+            vf4_store(t->Vbs + off, vf4_sel(m_neg, z0, q_pos));
             if (jct_any_flags & B4A_JF_CZBS) {
-                vm4 m = vf4_jct_mask(jpts, B4A_JF_CZBS) & m_neg;
-                if (vf4_any(m))
-                    q_n = q_n + vf4_jct_q_component(m, vbs, pp->invPhiBS, pp->MJS,
-                                                    pp->phi_inv1m_bs, pp->f_mjs_half,
-                                                    vf4_jct_gather(jpts, czbs));
+                if (pp->f_mjs_half)
+                    b4f24_jct_q_acc_half(jpts_pad, t->vbs, t->Vbs, off, B4A_JF_CZBS, pp->invPhiBS, pp->phi_inv1m_bs, vf4_jct_gather_at(jpts_pad, off, czbs));
+                else
+                    b4f24_jct_q_pow_acc(jpts_pad, t->vbs, t->Vbs, off, B4A_JF_CZBS, pp->invPhiBS, pp->MJS, pp->phi_inv1m_bs, 0);
             }
             if (jct_any_flags & B4A_JF_CZBSSW) {
-                vm4 m = vf4_jct_mask(jpts, B4A_JF_CZBSSW) & m_neg;
-                if (vf4_any(m))
-                    q_n = q_n + vf4_jct_q_component(m, vbs, pp->invPhiBSWS, pp->MJSWS,
-                                                    pp->phi_inv1m_bssw, pp->f_mjsws_half,
-                                                    vf4_jct_gather(jpts, czbssw));
+                if (pp->f_mjsws_half)
+                    b4f24_jct_q_acc_half(jpts_pad, t->vbs, t->Vbs, off, B4A_JF_CZBSSW, pp->invPhiBSWS, pp->phi_inv1m_bssw, vf4_jct_gather_at(jpts_pad, off, czbssw));
+                else
+                    b4f24_jct_q_pow_acc(jpts_pad, t->vbs, t->Vbs, off, B4A_JF_CZBSSW, pp->invPhiBSWS, pp->MJSWS, pp->phi_inv1m_bssw, 1);
             }
             if (jct_any_flags & B4A_JF_CZBSSWG) {
-                vm4 m = vf4_jct_mask(jpts, B4A_JF_CZBSSWG) & m_neg;
-                if (vf4_any(m))
-                    q_n = q_n + vf4_jct_q_component(m, vbs, pp->invPhiBSWGS, pp->MJSWGS,
-                                                    pp->phi_inv1m_bsswg, pp->f_mjswgs_half,
-                                                    vf4_jct_gather(jpts, czbsswg));
+                if (pp->f_mjswgs_half)
+                    b4f24_jct_q_acc_half(jpts_pad, t->vbs, t->Vbs, off, B4A_JF_CZBSSWG, pp->invPhiBSWGS, pp->phi_inv1m_bsswg, vf4_jct_gather_at(jpts_pad, off, czbsswg));
+                else
+                    b4f24_jct_q_pow_acc(jpts_pad, t->vbs, t->Vbs, off, B4A_JF_CZBSSWG, pp->invPhiBSWGS, pp->MJSWGS, pp->phi_inv1m_bsswg, 2);
             }
-            qbs = vf4_sel(m_neg, q_n, qbs);
         }
     }
-    {
+    for (int k = 0; k < nv; k++) {
+        const int off = k * 4;
+        vf4 vbd = vf4_load(t->vbd + off);
         vm4 m_neg = vf4_lt(vbd, z0);
-        qbd = vbd * (vf4_jct_gather(jpts, jctD_sum) + half * vbd * vf4_jct_gather(jpts, jctD_lin));
-        if (vf4_any(m_neg)) {
-            vf4 q_n = z0;
+        vf4 q_pos = vbd * (vf4_jct_gather_at(jpts_pad, off, jctD_sum) + half * vbd * vf4_jct_gather_at(jpts_pad, off, jctD_lin));
+        if (!vf4_any(m_neg)) {
+            vf4_store(t->V_pri + off, q_pos);
+        } else {
+            vf4_store(t->V_pri + off, vf4_sel(m_neg, z0, q_pos));
             if (jct_any_flags & B4A_JF_CZBD) {
-                vm4 m = vf4_jct_mask(jpts, B4A_JF_CZBD) & m_neg;
-                if (vf4_any(m))
-                    q_n = q_n + vf4_jct_q_component(m, vbd, pp->invPhiBD, pp->MJD,
-                                                    pp->phi_inv1m_bd, pp->f_mjd_half,
-                                                    vf4_jct_gather(jpts, czbd));
+                if (pp->f_mjd_half)
+                    b4f24_jct_q_acc_half(jpts_pad, t->vbd, t->V_pri, off, B4A_JF_CZBD, pp->invPhiBD, pp->phi_inv1m_bd, vf4_jct_gather_at(jpts_pad, off, czbd));
+                else
+                    b4f24_jct_q_pow_acc(jpts_pad, t->vbd, t->V_pri, off, B4A_JF_CZBD, pp->invPhiBD, pp->MJD, pp->phi_inv1m_bd, 3);
             }
             if (jct_any_flags & B4A_JF_CZBDSW) {
-                vm4 m = vf4_jct_mask(jpts, B4A_JF_CZBDSW) & m_neg;
-                if (vf4_any(m))
-                    q_n = q_n + vf4_jct_q_component(m, vbd, pp->invPhiBSWD, pp->MJSWD,
-                                                    pp->phi_inv1m_bdsw, pp->f_mjswd_half,
-                                                    vf4_jct_gather(jpts, czbdsw));
+                if (pp->f_mjswd_half)
+                    b4f24_jct_q_acc_half(jpts_pad, t->vbd, t->V_pri, off, B4A_JF_CZBDSW, pp->invPhiBSWD, pp->phi_inv1m_bdsw, vf4_jct_gather_at(jpts_pad, off, czbdsw));
+                else
+                    b4f24_jct_q_pow_acc(jpts_pad, t->vbd, t->V_pri, off, B4A_JF_CZBDSW, pp->invPhiBSWD, pp->MJSWD, pp->phi_inv1m_bdsw, 4);
             }
             if (jct_any_flags & B4A_JF_CZBDSWG) {
-                vm4 m = vf4_jct_mask(jpts, B4A_JF_CZBDSWG) & m_neg;
-                if (vf4_any(m))
-                    q_n = q_n + vf4_jct_q_component(m, vbd, pp->invPhiBSWGD, pp->MJSWGD,
-                                                    pp->phi_inv1m_bdswg, pp->f_mjswgd_half,
-                                                    vf4_jct_gather(jpts, czbdswg));
+                if (pp->f_mjswgd_half)
+                    b4f24_jct_q_acc_half(jpts_pad, t->vbd, t->V_pri, off, B4A_JF_CZBDSWG, pp->invPhiBSWGD, pp->phi_inv1m_bdswg, vf4_jct_gather_at(jpts_pad, off, czbdswg));
+                else
+                    b4f24_jct_q_pow_acc(jpts_pad, t->vbd, t->V_pri, off, B4A_JF_CZBDSWG, pp->invPhiBSWGD, pp->MJSWGD, pp->phi_inv1m_bdswg, 5);
             }
-            qbd = vf4_sel(m_neg, q_n, qbd);
         }
     }
 
-    /* 11. Overlap Charges (rationalized T0 - T1 and T4 - 1 for full 24-bit fp32 precision!) */
-    vf4 qgdo, qgso;
-    {
-        vf4 T0   = vgd + vf4_set1(B4F_DELTA_1);
-        vf4 T1   = vf4_sqrt(T0 * T0 + vf4_set1(4.0f * B4F_DELTA_1));
-        vf4 T2   = vf4_sel(vf4_gt(T0, z0), vf4_div(vf4_set1(-2.0f * B4F_DELTA_1), T0 + T1), half * (T0 - T1));
-        vf4 u_d  = vf4_set1(-4.0f * pp->inv_ckappad) * T2;
-        vf4 T4   = vf4_sqrt(vf4_max(one + u_d, vf4_set1(B4F_POS_FLOOR)));
-        vf4 T4m1 = vf4_div(u_d, T4 + one);
-        qgdo     = vf4_set1(pp->cgdo_tot) * vgd - vf4_set1(pp->weffCV_cgdl) * (T2 + vf4_set1(pp->half_ckappad) * T4m1);
+    /* Sub-pass 4b2: Overlap Q + Final Total Terminal Q Assembly (2-way paired for nv==6 -> 0 spills) */
+    if (__builtin_expect(nv == 6, 1)) {
+        for (int b = 0; b < 6; b += 2) {
+            int o0 = (b + 0) * 4, o1 = (b + 1) * 4;
+            vf4 c_d1  = vf4_set1(B4F_DELTA_1);
+            vf4 c_4d1 = vf4_set1(4.0f * B4F_DELTA_1);
+            vf4 c_m2d = vf4_set1(-2.0f * B4F_DELTA_1);
 
-        vf4 T0s   = vgs + vf4_set1(B4F_DELTA_1);
-        vf4 T1s   = vf4_sqrt(T0s * T0s + vf4_set1(4.0f * B4F_DELTA_1));
-        vf4 T2s   = vf4_sel(vf4_gt(T0s, z0), vf4_div(vf4_set1(-2.0f * B4F_DELTA_1), T0s + T1s), half * (T0s - T1s));
-        vf4 u_s   = vf4_set1(-4.0f * pp->inv_ckappas) * T2s;
-        vf4 T4s   = vf4_sqrt(vf4_max(one + u_s, vf4_set1(B4F_POS_FLOOR)));
-        vf4 T4sm1 = vf4_div(u_s, T4s + one);
-        qgso      = vf4_set1(pp->cgso_tot) * vgs - vf4_set1(pp->weffCV_cgsl) * (T2s + vf4_set1(pp->half_ckappas) * T4sm1);
+            vf4 vgd0 = vf4_load(t->vgd + o0), vgd1 = vf4_load(t->vgd + o1);
+            vf4 T0_0 = vgd0 + c_d1, T0_1 = vgd1 + c_d1;
+            vf4 T1_0 = vf4_sqrt(T0_0 * T0_0 + c_4d1);
+            vf4 T1_1 = vf4_sqrt(T0_1 * T0_1 + c_4d1);
+            vf4 T2_0 = vf4_sel(vf4_gt(T0_0, z0), vf4_div(c_m2d, T0_0 + T1_0), half * (T0_0 - T1_0));
+            vf4 T2_1 = vf4_sel(vf4_gt(T0_1, z0), vf4_div(c_m2d, T0_1 + T1_1), half * (T0_1 - T1_1));
+            vf4 c_m4kd = vf4_set1(-4.0f * pp->inv_ckappad);
+            vf4 ud0 = c_m4kd * T2_0, ud1 = c_m4kd * T2_1;
+            vf4 T4_0 = vf4_sqrt(vf4_max(one + ud0, pfloor));
+            vf4 T4_1 = vf4_sqrt(vf4_max(one + ud1, pfloor));
+            vf4 qgdo0 = vf4_set1(pp->cgdo_tot) * vgd0 - vf4_set1(pp->weffCV_cgdl) * (T2_0 + vf4_set1(pp->half_ckappad) * vf4_div(ud0, T4_0 + one));
+            vf4 qgdo1 = vf4_set1(pp->cgdo_tot) * vgd1 - vf4_set1(pp->weffCV_cgdl) * (T2_1 + vf4_set1(pp->half_ckappad) * vf4_div(ud1, T4_1 + one));
 
-        if (pp->f_nf_ne1) {
-            vf4 b_nf = vf4_set1(pp->nf);
-            qgdo = qgdo * b_nf;
-            qgso = qgso * b_nf;
+            vf4 vgs0 = vf4_load(t->vgs + o0), vgs1 = vf4_load(t->vgs + o1);
+            T0_0 = vgs0 + c_d1; T0_1 = vgs1 + c_d1;
+            T1_0 = vf4_sqrt(T0_0 * T0_0 + c_4d1);
+            T1_1 = vf4_sqrt(T0_1 * T0_1 + c_4d1);
+            T2_0 = vf4_sel(vf4_gt(T0_0, z0), vf4_div(c_m2d, T0_0 + T1_0), half * (T0_0 - T1_0));
+            T2_1 = vf4_sel(vf4_gt(T0_1, z0), vf4_div(c_m2d, T0_1 + T1_1), half * (T0_1 - T1_1));
+            vf4 c_m4ks = vf4_set1(-4.0f * pp->inv_ckappas);
+            vf4 us0 = c_m4ks * T2_0, us1 = c_m4ks * T2_1;
+            T4_0 = vf4_sqrt(vf4_max(one + us0, pfloor));
+            T4_1 = vf4_sqrt(vf4_max(one + us1, pfloor));
+            vf4 qgso0 = vf4_set1(pp->cgso_tot) * vgs0 - vf4_set1(pp->weffCV_cgsl) * (T2_0 + vf4_set1(pp->half_ckappas) * vf4_div(us0, T4_0 + one));
+            vf4 qgso1 = vf4_set1(pp->cgso_tot) * vgs1 - vf4_set1(pp->weffCV_cgsl) * (T2_1 + vf4_set1(pp->half_ckappas) * vf4_div(us1, T4_1 + one));
+
+            if (pp->f_nf_ne1) {
+                vf4 b_nf = vf4_set1(pp->nf);
+                qgdo0 = qgdo0 * b_nf; qgdo1 = qgdo1 * b_nf;
+                qgso0 = qgso0 * b_nf; qgso1 = qgso1 * b_nf;
+            }
+
+            vf4 qgb0 = vf4_set1(pp->cgbo) * vf4_load(t->vgb + o0);
+            vf4 qgb1 = vf4_set1(pp->cgbo) * vf4_load(t->vgb + o1);
+            vf4 qgt0 = vf4_load(t->qg_st + o0) + qgdo0 + qgso0 + qgb0;
+            vf4 qgt1 = vf4_load(t->qg_st + o1) + qgdo1 + qgso1 + qgb1;
+            vf4 qbt0 = vf4_load(t->qb_st + o0) - qgb0;
+            vf4 qbt1 = vf4_load(t->qb_st + o1) - qgb1;
+            vf4 qdr0 = vf4_load(t->qd_st + o0);
+            vf4 qdr1 = vf4_load(t->qd_st + o1);
+            vf4 qdt0 = vf4_sel(vld1q_u32(t->m_fwd + o0), qdr0 - qgdo0, -(qgt0 + qbt0 + (qdr0 - qgso0)));
+            vf4 qdt1 = vf4_sel(vld1q_u32(t->m_fwd + o1), qdr1 - qgdo1, -(qgt1 + qbt1 + (qdr1 - qgso1)));
+            vf4 qbd0 = vf4_load(t->V_pri + o0), qbd1 = vf4_load(t->V_pri + o1);
+
+            vf4_store(t->qg_st + o0, qgt0);
+            vf4_store(t->qg_st + o1, qgt1);
+            vf4_store(t->qd_st + o0, qdt0 - qbd0);
+            vf4_store(t->qd_st + o1, qdt1 - qbd1);
+            vf4_store(t->qb_st + o0, qbt0 + qbd0 + vf4_load(t->Vbs + o0));
+            vf4_store(t->qb_st + o1, qbt1 + qbd1 + vf4_load(t->Vbs + o1));
+        }
+    } else {
+        for (int k = 0; k < nv; k++) {
+            const int off = k * 4;
+            vf4 vgd   = vf4_load(t->vgd + off);
+            vf4 vgs   = vf4_load(t->vgs + off);
+            vf4 vgb   = vf4_load(t->vgb + off);
+            vm4 m_fwd = vld1q_u32(t->m_fwd + off);
+
+            vf4 T0   = vgd + vf4_set1(B4F_DELTA_1);
+            vf4 T1   = vf4_sqrt(T0 * T0 + vf4_set1(4.0f * B4F_DELTA_1));
+            vf4 T2   = vf4_sel(vf4_gt(T0, z0), vf4_div(vf4_set1(-2.0f * B4F_DELTA_1), T0 + T1), half * (T0 - T1));
+            vf4 u_d  = vf4_set1(-4.0f * pp->inv_ckappad) * T2;
+            vf4 T4   = vf4_sqrt(vf4_max(one + u_d, pfloor));
+            vf4 T4m1 = vf4_div(u_d, T4 + one);
+            vf4 qgdo = vf4_set1(pp->cgdo_tot) * vgd - vf4_set1(pp->weffCV_cgdl) * (T2 + vf4_set1(pp->half_ckappad) * T4m1);
+
+            vf4 T0s   = vgs + vf4_set1(B4F_DELTA_1);
+            vf4 T1s   = vf4_sqrt(T0s * T0s + vf4_set1(4.0f * B4F_DELTA_1));
+            vf4 T2s   = vf4_sel(vf4_gt(T0s, z0), vf4_div(vf4_set1(-2.0f * B4F_DELTA_1), T0s + T1s), half * (T0s - T1s));
+            vf4 u_s   = vf4_set1(-4.0f * pp->inv_ckappas) * T2s;
+            vf4 T4s   = vf4_sqrt(vf4_max(one + u_s, pfloor));
+            vf4 T4sm1 = vf4_div(u_s, T4s + one);
+            vf4 qgso  = vf4_set1(pp->cgso_tot) * vgs - vf4_set1(pp->weffCV_cgsl) * (T2s + vf4_set1(pp->half_ckappas) * T4sm1);
+
+            if (pp->f_nf_ne1) {
+                vf4 b_nf = vf4_set1(pp->nf);
+                qgdo = qgdo * b_nf;
+                qgso = qgso * b_nf;
+            }
+
+            vf4 qbs       = vf4_load(t->Vbs   + off);
+            vf4 qbd       = vf4_load(t->V_pri + off);
+            vf4 qgate     = vf4_load(t->qg_st + off);
+            vf4 qbulk     = vf4_load(t->qb_st + off);
+            vf4 qdrn      = vf4_load(t->qd_st + off);
+            vf4 qgb       = vf4_set1(pp->cgbo) * vgb;
+            vf4 qgate_tot = qgate + qgdo + qgso + qgb;
+            vf4 qbulk_tot = qbulk - qgb;
+            vf4 qdrn_fwd  = qdrn - qgdo;
+            vf4 qsrc_rev  = qdrn - qgso;
+            vf4 qdrn_rev  = -(qgate_tot + qbulk_tot + qsrc_rev);
+            vf4 qdrn_tot  = vf4_sel(m_fwd, qdrn_fwd, qdrn_rev);
+
+            vf4_store(t->qg_st + off, qgate_tot);
+            vf4_store(t->qd_st + off, qdrn_tot - qbd);
+            vf4_store(t->qb_st + off, qbulk_tot + qbd + qbs);
         }
     }
+}
 
-    vf4 qgb       = vf4_set1(pp->cgbo) * vgb;
-    vf4 qgate_tot = qgate + qgdo + qgso + qgb;
-    vf4 qbulk_tot = qbulk - qgb;
-    vf4 qdrn_fwd  = qdrn - qgdo;
-    vf4 qsrc_rev  = qdrn - qgso;
-    vf4 qdrn_rev  = -(qgate_tot + qbulk_tot + qsrc_rev);
-    vf4 qdrn_tot  = vf4_sel(m_fwd, qdrn_fwd, qdrn_rev);
-
-    vf4 qg_st = qgate_tot;
-    vf4 qd_st = qdrn_tot - qbd;
-    vf4 qb_st = qbulk_tot + qbd + qbs;
-
-    /* ===================================================================== */
-    /* 12. Widen to FP64 BEFORE NIintegrate, -F_mos Assembly & Anchor/Slopes */
-    /* ===================================================================== */
-    double a_vth[4], a_cdrain[4], a_cbs_d[4], a_cbd_d[4];
-    double a_isub[4], a_igidl[4], a_igisl[4];
-    double a_qg[4], a_qd[4], a_qb[4];
-
-    vf4_to_d4(Vth,       a_vth);
-    vf4_to_d4(cdrain,    a_cdrain);
-    vf4_to_d4(cbs_diode, a_cbs_d);
-    vf4_to_d4(cbd_diode, a_cbd_d);
-    vf4_to_d4(qg_st,     a_qg);
-    vf4_to_d4(qd_st,     a_qd);
-    vf4_to_d4(qb_st,     a_qb);
-    if (pp->f_isub)    vf4_to_d4(Isub,  a_isub);
-    if (pp->f_gidl_en) vf4_to_d4(Igidl, a_igidl);
-    if (pp->f_gisl_en) vf4_to_d4(Igisl, a_igisl);
-
-    int need_slopes = 0;
-    for (int l = 0; l < nact; l++) {
-        if (!cpts[l]->phys_valid) {
-            need_slopes = 1;
-            break;
-        }
-    }
-    double a_vgsteff[4], a_n[4], a_ids[4], a_va[4], a_dvdseff_dvd[4];
-    if (__builtin_expect(need_slopes, 0)) {
-        vf4_to_d4(Vgsteff,     a_vgsteff);
-        vf4_to_d4(n,           a_n);
-        vf4_to_d4(Ids,         a_ids);
-        vf4_to_d4(Va,          a_va);
-        vf4_to_d4(dvdseff_dvd, a_dvdseff_dvd);
-    }
+/* Stage 5: Exact FP64 Widening, gmin Leakage, NIintegrate, -F_mos Assembly & Anchor/Slopes */
+static __attribute__((noinline, noclone)) void
+b4f24_stage5_finalize(
+    const BSIM4Arm64PParamF32 * restrict pp,
+    const BSIM4ApplePParam * restrict pp64,
+    const BSIM4F32Soa24 * restrict t,
+    BSIM4AppleCheck * const * restrict cpts,
+    BSIM4AppleStamp * const * restrict spts,
+    BSIM4AppleL2 * const * restrict l2pts,
+    int nact,
+    const double * restrict vds_in,
+    const double * restrict vgs_in,
+    const double * restrict vbs_in,
+    double ckt_gmin,
+    double ag0, double ag1, double ag2, double ag3,
+    int is_gear3, int is_gear2, int is_trap2,
+    uint32_t same_step_mask,
+    double * restrict s0,
+    const double * restrict s1,
+    const double * restrict s2,
+    const double * restrict s3,
+    double * restrict out_rd,
+    double * restrict out_rg_pos,
+    double * restrict out_rb,
+    double * restrict out_rs)
+{
+    const uint32_t fwd_bits = t->fwd_bits;
 
     for (int l = 0; l < nact; l++) {
         BSIM4AppleCheck * restrict c  = cpts[l];
@@ -1688,22 +2329,22 @@ bsim4_arm64_eval_batch_f32_rhs_only(
         BSIM4AppleL2    * restrict l2 = l2pts[l];
         const int st = c->stateBase;
 
-        const double vd  = vds_in[l];
-        const double vg  = vgs_in[l];
-        const double vb  = vbs_in[l];
-        const double vbd_l = vbd_d[l];
-        const double vgb_l = vgb_d[l];
-        const int is_fwd = (int)((fwd_bits >> l) & 1u);
+        const double vd    = vds_in[l];
+        const double vg    = vgs_in[l];
+        const double vb    = vbs_in[l];
+        const double vbd_l = t->vbd_d[l];
+        const double vgb_l = t->vgb_d[l];
+        const int is_fwd   = (int)((fwd_bits >> l) & 1u);
 
-        sp->von     = a_vth[l];
+        sp->von     = (double)t->Vth[l];
         c->last_vds = vd;
         c->last_vgs = vg;
         c->last_vbs = vb;
 
         /* NIintegrate into CKTstate0 & update l2->base_cq* / q*_st / a_v* */
-        const double qb = a_qb[l];
-        const double qg = a_qg[l];
-        const double qd = a_qd[l];
+        const double qb = (double)t->qb_st[l];
+        const double qg = (double)t->qg_st[l];
+        const double qd = (double)t->qd_st[l];
         double cqb, cqg, cqd;
         if (same_step_mask & (1u << l)) {
             cqb = l2->base_cqb + ag0 * (qb - l2->qb_st);
@@ -1750,14 +2391,14 @@ bsim4_arm64_eval_batch_f32_rhs_only(
         s0[st + 16] = cqd;
 
         /* Exact fp64 diode gmin leakage + terminal current & -F_mos assembly */
-        const double cbs_d    = a_cbs_d[l];
-        const double cbd_d    = a_cbd_d[l];
-        const double cbs      = cbs_d + cur_gmin * vb;
-        const double cbd      = cbd_d + cur_gmin * vbd_l;
-        const double cdrain_d = a_cdrain[l];
-        const double isub_d   = pp->f_isub    ? a_isub[l]  : 0.0;
-        const double igidl_d  = pp->f_gidl_en ? a_igidl[l] : 0.0;
-        const double igisl_d  = pp->f_gisl_en ? a_igisl[l] : 0.0;
+        const double cbs_d    = (double)t->cbs_diode[l];
+        const double cbd_d    = (double)t->cbd_diode[l];
+        const double cbs      = cbs_d + ckt_gmin * vb;
+        const double cbd      = cbd_d + ckt_gmin * vbd_l;
+        const double cdrain_d = (double)t->cdrain[l];
+        const double isub_d   = pp->f_isub    ? (double)t->Isub[l]  : 0.0;
+        const double igidl_d  = pp->f_gidl_en ? (double)t->Igidl[l] : 0.0;
+        const double igisl_d  = pp->f_gisl_en ? (double)t->Igisl[l] : 0.0;
 
         const double id_f   = cdrain_d + isub_d - cbd + igidl_d;
         const double id_r   = cdrain_d + cbd - igidl_d;
@@ -1796,15 +2437,16 @@ bsim4_arm64_eval_batch_f32_rhs_only(
         } else {
             /* Update convTest slopes at the new operating region so turned-off MOSFETs
              * never retain stale millisiemens conductances from a prior ON state! */
-            const double n_d     = a_n[l];
-            const double vge_den = (a_vgsteff[l] > n_d * pp64->vtm) ? a_vgsteff[l] : (n_d * pp64->vtm);
+            const double n_d     = (double)t->n[l];
+            const double vge_d   = (double)t->Vgsteff[l];
+            const double vge_den = (vge_d > n_d * pp64->vtm) ? vge_d : (n_d * pp64->vtm);
             const double inv_vge = 1.0 / vge_den;
             const double gm_est  = cdrain_d * inv_vge;
             const double gmb_est = ((n_d > 1.0) ? (n_d - 1.0) : 0.0) * gm_est;
-            const double ids_nf  = pp64->f_nf_ne1 ? (a_ids[l] * pp64->nf) : a_ids[l];
-            const double gds_est = ids_nf * a_dvdseff_dvd[l] + cdrain_d / a_va[l] + cur_gmin;
-            const double gbs_est = fabs(cbs_d) * pp64->invNvtms + cur_gmin;
-            const double gbd_est = fabs(cbd_d) * pp64->invNvtmd + cur_gmin;
+            const double ids_nf  = pp64->f_nf_ne1 ? ((double)t->Ids[l] * pp64->nf) : (double)t->Ids[l];
+            const double gds_est = ids_nf * (double)t->dvdseff_dvd[l] + cdrain_d / (double)t->Va[l] + ckt_gmin;
+            const double gbs_est = fabs(cbs_d) * pp64->invNvtms + ckt_gmin;
+            const double gbd_est = fabs(cbd_d) * pp64->invNvtmd + ckt_gmin;
             const double gsub_g  = isub_d * inv_vge;
 
             c->cd_g = gm_est + (is_fwd ? gsub_g : 0.0);
@@ -1817,7 +2459,108 @@ bsim4_arm64_eval_batch_f32_rhs_only(
     }
 }
 
-#undef vf4_jct_gather
+void
+bsim4_arm64_eval_batch24_f32_rhs_only(
+    const BSIM4Arm64PParamF32 * restrict pp,
+    const BSIM4ApplePParam * restrict pp64,
+    const BSIM4Arm64JctF32 * const jpts[24],
+    BSIM4AppleCheck * const cpts[24],
+    BSIM4AppleStamp * const spts[24],
+    BSIM4AppleL2 * const l2pts[24],
+    int nact,
+    const double vds_in[24],
+    const double vgs_in[24],
+    const double vbs_in[24],
+    double ckt_gmin,
+    double ag0, double ag1, double ag2, double ag3,
+    int is_gear3, int is_gear2, int is_trap2,
+    uint32_t same_step_mask,
+    double * restrict s0,
+    const double * restrict s1,
+    const double * restrict s2,
+    const double * restrict s3,
+    double out_rd[24],
+    double out_rg_pos[24],
+    double out_rb[24],
+    double out_rs[24])
+{
+    if (nact <= 0)
+        return;
+    if (nact > 24)
+        nact = 24;
+
+    const int nv = (nact + 3) >> 2;
+    const BSIM4Arm64JctF32 *jpts_pad[24];
+    for (int l = 0; l < nact; l++)
+        jpts_pad[l] = jpts[l];
+    for (int l = nact; l < nv * 4; l++)
+        jpts_pad[l] = jpts[nact - 1];
+
+    BSIM4F32Soa24 tile;
+    b4f24_stage0_setup_diodes(pp, jpts_pad, &tile, nact, nv, vds_in, vgs_in, vbs_in);
+    b4f24_stage1_vth_vgsteff(pp, &tile, nv);
+    b4f24_stage2_mob_vdseff(pp, &tile, nv);
+    b4f24_stage3_drain_gidl(pp, &tile, nv);
+    b4f24_stage4a_cv(pp, &tile, nv);
+    b4f24_stage4b_jct_ovlp(pp, jpts_pad, &tile, nv);
+    b4f24_stage5_finalize(pp, pp64, &tile, cpts, spts, l2pts, nact,
+                          vds_in, vgs_in, vbs_in, ckt_gmin,
+                          ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+                          same_step_mask, s0, s1, s2, s3,
+                          out_rd, out_rg_pos, out_rb, out_rs);
+}
+
+void
+bsim4_arm64_eval_batch_f32_rhs_only(
+    const BSIM4Arm64PParamF32 * restrict pp,
+    const BSIM4ApplePParam * restrict pp64,
+    const BSIM4Arm64JctF32 * const jpts[4],
+    BSIM4AppleCheck * const cpts[4],
+    BSIM4AppleStamp * const spts[4],
+    BSIM4AppleL2 * const l2pts[4],
+    int nact,
+    const double vds_in[4],
+    const double vgs_in[4],
+    const double vbs_in[4],
+    double cur_gmin,
+    double ag0, double ag1, double ag2, double ag3,
+    int is_gear3, int is_gear2, int is_trap2,
+    unsigned int same_step_mask,
+    double * restrict s0,
+    const double * restrict s1,
+    const double * restrict s2,
+    const double * restrict s3,
+    double out_rd[4],
+    double out_rg_pos[4],
+    double out_rb[4],
+    double out_rs[4])
+{
+    if (nact <= 0)
+        return;
+    if (nact > 4)
+        nact = 4;
+
+    const BSIM4Arm64JctF32 *jpts_pad[4];
+    for (int l = 0; l < nact; l++)
+        jpts_pad[l] = jpts[l];
+    for (int l = nact; l < 4; l++)
+        jpts_pad[l] = jpts[nact - 1];
+
+    BSIM4F32Soa24 tile;
+    b4f24_stage0_setup_diodes(pp, jpts_pad, &tile, nact, 1, vds_in, vgs_in, vbs_in);
+    b4f24_stage1_vth_vgsteff(pp, &tile, 1);
+    b4f24_stage2_mob_vdseff(pp, &tile, 1);
+    b4f24_stage3_drain_gidl(pp, &tile, 1);
+    b4f24_stage4a_cv(pp, &tile, 1);
+    b4f24_stage4b_jct_ovlp(pp, jpts_pad, &tile, 1);
+    b4f24_stage5_finalize(pp, pp64, &tile, cpts, spts, l2pts, nact,
+                          vds_in, vgs_in, vbs_in, cur_gmin,
+                          ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+                          (uint32_t)same_step_mask, s0, s1, s2, s3,
+                          out_rd, out_rg_pos, out_rb, out_rs);
+}
+
+#undef vf4_jct_gather_at
 
 #endif /* B4_APPLE_DEFINE_KERNEL */
 

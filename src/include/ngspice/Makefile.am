@@ -14,6 +14,8 @@ noinst_HEADERS = \
 	bsim4_apple_glue.h \
 	bsim4_arm64_fp32.h \
 	bsim4_lut_arm64.h \
+	bsim4_soa12_arm64.h \
+	bsim4_soa12_stages.h \
     btf.h \
 	carddefs.h	\
 	ciderinp.h	\
