@@ -10,11 +10,11 @@
 - **Only 4 Leaf Tips Need Unification**: Although 9 custom branches exist on `origin` (out of 183 total refs), exact commit-ancestry analysis proves that 5 of them form a strict linear chain (`feat/spectre-compat` → `opt/zen4-transient` → `opt/experiment-1T` → `opt/experiment-MT` → `opt/domain-decomposite` → `opt/AHJ11488B`). Collapsing **all 9 branches** reduces to merging only **3 sibling leaves** (`opt/cuda`, `opt/apple-silicon-transient`, `opt/apple-silicon-gpu`) onto `opt/AHJ11488B` (232 unique modified files total; only 26 true 3-way conflict files).
 - **28 Orthogonal Features & 60+ Concrete Variants Cataloged**: Spanning Frontend/Parser/Netlist Compiler (`F01`–`F06`), Device Evaluation & `CKTload` (`F07`–`F11`), Analysis Engines (`F12`–`F16`), Linear Solvers/JIT/DD (`F17`–`F22`), and Hardware Accelerators & Platform/Topology Runtime (`F23`–`F28`).
 - **18 Critical Build-Orthogonality & Portability Hazards Identified**: Today, `NGSPICE_OPT_GENERAL=0` breaks compilation/behavior in at least 10 places (`bsim4_*_glue.h`, `klu_analyze.c`, `klu_factor.c`, `klu_solve.c`, `klusmp.c`, `niiter.c`, `cktsopt.c`, `inp.c`); `ms_dig_part.c` breaks `--disable-xspice` at runtime; `opt/cuda` breaks `--with-ngshared`/`ngmultidec` linking and leaks `CUDA_LIBS` into global `LIBS`; `klu_apple_metal.h` is hard-coupled to SME2 with no compile flag; hardcoded N1X `5t`/`10t` clamps under `#if __aarch64__ && __linux__` will throttle 64–128c ARM64 servers; 5 headers are missing from `Makefile.am` `noinst_HEADERS`; and 149 scattered `getenv()` calls contain 7 naming/polarity conflicts.
-- **Proposed Target Architecture — 3-Axis Orthogonal Flag Algebra (`ARCH_*` × `NGSPICE_OPT_*` × Profiles)**:
-  1. **Axis 1 — Platform / Architecture Flags (`ARCH_*`)**: Explicit microarchitecture & accelerator flags (`ARCH_ZEN4`, `ARCH_ZEN5`, `ARCH_X86_AVX512`, `ARCH_APPLE_M1`, `ARCH_APPLE_M5`, `ARCH_APPLE_M6_SUPER`, `ARCH_APPLE_M6_P`, `ARCH_APPLE_M6_E`, `ARCH_N1X_X925`, `ARCH_N1X_A725`, `ARCH_ARM64_GENERIC`, `ARCH_CUDA`, `ARCH_APPLE_METAL`, `ARCH_APPLE_SME2`), derived capability macros (`ARCH_HAS_*`), and `--with-arch=<platform>` auto-detection (supporting both single-core-class builds and unified heterogeneous SoC builds).
-  2. **Axis 2 — Pure Feature Flags (`NGSPICE_OPT_*`) + Boolean Dispatch (`NGSPICE_OPT_<FEATURE> && ARCH_<PLATFORM>`)**: Completely platform-agnostic feature switches (`NGSPICE_OPT_SIMD`, `NGSPICE_OPT_KLU_JIT`, `NGSPICE_OPT_KLU_GPU_OFFLOAD`, `NGSPICE_OPT_KLU_DENSE_TAIL`, `NGSPICE_OPT_KLU_DD`, etc.) combined via boolean `#if` algebra with `ARCH_*` to select the exact implementation path — guaranteeing that `NGSPICE_OPT_SIMD=0` (or disabling any single feature) compiles cleanly to scalar/baseline on **every** `ARCH_*`.
-  3. **Axis 3 — Centralized Runtime Registry & 8 User-Facing Profiles** (`--opt-profile=<name>` / `.option opt_profile=<name>` / `NGSPICE_OPT_PROFILE=<name>`): `strict`, `std-1t`, `fast-1t`, `pvt-batch`, `mt-hybrid`, `sls-mc`, `sls-manycore`, and `sls-gpu` composing cleanly on top of `(ARCH_*, NGSPICE_OPT_*)`.
-  4. **7-PR Phased Collapse Roadmap** backed by an automated `ARCH_* × NGSPICE_OPT_*` CI build matrix.
+- **Proposed Target Architecture — 3-Layer Orthogonal Design (`ARCH_*`/`ACCEL_*` × `PLAT_*`/`OptPlatformTopology` × `NGSPICE_OPT_*`) + Runtime Profiles**:
+  1. **Layer 1 — Core Microarchitecture & Accelerator ISA (`ARCH_<CORE_CODENAME>` & `ACCEL_*`)**: Strictly core-level codenames (zero SoC marketing names like `M1`/`M5`) separated **only** by ISA differences or major SIMD/pipeline performance differences (`ARCH_ZEN4` *Persephone*, `ARCH_ZEN5` *Nirvana*, `ARCH_X86_AVX512`, `ARCH_X86_AVX2`, `ARCH_CORTEX_X925` *Blackhawk*, `ARCH_CORTEX_A725` *Chaberton*, `ARCH_ARM64_SVE2`, `ARCH_ARM64_NEON`, `ARCH_APPLE_FIRESTORM`/`ICESTORM`, `ARCH_APPLE_SUPER`/`PERFORMANCE`/`EFFICIENCY`, `ARCH_PORTABLE`), plus orthogonal accelerator ISAs (`ACCEL_APPLE_SME2`, `ACCEL_APPLE_METAL4`, `ACCEL_CUDA_SM`) and derived capability macros (`ARCH_HAS_*`, `ACCEL_HAS_*`).
+  2. **Layer 2 — Hierarchical Platform, Cluster & NUMA Topology (`PLAT_*` + `OptPlatformTopology`)**: Compositional core-count & cache/NUMA topology descriptors grounded in **`hwloc` (`Package → NUMANode → Group/CCD/DSU → L3Cache → L2Cache → Core(ARCH_*)` + `cpukinds`) + ACPI (`PPTT`/`SRAT`/`SLIT`/`HMAT`) + AMD `NPSx(nodes, cores_per_node, mem_channels_per_node)`** notation (e.g., `EPYC_9B45 = 16 × ELDORA` where `ELDORA = 8 × ZEN5`, `NPS1(1,128,12)` / `NPS2(2,64,6)` / `NPS4(4,32,3)`; `N1X = 2 × HALF_N1X` where `HALF_N1X = 5 × CORTEX_X925 + 5 × CORTEX_A725`; `APPLE_M6 = 2 × SUPER + 4 × PERFORMANCE + 6 × EFFICIENCY`). Compile-time `--with-platform=<plat>` derives the required Layer 1 `ARCH_*`/`ACCEL_*` set and embeds default topology, while runtime discovery (`libhwloc` / ACPI+sysfs / macOS `sysctl`) detects live BIOS NPS mode, cgroup masks, and per-CPU core types — eliminating all hardcoded `5t`/`8t`/`10t` magic numbers.
+  3. **Layer 3 — Pure Feature Flags (`NGSPICE_OPT_*`) + Boolean Dispatch (`NGSPICE_OPT_<FEATURE> && ARCH_<CAP>`) + 8 User-Facing Profiles**: Completely platform-agnostic feature switches (`NGSPICE_OPT_SIMD`, `NGSPICE_OPT_KLU_JIT`, `NGSPICE_OPT_KLU_GPU_OFFLOAD`, `NGSPICE_OPT_KLU_DENSE_TAIL`, `NGSPICE_OPT_KLU_DD`, etc.) guaranteeing `NGSPICE_OPT_SIMD=0` compiles 100% scalar on **every** core/platform, topped by centralized `opt_runtime.{c,h}` and 8 profiles (`strict`, `std-1t`, `fast-1t`, `pvt-batch`, `mt-hybrid`, `sls-mc`, `sls-manycore`, `sls-gpu`).
+  4. **7-PR Phased Collapse Roadmap** backed by an automated `ARCH_* × PLAT_* × NGSPICE_OPT_*` CI build matrix.
 
 ---
 
@@ -197,81 +197,217 @@ Every single hazard below was verified directly in the git trees across Slices 1
 17. **macOS `nglib_cache.h` regression in `opt/AHJ11488B` & `USE_OMP`-gated 1T macOS QoS**: `n1x` lacks `#elif defined(__APPLE__) st->st_mtimespec` (won't compile on macOS), and `ngspice_apple_init_qos` is inside `#ifdef USE_OMP` (1T `--disable-openmp` macOS builds miss QoS boost).
 18. **3-way `klu_refactor.c` dense-tail conflict + 70% host-orchestrator duplication + 3 divergent ARM64 spin-wait policies**: `klu_apple_sme2.h`, `klu_apple_metal.h`, and `klu_cuda_dense_tail.h` inject directly into `klu_refactor.c` and duplicate identical dense-tail Schur bookkeeping (`u_ext_len`, `j_c21_split`, `heavy_j_slot`, `D_delta`, `U12_heavy`, `dU_heavy`, `sep_A_prev`).
 
-### 3.3 Core Architectural Pillar: 2-Axis Orthogonal Flag Algebra (`NGSPICE_OPT_<FEATURE> && ARCH_<PLATFORM>`)
+### 3.3 Core Architectural Pillar: 3-Layer Orthogonal Architecture
 
-Today's branches conflate **what optimization is enabled** with **what hardware it runs on** (e.g., `NGSPICE_OPT_ZEN4` mixes "BSIM4 SIMD enabled" with "Zen 4 AVX-512", while `NGSPICE_OPT_APPLE` mixes "ARM64 NEON" with "macOS QoS" and "Apple M6"). To make every feature strictly orthogonal across every machine, the unified branch separates compile-time configuration into **two strictly independent boolean axes** evaluated in `src/include/ngspice/opt_config.h`:
+Today's branches conflate three distinct engineering concerns into single macros: **(1) CPU/accelerator ISA & microarchitecture** (e.g., `NGSPICE_OPT_ZEN4`, `NGSPICE_OPT_APPLE_M5`), **(2) SoC/server core counts, cache clusters, & NUMA geometry** (e.g., hardcoded `5t` N1X SpTRSV clamps or `8t` Zen CCD assumptions), and **(3) which optimization features are compiled in** (e.g., BSIM4 SIMD vs KLU JIT vs GPU dense-tail).
 
-> **Core Rule**: A feature macro (`NGSPICE_OPT_*`) **never** names a CPU or GPU; a platform macro (`ARCH_*`) **never** forces an optimization ON. Every hardware-specialized implementation path is selected strictly by the boolean product **`NGSPICE_OPT_<FEATURE> && ARCH_<PLATFORM_OR_CAP>`**.
+To keep the codebase minimal, future-proof, and strictly orthogonal across every CPU, heterogeneous SoC, multi-socket server, and GPU, the unified branch separates these into **three strictly independent layers**:
 
-#### Axis 1 — Platform / Microarchitecture & Accelerator Flags (`ARCH_*`)
+> **Core Invariants**:
+> 1. **Layer 1 (`ARCH_<CORE_CODENAME>` & `ACCEL_*`)** identifies **only CPU core microarchitectures and accelerator ISAs** — **never SoC/product marketing names** (no `ARCH_APPLE_M1`, `ARCH_APPLE_M5`, or `ARCH_N1X`) and never forces an optimization ON. Two cores share the same `ARCH_*` flag unless they differ in **ISA** or exhibit a **major SIMD/pipeline performance difference** requiring distinct kernel codegen.
+> 2. **Layer 2 (`PLAT_*` + `OptPlatformTopology`)** composes Layer 1 cores into **clusters (CCDs/DSUs), shared caches (L2/L3/SLC), memory channels, and standard NUMA descriptors (`hwloc` + ACPI `PPTT`/`SRAT`/`SLIT`/`HMAT` + `NPSx`)**. It governs core counts, cluster clamps, scheduling, and NUMA placement — **never** ISA intrinsics.
+> 3. **Layer 3 (`NGSPICE_OPT_*`)** toggles **platform-agnostic optimization features**. Every hardware-specialized kernel is gated strictly by **`NGSPICE_OPT_<FEATURE> && ARCH_<CAP>`** (or `ACCEL_<CAP>`), so `NGSPICE_OPT_SIMD=0` compiles 100% scalar on **every** core and platform.
 
-Selected via `./configure --with-arch=<platform>` (default `auto`, detecting host CPU/OS/compiler ISA) plus `--enable-arch-cuda` / `--enable-arch-metal` (auto on Apple M5+), with multi-core-class heterogeneous SoC composites supported natively:
+---
 
-| Flag (`opt_config.h`) | `--with-arch=` Token(s) | Target Hardware / Core Class | Auto-Detection / Prerequisites |
+#### 3.3.1 Layer 1 — Core Microarchitecture & Accelerator ISA (`ARCH_<CORE_CODENAME>` & `ACCEL_*`)
+
+Selected via `--with-arch=<core1>[,<core2>...]` (or automatically derived from Layer 2 `--with-platform=<plat>` / `auto`), plus orthogonal accelerator flags (`--enable-accel-sme2`, `--enable-accel-metal4`, `--enable-accel-cuda`):
+
+| Flag (`opt_config.h`) | Core / ISA Codename | ISA & Key Microarchitectural Spec | Why Distinct? (ISA vs Major Perf Diff) |
 |---|---|---|---|
-| **`ARCH_ZEN4`** | `zen4` | AMD Ryzen 7000 / EPYC Genoa (8c/CCD, AVX-512) | `__x86_64__ && __AVX512F__` (+ `znver4` / CPUID family `0x19`) |
-| **`ARCH_ZEN5`** | `zen5` | AMD Ryzen 9000 / EPYC Turin (8c/CCD, full-width 512b AVX-512) | `__x86_64__ && __AVX512F__` (+ `znver5` / CPUID family `0x1A`) |
-| **`ARCH_X86_AVX512`** | `x86-avx512` | Generic x86-64 AVX-512 (Intel Xeon SPR/EMR, generic `-mavx512f`) | Fallback when `__x86_64__ && __AVX512F__` and not Zen 4/5 |
-| **`ARCH_X86_AVX2`** | `x86-avx2` | Generic x86-64 AVX2/FMA3 (no AVX-512; supports Tier-A KLU JIT) | Fallback when `__x86_64__ && __AVX2__ && !__AVX512F__` |
-| **`ARCH_APPLE_M1`** | `apple-m1` *(aliases `apple-m2`, `apple-m3`)* | Apple Silicon M1–M3 (4-wide NEON, P+E 2-tier, no SME2) | `__APPLE__ && __aarch64__ && !__ARM_FEATURE_SME2` |
-| **`ARCH_APPLE_M4`** | `apple-m4` | Apple Silicon M4 (4-wide NEON + SME2 FMOPA, P+E 2-tier) | `__APPLE__ && __aarch64__ && __ARM_FEATURE_SME2` (M4) |
-| **`ARCH_APPLE_M5`** | `apple-m5` | Apple Silicon M5 (4-wide NEON + SME2 + Metal 4 Neural Accel) | `__APPLE__ && __aarch64__ && __ARM_FEATURE_SME2` (M5) |
-| **`ARCH_APPLE_M6_SUPER`** | `apple-m6-super` *(part of `apple-m6`)* | Apple M6 Super cores (wide 4×128b NEON + SME2, QoS tier 0) | `__APPLE__ && __aarch64__` (`hw.nperflevels >= 3`) |
-| **`ARCH_APPLE_M6_P`** | `apple-m6-p` *(part of `apple-m6`)* | Apple M6 Performance cores (4-wide NEON + SME2, QoS tier 1) | Part of composite `--with-arch=apple-m6` |
-| **`ARCH_APPLE_M6_E`** | `apple-m6-e` *(part of `apple-m6`)* | Apple M6 Efficiency cores (QoS tier 2, excluded from SpTRSV/IR) | Part of composite `--with-arch=apple-m6` |
-| **`ARCH_N1X_X925`** | `n1x-x925` *(part of `n1x`)* | NVIDIA N1X / Arm Cortex-X925 big cores (6×128b NEON + SVE `FEXPA`, 5c cluster) | `__linux__ && __aarch64__` (MIDR part `0xD85` or explicit) |
-| **`ARCH_N1X_A725`** | `n1x-a725` *(part of `n1x`)* | NVIDIA N1X / Arm Cortex-A725 little cores (low-footprint 2×128b NEON + SVE `FEXPA`) | Part of composite `--with-arch=n1x` (MIDR part `0xD87`) |
-| **`ARCH_ARM64_SERVER`** | `arm64-server` *(aliases `grace`, `neoverse`)* | Homogeneous many-core ARM64 server (Grace/Neoverse V2/V3/Ampere, 64–128c, NO 5t/10t clamp!) | `__linux__ && __aarch64__` (uniform `cpu_capacity` + `>= 32` cores) |
-| **`ARCH_ARM64_GENERIC`** | `arm64-generic` | Portable baseline AArch64 NEON (2-wide safe default, no SVE/SME2 assumptions) | Fallback when `__aarch64__ && __ARM_NEON` |
-| **`ARCH_PORTABLE`** | `portable` *(or `scalar`)* | Generic C99 CPU (RISC-V, x86 without AVX2, cross-build) | Fallback when none of the above match |
-| **`ARCH_APPLE_SME2`** | `--enable-arch-sme2` *(auto on M4/M5/M6)* | ARMv9.2+ SME2 FMOPA matrix engine (`__ARM_FEATURE_SME2 && __ARM_FEATURE_LOCALLY_STREAMING`) | Independent accelerator/ISA flag (can be `0` even on M6!) |
-| **`ARCH_APPLE_METAL`** | `--enable-arch-metal` *(auto on `__APPLE__ && __aarch64__`)* | Apple Metal 4 GPU Neural Accelerators (runtime `dlopen`, Ozaki-II FP64) | **Decoupled from `ARCH_APPLE_SME2`**! |
-| **`ARCH_CUDA`** | `--enable-arch-cuda` *(legacy alias `--enable-opt-cuda`, default `no`)* | NVIDIA CUDA GPU (`--with-cuda=DIR`, `--with-cuda-arch=ARCH`) | Composable with **any** host CPU (`ARCH_ZEN4`, `ARCH_N1X_*`, `ARCH_ARM64_SERVER`, `ARCH_X86_AVX512`) |
+| **`ARCH_ZEN4`** | AMD Zen 4 (**Persephone**; compact Zen 4c **Dionysus**) | x86-64 AVX-512F/DQ/BW/VL via **double-pumped 256-bit** FPU; 32 KiB L1i / 32 KiB L1d, 1 MiB L2 | Baseline AMD AVX-512 core (`znver4`) |
+| **`ARCH_ZEN5`** | AMD Zen 5 (**Nirvana**; compact Zen 5c **Prometheus**) | x86-64 AVX-512F/DQ/BW/VL via **native full-width 512-bit** FPU; 32 KiB L1i / **48 KiB L1d**, 1 MiB L2 | **Major perf diff** vs Persephone: 2× native 512b FP64 throughput + 1.5× L1d (`znver5`) |
+| **`ARCH_X86_AVX512`** | Generic x86-64 AVX-512 (e.g., Intel Golden Cove / Granite Rapids) | x86-64 AVX-512F/DQ/BW/VL (generic `-mavx512f`) | Generic ISA class when non-AMD or cross-building |
+| **`ARCH_X86_AVX2`** | Generic x86-64 AVX2/FMA3 (e.g., Intel **Broadwell**, Skylake, Zen 2/3) | x86-64 AVX2 + FMA3, **no AVX-512** (supports Tier-A AVX2 KLU JIT) | **ISA diff**: lacks AVX-512F |
+| **`ARCH_CORTEX_X925`** | Arm Cortex-X925 (**Blackhawk**, MIDR `0x410FD85`) | ARMv9.2-A + NEON + SVE/SVE2 128b (`FEXPA`), **6×128-bit** unified FP/ASIMD pipes; 64K L1i/64K L1d, 2 MiB L2 | **Major perf diff**: 6×128b pipeline saturates 9-stage fissioned `BSIM4Soa24` & 6×128b JIT |
+| **`ARCH_CORTEX_A725`** | Arm Cortex-A725 (**Chaberton**, MIDR `0x410FD87`) | Identical ARMv9.2-A + SVE/SVE2 128b (`FEXPA`), **2×128-bit** FP/ASIMD pipes; 64K L1i/64K L1d, 512 KiB L2 | **Major perf diff** vs Blackhawk: 3× narrower SIMD → `BSIM4Soa24` spills; 2×128b NEON wins |
+| **`ARCH_ARM64_SVE2`** | Generic Server ARMv9 SVE2 (e.g., Neoverse V2 **Demeter** / V3 **Poseidon**) | ARMv9-A + NEON + SVE2 128b (`FEXPA`), **4×128-bit** FP/ASIMD pipes; 64K L1, 1–2 MiB L2 | **Perf/ISA class** for homogeneous many-core ARMv9 servers (4×128b + SVE `FEXPA`) |
+| **`ARCH_ARM64_NEON`** | Generic Baseline AArch64 NEON (ARMv8.0–8.4) | ARMv8-A + 128b NEON, **no SVE/SME2**; safe 2-wide default | **ISA diff**: lacks SVE `FEXPA` and SME2 |
+| **`ARCH_APPLE_FIRESTORM`** | Apple **Firestorm** P-core *(covers ISA-equivalent M2 **Avalanche** & M3 **Everest** P-cores)* | ARMv8.5/8.6-A + **4×128-bit** NEON, **no SME2**; 192K L1i / 128K L1d | **ISA diff** vs Super: pre-ARMv9.2 (no SME2); M1/M2/M3 P-cores share identical NEON ISA & 4w pipeline |
+| **`ARCH_APPLE_ICESTORM`** | Apple **Icestorm** E-core *(covers M2 **Blizzard** & M3 **Sawtooth** E-cores)* | ARMv8.5/8.6-A + **2×128-bit** NEON, **no SME2**; 128K L1i / 64K L1d | **Major perf diff** vs Firestorm: 2× narrower SIMD & lower throughput tier |
+| **`ARCH_APPLE_SUPER`** | Apple **Super Core** *(ARMv9.2-A flagship wide core: M4 P-core, M5/M6 Super core)* | ARMv9.2-A + **4×128-bit** NEON + **SME2**; 192K L1i / 128K L1d (up to 4.8 GHz, +1.5 MiB priv L2 on M6) | **ISA diff** vs Firestorm (adds ARMv9.2 + SME2); top QoS/ST-throughput tier |
+| **`ARCH_APPLE_PERFORMANCE`** | Apple **Performance Core** *(M6 middle-tier core, ~½ Super area)* | ARMv9.2-A + NEON + **SME2**; shares cluster L2 with Super cores | **Major perf/tier diff** vs Super: middle throughput tier (QoS tier 1) |
+| **`ARCH_APPLE_EFFICIENCY`** | Apple **Efficiency Core** *(ARMv9.2-A E-core: M4/M5/M6 E-core)* | ARMv9.2-A + 2×128-bit NEON; 128K L1i / 64K L1d | **Major perf/tier diff**: background/low-power tier (excluded from barrier-heavy SpTRSV/IR) |
+| **`ARCH_PORTABLE`** | Portable ISO C99 Scalar | No ISA assumptions (RISC-V, legacy x86, strict cross-compile) | Portable scalar baseline |
 
-**Derived Architecture Capability Macros** (computed automatically in `opt_config.h` from `ARCH_*` + compiler ISA safety checks):
+**Orthogonal Accelerator ISAs (`ACCEL_*`)** — completely decoupled from CPU core `ARCH_*`:
+
+| Flag (`opt_config.h`) | `./configure` Toggle | Accelerator ISA / Execution Engine | Composability |
+|---|---|---|---|
+| **`ACCEL_APPLE_SME2`** | `--enable-accel-sme2` *(auto on `ARCH_APPLE_SUPER` / `PERFORMANCE`)* | ARMv9.2-A SME2 FMOPA streaming matrix tile engine (`__ARM_FEATURE_SME2 && __ARM_FEATURE_LOCALLY_STREAMING`) | Independent toggle (can be `0` even on M4/M5/M6) |
+| **`ACCEL_APPLE_METAL4`** | `--enable-accel-metal4` *(auto on macOS ARM64; runtime `dlopen` check)* | Apple Metal 4 GPU Neural Accelerators (`mpp::tensor_ops::matmul2d` Ozaki-II FP64 on UMA) | **Decoupled from `ACCEL_APPLE_SME2`**; works standalone or composed |
+| **`ACCEL_CUDA_SM`** | `--enable-accel-cuda` (`--with-cuda=DIR`, `--with-cuda-arch=sm_XX`) | NVIDIA CUDA Streaming Multiprocessors (cuBLAS FP32+IR / Ozaki FP64 / Native FP64) | Composable with **any** host CPU (`ARCH_ZEN4/5`, `ARCH_CORTEX_X925`, `ARCH_ARM64_SVE2`, `ARCH_X86_*`) |
+
+**Derived Layer-1 Capability Macros** (computed automatically in `opt_config.h` with compiler ISA safety clamps):
 
 ```c
-/* Composite SoC shorthand flags */
-#define ARCH_X86_ANY_AVX512   (ARCH_ZEN4 || ARCH_ZEN5 || ARCH_X86_AVX512)
-#define ARCH_APPLE_M6         (ARCH_APPLE_M6_SUPER || ARCH_APPLE_M6_P || ARCH_APPLE_M6_E)
-#define ARCH_APPLE_ANY        (ARCH_APPLE_M1 || ARCH_APPLE_M4 || ARCH_APPLE_M5 || ARCH_APPLE_M6)
-#define ARCH_N1X_ANY          (ARCH_N1X_X925 || ARCH_N1X_A725)
-#define ARCH_ARM64_ANY        (ARCH_APPLE_ANY || ARCH_N1X_ANY || ARCH_ARM64_SERVER || ARCH_ARM64_GENERIC)
+/* Derived CPU SIMD & Microarchitecture Capabilities (never name a SoC!) */
+#define ARCH_X86_ANY_AVX512     (ARCH_ZEN4 || ARCH_ZEN5 || ARCH_X86_AVX512)
+#define ARCH_APPLE_LARGE_ANY    (ARCH_APPLE_FIRESTORM || ARCH_APPLE_SUPER || ARCH_APPLE_PERFORMANCE)
+#define ARCH_APPLE_ANY          (ARCH_APPLE_LARGE_ANY || ARCH_APPLE_ICESTORM || ARCH_APPLE_EFFICIENCY)
+#define ARCH_ARM64_ANY          (ARCH_CORTEX_X925 || ARCH_CORTEX_A725 || ARCH_ARM64_SVE2 || ARCH_ARM64_NEON || ARCH_APPLE_ANY)
 
-/* Derived Hardware Capabilities (each safety-clamped to compiler ISA macros!) */
-#define ARCH_HAS_AVX512       (ARCH_X86_ANY_AVX512 && defined(__AVX512F__) && defined(__GNUC__))
-#define ARCH_HAS_AVX2         ((ARCH_X86_ANY_AVX512 || ARCH_X86_AVX2) && defined(__AVX2__))
-#define ARCH_HAS_NEON         (ARCH_ARM64_ANY && defined(__aarch64__) && defined(__ARM_NEON))
-#define ARCH_HAS_6X128_PIPES  (ARCH_HAS_NEON && (ARCH_N1X_X925 || ARCH_ARM64_SERVER))
-#define ARCH_HAS_4X128_APPLE  (ARCH_HAS_NEON && ARCH_APPLE_ANY)
-#define ARCH_HAS_SVE_FEXPA    (ARCH_HAS_NEON && (ARCH_N1X_ANY || ARCH_ARM64_SERVER) && defined(__ARM_FEATURE_SVE))
-#define ARCH_HAS_SME2         (ARCH_APPLE_SME2 && defined(__APPLE__) && defined(__ARM_FEATURE_SME2) && defined(__ARM_FEATURE_LOCALLY_STREAMING))
-#define ARCH_HAS_METAL4       (ARCH_APPLE_METAL && defined(__APPLE__) && defined(__aarch64__))
-#define ARCH_HAS_CUDA         (ARCH_CUDA)
-#define ARCH_IS_HYBRID        ((ARCH_N1X_X925 && ARCH_N1X_A725) || (ARCH_APPLE_ANY))
-#define ARCH_OS_APPLE         (defined(__APPLE__))
-#define ARCH_OS_LINUX         (defined(__linux__))
+#define ARCH_HAS_AVX512         (ARCH_X86_ANY_AVX512 && defined(__AVX512F__) && defined(__GNUC__))
+#define ARCH_HAS_NATIVE_512B    (ARCH_HAS_AVX512 && ARCH_ZEN5)
+#define ARCH_HAS_AVX2           ((ARCH_X86_ANY_AVX512 || ARCH_X86_AVX2) && defined(__AVX2__))
+#define ARCH_HAS_NEON           (ARCH_ARM64_ANY && defined(__aarch64__) && defined(__ARM_NEON))
+#define ARCH_HAS_6X128_PIPES    (ARCH_HAS_NEON && ARCH_CORTEX_X925)
+#define ARCH_HAS_4X128_PIPES    (ARCH_HAS_NEON && (ARCH_APPLE_LARGE_ANY || ARCH_ARM64_SVE2))
+#define ARCH_HAS_2X128_PIPES    (ARCH_HAS_NEON && (ARCH_CORTEX_A725 || ARCH_APPLE_ICESTORM || ARCH_APPLE_EFFICIENCY || ARCH_ARM64_NEON))
+#define ARCH_HAS_SVE_FEXPA      (ARCH_HAS_NEON && (ARCH_CORTEX_X925 || ARCH_CORTEX_A725 || ARCH_ARM64_SVE2) && defined(__ARM_FEATURE_SVE))
 
-/* Default compile-time tuning hints (overridden at runtime by topology probe & env!) */
-#if ARCH_N1X_X925 && !ARCH_ARM64_SERVER
-#  define ARCH_SPTRSV_DEFAULT_THREADS  5
-#elif ARCH_ZEN4 || ARCH_ZEN5
-#  define ARCH_SPTRSV_DEFAULT_THREADS  8
-#else
-#  define ARCH_SPTRSV_DEFAULT_THREADS  0  /* 0 = runtime topology probe (L3 cluster / large cores) */
-#endif
+/* Derived Accelerator Capabilities */
+#define ACCEL_HAS_SME2          (ACCEL_APPLE_SME2 && defined(__APPLE__) && defined(__ARM_FEATURE_SME2) && defined(__ARM_FEATURE_LOCALLY_STREAMING))
+#define ACCEL_HAS_METAL4        (ACCEL_APPLE_METAL4 && defined(__APPLE__) && defined(__aarch64__))
+#define ACCEL_HAS_CUDA          (ACCEL_CUDA_SM)
+
+/* Multi-core-class binary predicate (true when >= 2 distinct core microarchitectures are compiled in) */
+#define ARCH_IS_MULTI_CORE_CLASS \
+    (((ARCH_CORTEX_X925) + (ARCH_CORTEX_A725) + (ARCH_APPLE_FIRESTORM) + (ARCH_APPLE_ICESTORM) + \
+      (ARCH_APPLE_SUPER) + (ARCH_APPLE_PERFORMANCE) + (ARCH_APPLE_EFFICIENCY)) > 1)
+#define ARCH_OS_APPLE           (defined(__APPLE__))
+#define ARCH_OS_LINUX           (defined(__linux__))
 ```
 
-#### Axis 2 — Pure Platform-Agnostic Feature Flags (`NGSPICE_OPT_*`)
+---
 
-Every feature flag is `0` or `1` via `--enable-opt-<feature>` / `--disable-opt-<feature>` (defaulting from `--enable-opt-general=yes|no` unless explicitly overridden). **Zero platform or ISA names appear in Axis 2**:
+#### 3.3.2 Layer 2 — Hierarchical Platform, Cluster & Standard `hwloc`/ACPI/`NPSx` Topology (`PLAT_*`)
+
+Instead of encoding core counts or SoC product names into `ARCH_*`, **Layer 2** defines how Layer 1 cores assemble into **clusters/dies (CCDs/DSUs), cache hierarchies, memory controllers, and NUMA domains** using three aligned industry standards:
+
+1. **`hwloc` (Portable Hardware Locality) Object Tree & `cpukinds` Standard**:
+   - Canonical containment tree: `Machine → Package → NUMANode(mem, channels) → Group(CCD/DSU) → L3Cache(bytes) → L2Cache(bytes) → Core(ARCH_*) → PU(smt)`.
+   - Homogeneous platforms serialize directly to standard **`hwloc` synthetic topology strings** (`hwloc_topology_set_synthetic()`), while asymmetric/heterogeneous platforms (asymmetric L3 on N1X; 2-tier/3-tier cores + shared cluster L2 on Apple Silicon) use **`hwloc` v2.4+ XML + `cpukinds`** (`hwloc_cpukinds_register()`, mapping each core set to its `ARCH_*` ID, frequency/efficiency rank, and cache domain).
+2. **ACPI Firmware Topology Tables (`PPTT`, `SRAT`, `SLIT`, `HMAT`)** *(and macOS `sysctl hw.perflevel*` / DeviceTree)*:
+   - **`PPTT`** (Processor Properties Topology Table): authoritative Package → Die/Cluster → Core → L1i/L1d/L2/L3 cache sharing tree (Linux `/sys/devices/system/cpu/cpu*/cache/index*`).
+   - **`SRAT`** (System Resource Affinity Table): processor-to-NUMA-domain and DRAM-range affinity (`/sys/devices/system/node/node*`).
+   - **`SLIT`** (System Locality Information Table): inter-NUMA distance matrix (e.g., `10` local, `12` intra-socket NPS2/4, `32` cross-socket).
+   - **`HMAT`** (Heterogeneous Memory Attribute Table): memory channel bandwidth/latency attributes (DDR5 RDIMM vs LPDDR5X UMA).
+3. **AMD / Server `NPSx(nodes, cores_per_node, mem_channels_per_node)` NUMA Notation**:
+   - Compact, exact parameterization of socket-level NUMA partitioning: **`NPS1(1, C, M)`**, **`NPS2(2, C/2, M/2)`**, **`NPS4(4, C/4, M/4)`**, where a dual-socket server scales cleanly as `2 × NPSx(...)`.
+
+##### Compositional Cluster Building Blocks (CCDs / DSUs / Core Complexes)
+
+| Cluster Token | Composition (Layer 1 Cores) | SMT | L1i / L1d (per core) | L2 Cache | Shared Cluster L3 / LLC | Notes |
+|---|---|---:|---|---|---|---|
+| **`CLUSTER_DURANGO`** | `8 × ARCH_ZEN4` (*Persephone*) | 2 | 32 KiB / 32 KiB | 1 MiB priv/core | **32 MiB** shared L3 | AMD Zen 4 CCD (Dragon Range / Genoa) |
+| **`CLUSTER_DURANGO_X3D`** | `8 × ARCH_ZEN4` (*Persephone*) | 2 | 32 KiB / 32 KiB | 1 MiB priv/core | **96 MiB** shared L3 (32M + 64M V-Cache) | AMD Zen 4 3D V-Cache CCD (Genoa-X) |
+| **`CLUSTER_ELDORA`** | `8 × ARCH_ZEN5` (*Nirvana*) | 2 | 32 KiB / **48 KiB** | 1 MiB priv/core | **32 MiB** shared L3 | AMD Zen 5 CCD (Fire Range / Turin) |
+| **`CLUSTER_HALF_N1X_C0`** | `5 × ARCH_CORTEX_X925` + `5 × ARCH_CORTEX_A725` | 1 | 64 KiB / 64 KiB | 2 MiB (X925) / 512 KiB (A725) | **8 MiB** shared DSU L3 | NVIDIA N1X Cluster 0 (`cpu0–9`: 5×A725 + 5×X925) |
+| **`CLUSTER_HALF_N1X_C1`** | `5 × ARCH_CORTEX_X925` + `5 × ARCH_CORTEX_A725` | 1 | 64 KiB / 64 KiB | 2 MiB (X925) / 512 KiB (A725) | **16 MiB** shared DSU L3 | NVIDIA N1X Cluster 1 (`cpu10–19`: preferred 1-cluster L3!) |
+| **`CLUSTER_APPLE_M1_P`** | `4 × ARCH_APPLE_FIRESTORM` | 1 | 192 KiB / 128 KiB | **12 MiB** shared L2 | *(8 MiB SoC SLC)* | Apple M1 P-cluster |
+| **`CLUSTER_APPLE_M1_E`** | `4 × ARCH_APPLE_ICESTORM` | 1 | 128 KiB / 64 KiB | **4 MiB** shared L2 | *(8 MiB SoC SLC)* | Apple M1 E-cluster |
+| **`CLUSTER_APPLE_M6_SP`** | `2 × ARCH_APPLE_SUPER` + `4 × ARCH_APPLE_PERFORMANCE` | 1 | 192 KiB / 128 KiB | **20 MiB** shared L2 *(+1.5 MiB priv/Super)* | *(16 MiB SoC SLC)* | Apple M6 Super+Performance cluster (verified `Mac18,1`) |
+| **`CLUSTER_APPLE_M6_E`** | `6 × ARCH_APPLE_EFFICIENCY` | 1 | 128 KiB / 64 KiB | **4 MiB** shared L2 | *(16 MiB SoC SLC)* | Apple M6 Efficiency cluster |
+| **`CLUSTER_BROADWELL_6C`** | `6 × ARCH_X86_AVX2` (*Broadwell*) | 2 | 32 KiB / 32 KiB | 256 KiB priv/core | **15 MiB** shared L3 | Intel Xeon E5-1650 v4 ring |
+| **`CLUSTER_GRACE_72C`** | `72 × ARCH_ARM64_SVE2` (*Neoverse V2*) | 1 | 64 KiB / 64 KiB | 1 MiB priv/core | **114 MiB** mesh L3 | Homogeneous ARMv9 server reference |
+
+##### Verified Platform Topology Catalog (All Benchmarked & Target Systems)
+
+Every machine present in `ngspice-bench/results/*.json` (plus ARM64 server reference) maps cleanly into one compositional table:
+
+| Platform Token (`--with-platform=`) | Compositional Definition | Total Cores (P/L) | Supported `NPSx(nodes, cores, ch)` Modes | Cache Hierarchy (Total LLC / Cluster) | Memory Subsystem & Accelerators | Standard `hwloc` Representation (Synthetic / `cpukinds`) |
+|---|---|---|---|---|---|---|
+| **`PLAT_EPYC_9B45`** (`epyc-9b45`) | **`16 × CLUSTER_ELDORA`** (`128 × ARCH_ZEN5`) | 128c / 256t | **`NPS1(1, 128, 12)`**<br>**`NPS2(2, 64, 6)`**<br>**`NPS4(4, 32, 3)`** | **512 MiB** L3 (`16 × 32 MiB`), 128 MiB L2, 48K L1d | 12-ch DDR5 RDIMM (~576 GB/s); optional `ACCEL_CUDA_SM` | NPS4: `Package:1 NUMANode:4 L3Cache:4(size=32MiB) L2Cache:8(size=1MiB) Core:1 PU:2`<br>*(2-socket GCE `2×EPYC_9B45`: `Package:2 ...`)* |
+| **`PLAT_EPYC_9684X`** (`epyc-9684x`) | **`12 × CLUSTER_DURANGO_X3D`** (`96 × ARCH_ZEN4`) | 96c / 192t | **`NPS1(1, 96, 12)`**<br>**`NPS2(2, 48, 6)`**<br>**`NPS4(4, 24, 3)`** | **1,152 MiB** L3 (`12 × 96 MiB` 3D V-Cache), 96 MiB L2, 32K L1d | 12-ch DDR5-4800 ECC (~460.8 GB/s) | NPS4: `Package:1 NUMANode:4 L3Cache:3(size=96MiB) L2Cache:8(size=1MiB) Core:1 PU:2` |
+| **`PLAT_RYZEN_9955HX`** (`ryzen-9955hx`) | **`2 × CLUSTER_ELDORA`** (`16 × ARCH_ZEN5`) | 16c / 32t | **`NPS1(1, 16, 2)`** | **64 MiB** L3 (`2 × 32 MiB`), 16 MiB L2, 48K L1d | 2-ch DDR5 SO-DIMM | `Package:1 NUMANode:1 L3Cache:2(size=32MiB) L2Cache:8(size=1MiB) Core:1 PU:2` |
+| **`PLAT_RYZEN_7940HX`** (`ryzen-7940hx`) | **`2 × CLUSTER_DURANGO`** (`16 × ARCH_ZEN4`) | 16c / 32t | **`NPS1(1, 16, 2)`** | **64 MiB** L3 (`2 × 32 MiB`), 16 MiB L2, 32K L1d | 2-ch DDR5-4800 SO-DIMM | `Package:1 NUMANode:1 L3Cache:2(size=32MiB) L2Cache:8(size=1MiB) Core:1 PU:2` |
+| **`PLAT_XEON_E5_1650V4`** (`xeon-broadwell`) | **`1 × CLUSTER_BROADWELL_6C`** (`6 × ARCH_X86_AVX2`) | 6c / 12t | **`NPS1(1, 6, 4)`** | **15 MiB** L3, 1.5 MiB L2, 32K L1d | 4-ch DDR4 ECC | `Package:1 NUMANode:1 L3Cache:1(size=15MiB) L2Cache:6(size=256KiB) Core:1 PU:2` |
+| **`PLAT_N1X`** (`n1x`) | **`2 × HALF_N1X`** (`HALF_N1X_C0 + HALF_N1X_C1`; `10 × X925 + 10 × A725`) | 20c / 20t | **`NPS1(1, 20, 8×32b UMA)`** | **24 MiB** asymmetric L3 (`8 MiB` C0 + `16 MiB` C1), 2M/512K L2, 64K L1d | 256-bit LPDDR5X UMA (~273–300 GB/s) + Blackwell `ACCEL_CUDA_SM` | `hwloc` XML + 2 `cpukinds` (`Blackhawk` eff=1, `Chaberton` eff=0) under asymmetric `L3Cache(8MiB)` + `L3Cache(16MiB)` |
+| **`PLAT_APPLE_M1`** (`apple-m1`) | **`CLUSTER_APPLE_M1_P + CLUSTER_APPLE_M1_E`** (`4 × FIRESTORM + 4 × ICESTORM`) | 8c / 8t | **`NPS1(1, 8, 4×32b UMA)`** | **12 MiB** P-L2 + **4 MiB** E-L2 + **8 MiB** SLC | 128-bit LPDDR4X UMA (68.25 GB/s); no SME2/Metal 4 | `hwloc` XML + 2 `cpukinds` (`Firestorm` eff=1, `Icestorm` eff=0) under `L2Cache(12MiB)` + `L2Cache(4MiB)` |
+| **`PLAT_APPLE_M6`** (`apple-m6`) | **`CLUSTER_APPLE_M6_SP + CLUSTER_APPLE_M6_E`** (`2 × SUPER + 4 × PERFORMANCE + 6 × EFFICIENCY`) | 12c / 12t | **`NPS1(1, 12, 4×32b UMA)`** | **20 MiB** Super+P L2 (`+2×1.5M` Super priv) + **4 MiB** E-L2 + **16 MiB** SLC | LPDDR5X UMA (~170 GB/s) + `ACCEL_APPLE_SME2` + `ACCEL_APPLE_METAL4` | `hwloc` XML + 3 `cpukinds` (`Super` eff=2, `Performance` eff=1, `Efficiency` eff=0) under `L2Cache(20MiB)` + `L2Cache(4MiB)` |
+| **`PLAT_GRACE_72C`** (`grace`) | **`1 × CLUSTER_GRACE_72C`** (`72 × ARCH_ARM64_SVE2`) | 72c / 72t | **`NPS1(1, 72, 16×32b)`** | **114 MiB** mesh L3, 72 MiB L2, 64K L1d | 512-bit LPDDR5X (~500 GB/s) + NVLink-C2C `ACCEL_CUDA_SM` | `Package:1 NUMANode:1 L3Cache:1(size=114MiB) L2Cache:72(size=1MiB) Core:1 PU:1` |
+
+*(Apple M4/M5 base platforms follow the exact same compositional template: `4 × ARCH_APPLE_SUPER + 6 × ARCH_APPLE_EFFICIENCY` [16 MiB Super L2 + 4 MiB E-L2 + 8 MiB SLC], with M5 adding `ACCEL_APPLE_METAL4`.)*
+
+##### Declarative C Topology Schema (`src/include/ngspice/opt_topology.h`)
+
+```c
+/* Layer 1 core enum (indexed directly by Layer 2 topology & runtime per-CPU dispatch) */
+typedef enum {
+    OPT_ARCH_PORTABLE = 0,
+    OPT_ARCH_X86_AVX2, OPT_ARCH_X86_AVX512, OPT_ARCH_ZEN4, OPT_ARCH_ZEN5,
+    OPT_ARCH_ARM64_NEON, OPT_ARCH_ARM64_SVE2, OPT_ARCH_CORTEX_A725, OPT_ARCH_CORTEX_X925,
+    OPT_ARCH_APPLE_ICESTORM, OPT_ARCH_APPLE_FIRESTORM,
+    OPT_ARCH_APPLE_EFFICIENCY, OPT_ARCH_APPLE_PERFORMANCE, OPT_ARCH_APPLE_SUPER
+} OptCoreArchId;
+
+typedef struct {
+    OptCoreArchId arch_id;         /* Layer 1 core microarchitecture */
+    int           count;           /* Physical cores of this class in this cluster */
+    int           smt_ways;        /* Hardware threads per core (1 or 2) */
+    int           perf_tier;       /* hwloc cpukind rank: 0=eff/little, 1=perf/big, 2=super */
+    int           l1i_kib, l1d_kib, l2_priv_kib;
+} OptCoreGroupDesc;
+
+typedef struct {
+    const char      *name;         /* "ELDORA", "DURANGO_X3D", "HALF_N1X_C1", "APPLE_M6_SP" */
+    int              n_groups;
+    OptCoreGroupDesc groups[3];    /* Up to 3 core tiers per cluster */
+    int              l2_shared_kib;/* Shared cluster L2 (Apple: 12288 / 20480 KiB; 0 if priv) */
+    int              l3_shared_kib;/* Shared cluster L3 (32768 / 98304 / 8192 / 16384 KiB) */
+} OptClusterDesc;
+
+typedef struct {
+    int nps_mode;                  /* 1, 2, or 4 (NPS1 / NPS2 / NPS4) */
+    int numa_nodes;                /* NUMA domains per socket */
+    int cores_per_node;            /* Physical cores per NUMA domain */
+    int mem_channels_per_node;     /* Memory channels (or 32-bit UMA sub-channels) per domain */
+    int is_uma;                    /* 1 on Apple Silicon / N1X unified memory */
+} OptNumaDesc;
+
+typedef struct {
+    const char     *platform_name; /* "EPYC_9B45", "N1X", "APPLE_M6", "RUNTIME_PROBED" */
+    int             sockets;
+    int             n_clusters_per_socket;
+    OptClusterDesc  clusters[32];  /* Composed CCDs/DSUs/core complexes */
+    int             slc_kib;       /* System-Level Cache (Apple SLC, 0 on x86/N1X) */
+    OptNumaDesc     active_numa;   /* Active BIOS/OS NPSx(nodes, cores_per_node, channels) */
+    int             is_hybrid;     /* 1 iff >= 2 distinct perf_tiers exist */
+    int             primary_llc_big_cores; /* Largest single-LLC big/perf core count */
+    OptCoreArchId   cpu_arch[512]; /* Per-OS-CPU runtime core microarch (for hybrid dispatch) */
+} OptPlatformTopology;
+
+/* Compositional compile-time definitions (selected via --with-platform=...) */
+#define CLUSTER_ELDORA        { "ELDORA", 1, {{ OPT_ARCH_ZEN5, 8, 2, 1, 32, 48, 1024 }}, 0, 32768 }
+#define CLUSTER_DURANGO_X3D   { "DURANGO_X3D", 1, {{ OPT_ARCH_ZEN4, 8, 2, 1, 32, 32, 1024 }}, 0, 98304 }
+#define CLUSTER_HALF_N1X(nm, l3kb) \
+    { (nm), 2, { { OPT_ARCH_CORTEX_X925, 5, 1, 1, 64, 64, 2048 }, \
+                 { OPT_ARCH_CORTEX_A725, 5, 1, 0, 64, 64,  512 } }, 0, (l3kb) }
+/* EPYC_9B45 = 16x ELDORA, NPS1(1,128,12) | NPS2(2,64,6) | NPS4(4,32,3)
+ * N1X       = CLUSTER_HALF_N1X("HALF_N1X_C0", 8192) + CLUSTER_HALF_N1X("HALF_N1X_C1", 16384)
+ * APPLE_M6  = { 2x SUPER + 4x PERFORMANCE, L2=20480K } + { 6x EFFICIENCY, L2=4096K }, SLC=16384K */
+```
+
+##### How Layer 2 Replaces Every Hardcoded Platform Hack at Runtime
+
+1. **Build-Time Derivation**: `--with-platform=n1x` automatically activates `ARCH_CORTEX_X925=1, ARCH_CORTEX_A725=1` (and optional `ACCEL_CUDA_SM`) and embeds `PLAT_N1X` as the static fallback descriptor. `--with-platform=epyc-9b45` activates `ARCH_ZEN5=1` and embeds `16 × ELDORA` (`NPS1/2/4`). `--with-platform=apple-m6` activates `ARCH_APPLE_SUPER=1, ARCH_APPLE_PERFORMANCE=1, ARCH_APPLE_EFFICIENCY=1, ACCEL_APPLE_SME2=1, ACCEL_APPLE_METAL4=1`.
+2. **Runtime Auto-Discovery Override (`ngspice_topo_init()`)**: At startup, `ngspice_topo_init()` queries (in order) optional `libhwloc` (`hwloc_topology_load` + `hwloc_cpukinds`), Linux ACPI/sysfs (`/sys/devices/system/node/node*`, `cache/index*/shared_cpu_list`, `cpu_capacity`, `regs/identification/midr_el1`), or macOS `sysctlbyname("hw.nperflevels", "hw.perflevel{0,1,2}.physicalcpu", "hw.l2cachesize")`, intersected with the live `sched_getaffinity()` / cgroup mask. This detects live BIOS **NPS1 vs NPS2 vs NPS4** and exact per-CPU `cpu_arch[]` with zero rebuilds!
+3. **Zero Hardcoded Magic Numbers in Solvers**:
+   ```c
+   const OptPlatformTopology *topo = ngspice_get_topo();
+   /* SpTRSV / IR / Chord 1-LLC clamp: 5 on N1X C1 (16MiB L3), 8 on ELDORA/DURANGO,
+    * 6 on Apple M6 (2 Super + 4 Perf sharing 20MiB L2), 72 on Grace — ZERO #ifdef hacks! */
+   int sptrsv_threads = MIN(omp_max_t, topo->primary_llc_big_cores);
+   /* Hybrid load-balancing: guided on big.LITTLE / 3-tier Apple, static on homogeneous */
+   omp_sched_t sched = topo->is_hybrid ? omp_sched_guided : omp_sched_static;
+   /* NUMA-aligned Domain Decomposition: align Hub-CCC V9 subdomains to active NPSx nodes */
+   int dd_numa_domains = topo->active_numa.numa_nodes; /* 1 (NPS1), 2 (NPS2), 4 (NPS4), 8 (2S-NPS4) */
+   ```
+
+---
+
+#### 3.3.3 Layer 3 — Pure Platform-Agnostic Feature Flags (`NGSPICE_OPT_*`) & Boolean Dispatch
+
+Every feature flag is `0` or `1` via `--enable-opt-<feature>` / `--disable-opt-<feature>` (defaulting from `--enable-opt-general=yes|no` unless explicitly overridden). **Zero CPU, SoC, or GPU names appear in Layer 3**:
 
 | Feature Flag (`opt_config.h`) | `./configure` Toggle | Default | What It Controls (Platform-Agnostic) |
 |---|---|---|---|
 | `NGSPICE_OPT_GENERAL` | `--enable-opt-general` | `yes` | Master portable optimization baseline (fast parser, pre-baked devices, lazy KLU refactor) |
-| **`NGSPICE_OPT_SIMD`** | `--enable-opt-simd` | `yes` | Master SIMD toggle across BSIM4, AC, KLU, DD, NI. **`=0` compiles 100% scalar on EVERY `ARCH_*`!** |
-| `NGSPICE_OPT_BSIM4_LUT` | `--enable-opt-bsim4-lut` | tracks `EXP_FAST` | 2D Bicubic Hermite Digital LUT surrogate (dispatch chooses AVX-512 vs ARM64 LUT via `ARCH_*`) |
-| `NGSPICE_OPT_BSIM4_FP32` | `--enable-opt-bsim4-fp32` | tracks `EXP_FAST` | FP32 RHS-only BSIM4 evaluator (dispatch chooses AVX-512 8w vs ARM64 24w/4w via `ARCH_*`) |
+| **`NGSPICE_OPT_SIMD`** | `--enable-opt-simd` | `yes` | Master SIMD toggle across BSIM4, AC, KLU, DD, NI. **`=0` compiles 100% scalar on EVERY `ARCH_*` / `PLAT_*`!** |
+| `NGSPICE_OPT_BSIM4_LUT` | `--enable-opt-bsim4-lut` | tracks `EXP_FAST` | 2D Bicubic Hermite Digital LUT surrogate (dispatch chooses AVX-512 vs ARM64 LUT via Layer 1 `ARCH_*`) |
+| `NGSPICE_OPT_BSIM4_FP32` | `--enable-opt-bsim4-fp32` | tracks `EXP_FAST` | FP32 RHS-only BSIM4 evaluator (dispatch chooses AVX-512 8w vs ARM64 24w/4w via Layer 1 `ARCH_*`) |
 | `NGSPICE_OPT_BSIM4_MRLATENT` | `--enable-opt-bsim4-mrlatent` | tracks `GENERAL` | Multi-rate BSIM4 latent freeze & Step0 delta-stamp |
 | `NGSPICE_OPT_BSIM4_OMP_GATHER` | `--enable-opt-bsim4-omp-gather` | tracks `GENERAL` | BSIM4 OpenMP gather stamping mode (`b4v{5,6}_omp_gather.h`) |
 | `NGSPICE_OPT_FAST_DEVICES` | `--enable-opt-fast-devices` | tracks `GENERAL` | Pre-baked RES, flat/deferred CAP, fast ASRC/DIO/VSRC/ISRC/VCVS, unified `CKTload` |
@@ -282,57 +418,53 @@ Every feature flag is `0` or `1` via `--enable-opt-<feature>` / `--disable-opt-<
 | `NGSPICE_OPT_KLU_JIT` | `--enable-opt-klu-jit` | `auto` (req `KLU`) | Two-tier KLU runtime JIT (Tier-A) + Flat-CSC/CSR (Tier-B) + Linear-First AMD + FP32-IR |
 | `NGSPICE_OPT_KLU_DD` | `--enable-opt-klu-dd` | tracks `GENERAL` (req `KLU && USE_OMP`) | N-Way Schur Domain Decomposition & Hub-CCC V8/V9 GMRES |
 | `NGSPICE_OPT_KLU_DENSE_TAIL` | `--enable-opt-klu-dense-tail` | tracks `KLU_PAR` | Dense-tail trailing Schur-complement host orchestrator & `KLUDenseTailOps` (e.g., SME2 / GPU) |
-| `NGSPICE_OPT_KLU_GPU_OFFLOAD` | `--enable-opt-klu-gpu-offload` | `auto` (req `KLU_DENSE_TAIL`) | Enables GPU backend dispatch (`ARCH_CUDA` or `ARCH_APPLE_METAL`) inside `KLUDenseTailOps` |
+| `NGSPICE_OPT_KLU_GPU_OFFLOAD` | `--enable-opt-klu-gpu-offload` | `auto` (req `KLU_DENSE_TAIL`) | Enables GPU backend dispatch (`ACCEL_CUDA_SM` or `ACCEL_APPLE_METAL4`) inside `KLUDenseTailOps` |
 | `NGSPICE_OPT_PVT_VM` | `--enable-opt-pvt-vm` | tracks `GENERAL` | Compiled-circuit 2048-LRU stash, probe-only output, warm DCOP |
 | `NGSPICE_OPT_PAR_FOREACH` | `--enable-opt-par-foreach` | `auto` (POSIX + `USE_OMP`) | Fork-parallel PVT `foreach` (`control_par_foreach.h`) |
 | `NGSPICE_OPT_PARAREAL` | `--enable-opt-parareal` | `auto` (POSIX + `USE_OMP`) | Fork-Parareal time-parallel transient (`dctran_parareal.h`) |
 | `NGSPICE_OPT_MNA_COMPILER` | `--enable-opt-mna-compiler` | tracks `EXP_FAST` | Pre-execution RC/SPEF contraction (`mna_compiler.{c,h}`) |
 | `NGSPICE_OPT_MSD_LIBERTY` | `--enable-opt-msd-liberty` | tracks `EXP_FAST` (req `XSPICE`) | Liberty std-cell-to-XSPICE digital partitioner (`ms_dig_part.{c,h}`) |
 | `NGSPICE_OPT_EXP_FAST` | `--enable-opt-exp-fast` | tracks `GENERAL` | Master gate for `.option exp_fast`, `COMPFAST`, relaxed digital tol, coarse AC |
-| `NGSPICE_OPT_TOPOLOGY_AFFINITY` | `--enable-opt-topology-affinity` | tracks `GENERAL` | Runtime topology probe, CCD rebind, ARM64 affinity heal, macOS QoS/blocktime, `ngspice_cpu_relax` |
+| `NGSPICE_OPT_TOPOLOGY_AFFINITY` | `--enable-opt-topology-affinity` | tracks `GENERAL` | Runtime `OptPlatformTopology` probe (`hwloc`/ACPI/sysfs/`sysctl`), CCD rebind, affinity heal, macOS QoS, `ngspice_cpu_relax` |
 | `NGSPICE_OPT_SPECTRE` | `--enable-opt-spectre` | `yes` | Native Spectre `.scs` parser & OSDI compatibility (`inp_spectre.{c,h}`) |
 | `NGSPICE_OPT_NGLIB_CACHE` | `--enable-opt-nglib-cache` | `auto` (`!_WIN32`) | `--precompile` / `.uselib` binary PDK cache (`nglib_cache.h`) |
 
-*Backward-compatibility mapping*: Legacy `--enable-opt-zen4` maps to `--with-arch=zen4 --enable-opt-simd`; `--enable-opt-apple` maps to `--with-arch=apple-m1 --enable-opt-simd`; `--enable-opt-apple-sme2` maps to `--enable-arch-sme2 --enable-opt-klu-dense-tail`; `--enable-opt-cuda` maps to `--enable-arch-cuda --enable-opt-klu-gpu-offload`.
+*Backward-compatibility mapping*: Legacy `--enable-opt-zen4` → `--with-arch=zen4 --enable-opt-simd`; `--enable-opt-apple` → `--with-arch=apple-firestorm --enable-opt-simd`; `--enable-opt-apple-sme2` → `--enable-accel-sme2 --enable-opt-klu-dense-tail`; `--enable-opt-apple-m5`/`m6` → `--with-platform=apple-m5`/`apple-m6`; `--enable-opt-cuda` → `--enable-accel-cuda --enable-opt-klu-gpu-offload`.
 
-#### Complete Boolean Dispatch Matrix (`NGSPICE_OPT_<FEATURE> && ARCH_<PLATFORM>`)
+##### Complete Boolean Dispatch Matrix (`NGSPICE_OPT_<FEATURE> && ARCH_<CAP> / ACCEL_<CAP>`)
 
 | Subsystem / Kernel | Exact Compile-Time Boolean Expression | Selected Implementation Path | Fallback When Feature `=0` (on ANY `ARCH_*`) |
 |---|---|---|---|
-| **BSIM4 FP64 Evaluator** | `NGSPICE_OPT_SIMD && ARCH_HAS_AVX512` *(i.e. `ARCH_ZEN4 \|\| ARCH_ZEN5 \|\| ARCH_X86_AVX512`)* | 8-wide AVX-512 `bsim4_avx512_core.h` (`vrndscalepd`/`vscalefpd` exp/log) | Scalar `b4v{5,6}ld.c` |
-| **BSIM4 FP64 Evaluator** | `NGSPICE_OPT_SIMD && ARCH_HAS_6X128_PIPES` *(e.g. `ARCH_N1X_X925`, `ARCH_ARM64_SERVER`)* | 9-stage fissioned 6×128b `BSIM4Soa24` (`bsim4_soa12_{arm64,stages}.h`) + `_sg` pooling + optional `ARCH_HAS_SVE_FEXPA` inline `FEXPA` | Scalar `b4v{5,6}ld.c` |
-| **BSIM4 FP64 Evaluator** | `NGSPICE_OPT_SIMD && ARCH_HAS_4X128_APPLE` *(i.e. `ARCH_APPLE_M1 \|\| ARCH_APPLE_M4 \|\| ARCH_APPLE_M5 \|\| ARCH_APPLE_M6_SUPER \|\| ARCH_APPLE_M6_P`)* | 4-wide (`2× float64x2_t`) Apple NEON `bsim4_apple_core.h` (`B4A_W=4`) | Scalar `b4v{5,6}ld.c` |
-| **BSIM4 FP64 Evaluator** | `NGSPICE_OPT_SIMD && ARCH_HAS_NEON && (ARCH_N1X_A725 \|\| ARCH_ARM64_GENERIC)` | Low-footprint 2-wide (`1× float64x2_t`) NEON `bsim4_apple_core.h` (`B4A_W=2`) + optional `ARCH_HAS_SVE_FEXPA` (on `ARCH_N1X_A725`) | Scalar `b4v{5,6}ld.c` |
+| **BSIM4 FP64 Evaluator** | `NGSPICE_OPT_SIMD && ARCH_HAS_AVX512` *(i.e. `ARCH_ZEN4 \|\| ARCH_ZEN5 \|\| ARCH_X86_AVX512`)* | 8-wide AVX-512 `bsim4_avx512_core.h` (`vrndscalepd`/`vscalefpd` exp/log; full-width 512b FPU on `ARCH_ZEN5`) | Scalar `b4v{5,6}ld.c` |
+| **BSIM4 FP64 Evaluator** | `NGSPICE_OPT_SIMD && ARCH_HAS_6X128_PIPES` *(`ARCH_CORTEX_X925` Blackhawk)* | 9-stage fissioned 6×128b `BSIM4Soa24` (`bsim4_soa12_{arm64,stages}.h`) + `_sg` pooling + `ARCH_HAS_SVE_FEXPA` inline `FEXPA` | Scalar `b4v{5,6}ld.c` |
+| **BSIM4 FP64 Evaluator** | `NGSPICE_OPT_SIMD && ARCH_HAS_4X128_PIPES` *(`ARCH_APPLE_FIRESTORM \|\| ARCH_APPLE_SUPER \|\| ARCH_APPLE_PERFORMANCE \|\| ARCH_ARM64_SVE2`)* | 4-wide (`2× float64x2_t`) NEON `bsim4_apple_core.h` (`B4A_W=4`) + optional `ARCH_HAS_SVE_FEXPA` (on `ARCH_ARM64_SVE2`) | Scalar `b4v{5,6}ld.c` |
+| **BSIM4 FP64 Evaluator** | `NGSPICE_OPT_SIMD && ARCH_HAS_2X128_PIPES` *(`ARCH_CORTEX_A725 \|\| ARCH_APPLE_ICESTORM \|\| ARCH_APPLE_EFFICIENCY \|\| ARCH_ARM64_NEON`)* | Low-footprint 2-wide (`1× float64x2_t`) NEON `bsim4_apple_core.h` (`B4A_W=2`) + optional `ARCH_HAS_SVE_FEXPA` (on `ARCH_CORTEX_A725`) | Scalar `b4v{5,6}ld.c` |
 | **BSIM4 FP32 Surrogate** | `NGSPICE_OPT_BSIM4_FP32 && NGSPICE_OPT_SIMD && ARCH_HAS_AVX512` | 8-wide AVX-512 `bsim4_avx512_fp32.h` | Exact FP64 RHS-only / full load |
-| **BSIM4 FP32 Surrogate** | `NGSPICE_OPT_BSIM4_FP32 && NGSPICE_OPT_SIMD && ARCH_HAS_NEON` | ARM64 `bsim4_arm64_fp32.h`: fissioned `B=24` (`6× float32x4_t`) if `ARCH_HAS_6X128_PIPES`, else 4-wide NEON tail | Exact FP64 RHS-only / full load |
+| **BSIM4 FP32 Surrogate** | `NGSPICE_OPT_BSIM4_FP32 && NGSPICE_OPT_SIMD && ARCH_HAS_NEON` | ARM64 `bsim4_arm64_fp32.h`: fissioned `B=24` (`6× float32x4_t`) on `ARCH_HAS_6X128_PIPES`, else 4-wide NEON tail | Exact FP64 RHS-only / full load |
 | **BSIM4 Digital LUT** | `NGSPICE_OPT_BSIM4_LUT && NGSPICE_OPT_SIMD && ARCH_HAS_AVX512` | 8-wide AVX-512 `bsim4_lut_avx512.h` | Exact BSIM4 evaluator |
-| **BSIM4 Digital LUT** | `NGSPICE_OPT_BSIM4_LUT && NGSPICE_OPT_SIMD && ARCH_HAS_NEON` | ARM64 `bsim4_lut_arm64.h`: chunk=12 6×128b if `ARCH_HAS_6X128_PIPES`, else 0-spill 1-wide | Exact BSIM4 evaluator |
+| **BSIM4 Digital LUT** | `NGSPICE_OPT_BSIM4_LUT && NGSPICE_OPT_SIMD && ARCH_HAS_NEON` | ARM64 `bsim4_lut_arm64.h`: chunk=12 6×128b on `ARCH_HAS_6X128_PIPES`, else 0-spill 1-wide | Exact BSIM4 evaluator |
 | **Batched Multi-Freq AC** | `NGSPICE_OPT_AC_BATCH && NGSPICE_OPT_SIMD && ARCH_HAS_AVX512` | 8-freq AVX-512 `ac_v8d` (`acan.c`) | Scalar batched / stock AC |
 | **Batched Multi-Freq AC** | `NGSPICE_OPT_AC_BATCH && NGSPICE_OPT_SIMD && ARCH_HAS_NEON` | 4×2-freq NEON `ac_v8d` (`acan.c`) | Scalar batched / stock AC |
-| **KLU Runtime JIT (Tier-A)** | `NGSPICE_OPT_KLU_JIT && ARCH_HAS_AVX2` *(x86-64: `ARCH_ZEN4 \|\| ARCH_ZEN5 \|\| ARCH_X86_*`)* | x86-64 VEX AVX2/FMA3 runtime code emitter (`klu_jit_x64.c`) | Standard `KLU_refactor` / `KLU_solve` |
-| **KLU Runtime JIT (Tier-A)** | `NGSPICE_OPT_KLU_JIT && ARCH_HAS_NEON` *(Linux `mmap` or macOS `MAP_JIT`)* | AArch64 `klu_jit_arm64_emit.h`: 6×/4×/2×/1× `LDP+FMLS+STP` + 6-acc Belady SpTRSV (6×128b tuned on `ARCH_HAS_6X128_PIPES`, 4×/2× on Apple/A725) | Standard `KLU_refactor` / `KLU_solve` |
-| **KLU Flat-LU (Tier-B)** | `NGSPICE_OPT_KLU_JIT && NGSPICE_OPT_SIMD && ARCH_HAS_AVX512` vs `ARCH_HAS_NEON` | AVX-512 Tier-B Flat-CSC/CSR vs 6×128b NEON Tier-B (`flat_scatter`/`valcut`/`flat_dot`) | Portable scalar Flat-CSC/CSR (if `OPT_SIMD=0`) |
-| **KLU Refactor & SpTRSV SIMD** | `NGSPICE_OPT_KLU_PAR && NGSPICE_OPT_SIMD && ARCH_HAS_6X128_PIPES` vs `ARCH_HAS_4X128_APPLE` | 6×128b NEON scatter/L-scale & 0-`ins` 12-acc + `deg<12` fast-path vs Apple NEON `klu_csr_dot8` | 4× scalar unrolled parallel refactor & SpTRSV |
-| **KLU Domain Decomp (DD)** | `NGSPICE_OPT_KLU_DD && NGSPICE_OPT_SIMD && ARCH_HAS_AVX512` vs `ARCH_HAS_NEON` | AVX-512 vs 6×128b NEON dense Schur + Hub-CCC V9 GMRES `dot`/`axpy` (`klu_dd.h`) | Scalar C99 Hub-CCC V9 GMRES |
-| **KLU Dense-Tail CPU Matrix** | `NGSPICE_OPT_KLU_DENSE_TAIL && ARCH_HAS_SME2` | Apple SME2 FP64 FMOPA `svmops_za64_f64_m` (`klu_apple_sme2.h` via `KLUDenseTailOps`) | Wave 3B CPU sparse separator refactor |
-| **KLU Dense-Tail GPU Offload** | `NGSPICE_OPT_KLU_GPU_OFFLOAD && ARCH_HAS_CUDA` | NVIDIA CUDA `klu_cuda_dense_tail.{cu,h}` (`fp32`+IR / `ozaki` / `fp64` via `KLUDenseTailOps`) | CPU SME2 (if any) or Wave 3B CPU refactor |
-| **KLU Dense-Tail GPU Offload** | `NGSPICE_OPT_KLU_GPU_OFFLOAD && ARCH_HAS_METAL4` | Apple Metal 4 Ozaki-II FP64 (`klu_apple_metal.h`, standalone or composed with SME2 via `KLUDenseTailOps`) | CPU SME2 (if `ARCH_HAS_SME2`) or Wave 3B CPU refactor |
-| **`NIconvTest` SIMD** | `NGSPICE_OPT_SIMD && ARCH_HAS_AVX512` vs `ARCH_HAS_6X128_PIPES` vs `ARCH_HAS_4X128_APPLE` | 8-wide AVX-512 vs 6×128b NEON (+ `rflags_dig`) vs 2×128b Apple NEON (`niconv.c`) | Scalar `NIconvTest` |
-| **Topology / QoS / Spin-Wait** | `NGSPICE_OPT_TOPOLOGY_AFFINITY && ARCH_OS_APPLE` vs `ARCH_OS_LINUX` | macOS `sysctl` perflevels + tiered `pthread_qos` + `kmp_set_blocktime(1)` + adaptive `isb` vs Linux sysfs `cpu_capacity`/L3 probe + CCD rebind / ARM64 affinity heal | Stock OpenMP default scheduling & generic `sched_yield` |
+| **KLU Runtime JIT (Tier-A)** | `NGSPICE_OPT_KLU_JIT && ARCH_HAS_AVX2` *(x86-64: `ARCH_ZEN4/5 \|\| ARCH_X86_*`)* | x86-64 VEX AVX2/FMA3 runtime code emitter (`klu_jit_x64.c`) | Standard `KLU_refactor` / `KLU_solve` |
+| **KLU Runtime JIT (Tier-A)** | `NGSPICE_OPT_KLU_JIT && ARCH_HAS_NEON` *(Linux `mmap` or macOS `MAP_JIT`)* | AArch64 `klu_jit_arm64_emit.h`: 6×/4×/2×/1× `LDP+FMLS+STP` + 6-acc Belady SpTRSV (6×128b on `ARCH_CORTEX_X925`, 4×/2× on Apple/A725) | Standard `KLU_refactor` / `KLU_solve` |
+| **KLU Flat-LU (Tier-B)** | `NGSPICE_OPT_KLU_JIT && NGSPICE_OPT_SIMD && (ARCH_HAS_AVX512 \|\| ARCH_HAS_NEON)` | AVX-512 Tier-B Flat-CSC/CSR vs 6×128b/4×128b NEON Tier-B (`flat_scatter`/`valcut`/`flat_dot`) | Portable scalar Flat-CSC/CSR (if `OPT_SIMD=0`) |
+| **KLU Refactor & SpTRSV SIMD** | `NGSPICE_OPT_KLU_PAR && NGSPICE_OPT_SIMD && (ARCH_HAS_6X128_PIPES \|\| ARCH_HAS_4X128_PIPES)` | 6×128b NEON scatter/L-scale & 0-`ins` 12-acc + `deg<12` fast-path vs 4×128b NEON `klu_csr_dot8` | 4× scalar unrolled parallel refactor & SpTRSV |
+| **KLU Domain Decomp (DD)** | `NGSPICE_OPT_KLU_DD && NGSPICE_OPT_SIMD && (ARCH_HAS_AVX512 \|\| ARCH_HAS_NEON)` | AVX-512 vs NEON dense Schur + Hub-CCC V9 GMRES `dot`/`axpy` (`klu_dd.h`); subdomains sized via Layer 2 `topo->active_numa` | Scalar C99 Hub-CCC V9 GMRES |
+| **KLU Dense-Tail CPU Matrix** | `NGSPICE_OPT_KLU_DENSE_TAIL && ACCEL_HAS_SME2` | Apple SME2 FP64 FMOPA `svmops_za64_f64_m` (`klu_apple_sme2.h` via `KLUDenseTailOps`) | Wave 3B CPU sparse separator refactor |
+| **KLU Dense-Tail GPU Offload** | `NGSPICE_OPT_KLU_GPU_OFFLOAD && ACCEL_HAS_CUDA` | NVIDIA CUDA `klu_cuda_dense_tail.{cu,h}` (`fp32`+IR / `ozaki` / `fp64` via `KLUDenseTailOps`) | CPU SME2 (if any) or Wave 3B CPU refactor |
+| **KLU Dense-Tail GPU Offload** | `NGSPICE_OPT_KLU_GPU_OFFLOAD && ACCEL_HAS_METAL4` | Apple Metal 4 Ozaki-II FP64 (`klu_apple_metal.h`, standalone or composed with SME2 via `KLUDenseTailOps`) | CPU SME2 (if `ACCEL_HAS_SME2`) or Wave 3B CPU refactor |
+| **`NIconvTest` SIMD** | `NGSPICE_OPT_SIMD && (ARCH_HAS_AVX512 \|\| ARCH_HAS_6X128_PIPES \|\| ARCH_HAS_4X128_PIPES)` | 8-wide AVX-512 vs 6×128b NEON (+ `rflags_dig`) vs 2×128b NEON (`niconv.c`) | Scalar `NIconvTest` |
+| **Topology / QoS / Spin-Wait** | `NGSPICE_OPT_TOPOLOGY_AFFINITY && (ARCH_OS_APPLE \|\| ARCH_OS_LINUX)` | `OptPlatformTopology` probe (`libhwloc` / ACPI+sysfs / macOS `sysctl` perflevels) + CCD/NUMA bind + affinity heal + macOS QoS/blocktime + adaptive `ngspice_cpu_relax` | Stock OpenMP default scheduling & generic `sched_yield` |
 
-#### Handling Heterogeneous SoCs (Static Single-Core-Class Builds vs Unified Multi-Core-Class Binaries)
+##### Single-Core-Class Static Builds vs Platform-Optimized Multi-Core-Class Binaries
 
-Modern hybrid SoCs (e.g., **NVIDIA N1X**: 10× Cortex-X925 + 10× Cortex-A725; **Apple M6**: 2× Super + 4× P + 6× E) support **two clean build modes** under the exact same boolean algebra:
-
-1. **Single-Core-Class Static Build** (for benchmarking, pinning to one core type, or minimal binary size):
-   - e.g., `--with-arch=n1x-x925` sets `ARCH_N1X_X925=1, ARCH_N1X_A725=0` → compiles ONLY the 6×128b `BSIM4Soa24` + SVE `FEXPA` kernel.
-   - e.g., `--with-arch=n1x-a725` sets `ARCH_N1X_X925=0, ARCH_N1X_A725=1` → compiles ONLY the low-footprint 2×128b NEON + SVE `FEXPA` kernel (zero X925 register pressure).
-2. **Unified Heterogeneous SoC Build** (default `--with-arch=auto` on hybrid machines, or explicit `--with-arch=n1x` / `--with-arch=apple-m6`):
-   - Sets **multiple** core-class flags simultaneously (e.g., `ARCH_N1X_X925=1 && ARCH_N1X_A725=1`, or `ARCH_APPLE_M6_SUPER=1 && ARCH_APPLE_M6_P=1 && ARCH_APPLE_M6_E=1`), setting `ARCH_IS_HYBRID=1`.
-   - **Runtime Core-Class Dispatch**:
-     - *Linux ARM64 (`n1x`)*: At OpenMP team init, each worker checks its bound CPU's `/sys/devices/system/cpu/cpu<id>/cpu_capacity` (or `MIDR_EL1` part number cached per CPU ID in `ngspice_topo_info_t`). Threads running on **X925** big cores dispatch to the 6×128b `BSIM4Soa24` path, while threads running on **A725** little cores can either dispatch to the low-footprint 2×128b path (avoiding L1I/register spill on A725) or be excluded from barrier-heavy KLU SpTRSV waves via `topo.n_big_cores` + `schedule(guided)` load balancing!
-     - *macOS Apple Silicon (`apple-m6`)*: `ngspice_apple_ensure_omp_qos()` assigns 3-tier QoS (`tid < super` → Super cores; `super..large-1` → P-cores; `>= large` → E-cores); barrier-heavy KLU SpTRSV/IR/Chord clamp to `large = super + p` cores; SME2 + Metal 4 dense-tail runs on Super/P + GPU while E-cores sleep via 1ms `libomp` blocktime.
-   - **Strict Scalar Invariant**: Setting `--disable-opt-simd` (`NGSPICE_OPT_SIMD=0`) on **ANY** single or heterogeneous `ARCH_*` cleanly compiles out ALL SIMD headers (`bsim4_avx512_*`, `bsim4_apple_*`, `bsim4_soa12_*`, `bsim4_*_fp32.h`, `bsim4_lut_*`, NEON/AVX-512 AC/KLU/DD/NI kernels) and links a 100% portable scalar binary with zero warnings.
+1. **Single-Core-Class Static Build** (for pinned core benchmarking or minimal binary size):
+   - `--with-arch=cortex-x925` → sets `ARCH_CORTEX_X925=1` alone; compiles ONLY the 6×128b `BSIM4Soa24` + SVE `FEXPA` kernel.
+   - `--with-arch=cortex-a725` → sets `ARCH_CORTEX_A725=1` alone; compiles ONLY the low-footprint 2×128b NEON + SVE `FEXPA` kernel.
+2. **Platform-Optimized Multi-Core-Class Build** (default `--with-platform=auto`, or explicit `--with-platform=n1x`, `--with-platform=apple-m6`, `--with-platform=epyc-9b45`):
+   - Automatically enables the exact set of Layer 1 core flags present in that platform's `OptPlatformTopology` (e.g., `PLAT_N1X` enables `ARCH_CORTEX_X925=1 && ARCH_CORTEX_A725=1`; `PLAT_APPLE_M6` enables `ARCH_APPLE_SUPER=1 && ARCH_APPLE_PERFORMANCE=1 && ARCH_APPLE_EFFICIENCY=1` + `ACCEL_APPLE_SME2=1` + `ACCEL_APPLE_METAL4=1`), setting `ARCH_IS_MULTI_CORE_CLASS=1`.
+   - At runtime, each OpenMP worker reads `topo->cpu_arch[sched_getcpu()]` (Linux) or its `hw.perflevel` QoS tier (macOS) to dispatch to its core's optimal SIMD path (`BSIM4Soa24` on Blackhawk vs 2×128b NEON on Chaberton) while `topo->primary_llc_big_cores` and `topo->is_hybrid` automatically govern SpTRSV thread clamping and `schedule(guided)` load balancing.
+   - **Strict Scalar Invariant**: Setting `--disable-opt-simd` (`NGSPICE_OPT_SIMD=0`) on **ANY** `--with-arch=` or `--with-platform=` cleanly compiles out ALL SIMD headers and links a 100% portable scalar binary with zero warnings.
 
 ### 3.4 Four Supporting Decoupling Abstractions
 
@@ -352,17 +484,17 @@ typedef struct KLUDenseTailOps {
 ```
 
 - `klu_refactor.c` maintains ONE `KLUDenseTailHandle` (ops + opaque ctx) per separator schedule — zero `#ifdef KLU_HAVE_APPLE_SME2` vs `#ifdef KLU_HAVE_CUDA_DENSE_TAIL` collisions!
-- Backend registration uses the exact 2-axis algebra: `NGSPICE_OPT_KLU_GPU_OFFLOAD && ARCH_HAS_CUDA`, `NGSPICE_OPT_KLU_GPU_OFFLOAD && ARCH_HAS_METAL4`, and `NGSPICE_OPT_KLU_DENSE_TAIL && ARCH_HAS_SME2`.
+- Backend registration uses the exact Layer 1 × Layer 3 boolean product: `NGSPICE_OPT_KLU_GPU_OFFLOAD && ACCEL_HAS_CUDA`, `NGSPICE_OPT_KLU_GPU_OFFLOAD && ACCEL_HAS_METAL4`, and `NGSPICE_OPT_KLU_DENSE_TAIL && ACCEL_HAS_SME2`.
 - `klu_apple_metal.h` registers cleanly either standalone (`apple_metal`) or composed with SME2 (`apple_sme2_metal`).
 - `opt/cuda` gets the same 1T entry gate (`max_t == 1 && n >= 100000`) as SME2/Metal for free, and sets `*used_approx_out = 1` when `fp32`/`ozaki` runs so Wave 3B 1-step FP64 IR automatically engages.
 
-#### Abstraction 2: Unified Topology, Threading & Spin-Wait Header (`src/include/ngspice/opt_omp.h`)
+#### Abstraction 2: Unified Topology, Threading & Spin-Wait (`opt_topology.h` + `opt_omp.h` + `misc_time.c`)
 
-Consolidate all platform threading primitives into `src/misc/misc_time.c` + `src/include/ngspice/opt_omp.h`:
-- **One-time runtime topology probe (`ngspice_get_topo()`)**:
-  - *Linux*: reads `/sys/devices/system/cpu/cpu*/cpu_capacity` (detects homogeneous vs big.LITTLE, big-core count `n_big_cores`, per-CPU core class for `ARCH_IS_HYBRID` dispatch) and `cache/index3/shared_cpu_list` (detects CCD/L3 cluster size `l3_cluster_cores`). Eliminates all hardcoded N1X `5t`/`10t` magic constants!
-  - *macOS*: queries `sysctlbyname("hw.nperflevels", "hw.perflevel{0,1}.physicalcpu")` (handles M1–M5 2-tier and M6 3-tier Super+P+E), and moves `ngspice_apple_init_qos` outside `#ifdef USE_OMP`.
-  - Exposes `is_heterogeneous`, `n_big_cores`, `n_super_cores`, `l3_cluster_cores`, `use_guided_sched`, `cpu_class[MAX_CPUS]`.
+Consolidate all Layer 2 topology discovery and platform threading primitives into `src/include/ngspice/opt_topology.h`, `src/include/ngspice/opt_omp.h`, and `src/misc/misc_time.c`:
+- **One-time runtime topology probe (`ngspice_get_topo()` → `const OptPlatformTopology *`)**:
+  - *Optional `libhwloc` (`--with-hwloc=auto`)*: reads canonical `Package → NUMANode → L3Cache → L2Cache → Core` + `hwloc_cpukinds` directly from OS ACPI (`PPTT`/`SRAT`/`SLIT`/`HMAT`) or macOS IOKit.
+  - *Built-in Linux fallback (zero external deps)*: reads `/sys/devices/system/node/node*` (active NPS1/2/4 domains), `/sys/devices/system/cpu/cpu*/cache/index{1,2,3}/{size,shared_cpu_list}` (CCD/DSU L3 domains & asymmetric L3), `cpu_capacity`, and `regs/identification/midr_el1` / CPUID family (`0x19`=Zen 4, `0x1A`=Zen 5) → populates `cpu_arch[]`, `primary_llc_big_cores`, `active_numa`, and `is_hybrid`. Eliminates **all** hardcoded N1X `5t`/`10t` and Zen `8t` magic constants!
+  - *Built-in macOS fallback*: queries `sysctlbyname("hw.nperflevels", "hw.perflevel{0,1,2}.physicalcpu", "hw.l2cachesize")` (handles M1–M5 2-tier and M6 3-tier Super+Performance+Efficiency), and moves `ngspice_apple_init_qos` outside `#ifdef USE_OMP`.
 - **Direct (non-weak) `ngspice_heal_thread_affinity()`**: Moved out of `cktload.c` into `misc_time.c` (no-op inline when `!ARCH_OS_LINUX || !USE_OMP || !NGSPICE_OPT_TOPOLOGY_AFFINITY`).
 - **Unified `ngspice_cpu_relax(cnt, mask)`**: x86 `pause`, ARM64 `isb` (adaptive mask `16383u` when big-core-only, `2047u` when heterogeneous E-cores active, `65535u` in clamped SpTRSV).
 - **Portable ARM64 `cntvct_el0` timer**: Renamed `ngspice_arm64_wtime()` gated on `ARCH_ARM64_ANY && defined(__aarch64__)` (works identically on Linux ARM64 and macOS).
@@ -380,30 +512,30 @@ Parse all ~149 `NGSPICE_*` env vars, CLI `--opt-profile`, and `.option opt_profi
 
 ---
 
-## 4. Axis 3 — User-Facing Flag Groups / Task Profiles
+## 4. User-Facing Flag Groups / Runtime Task Profiles
 
-### 4.1 How Axis 3 Composes on Top of `(ARCH_*, NGSPICE_OPT_*)`
+### 4.1 How Task Profiles Compose on Top of the 3 Layers
 
-- **Build time** fixes the compiled-in capability envelope via **Axis 1 (`ARCH_*`) × Axis 2 (`NGSPICE_OPT_*`)** (e.g., `./configure --with-arch=auto --enable-klu --enable-openmp --enable-xspice` compiles all applicable fast paths for the host platform; adding `--enable-arch-cuda` adds CUDA GPU offload).
-- **Run time** selects the active **Axis 3 Task Profile** via any of three equivalent mechanisms (in decreasing precedence):
+- **Build time** fixes the compiled-in capability envelope via **Layer 1 (`ARCH_*`/`ACCEL_*`) × Layer 2 (`PLAT_*`) × Layer 3 (`NGSPICE_OPT_*`)** (e.g., `./configure --with-platform=auto --enable-klu --enable-openmp --enable-xspice` derives host core microarchitectures, default topology, and all applicable fast paths; adding `--enable-accel-cuda` adds CUDA GPU offload).
+- **Run time** probes the live `OptPlatformTopology` (active BIOS `NPSx`, cache clusters, cgroup mask, per-CPU `arch_id`) and selects the active **Task Profile** via any of three equivalent mechanisms (in decreasing precedence):
   1. **CLI flag**: `ngspice --opt-profile=<name> ...`
   2. **Netlist `.option`**: `.option opt_profile=<name>` (or `set opt_profile=<name>` in `.control`)
   3. **Environment variable**: `NGSPICE_OPT_PROFILE=<name>`
-- If a profile requests a feature compiled out at build time (e.g., `sls-gpu` on a binary built without `ARCH_CUDA` or `ARCH_APPLE_METAL`, or `fast-1t` with `NGSPICE_OPT_EXP_FAST=0`), `opt_runtime.c` cleanly degrades to the highest compiled-in fallback and emits a one-line `[ngspice-opt]` diagnostic notice.
+- If a profile requests a feature compiled out at build time (e.g., `sls-gpu` on a binary built without `ACCEL_CUDA_SM` or `ACCEL_APPLE_METAL4`, or `fast-1t` with `NGSPICE_OPT_EXP_FAST=0`), `opt_runtime.c` cleanly degrades to the highest compiled-in fallback and emits a one-line `[ngspice-opt]` diagnostic notice.
 - Individual env vars (e.g., `NGSPICE_DD_METHOD=hub_ccc_v9`, `NGSPICE_CUDA_MODE=fp64`, `NGSPICE_NO_KLU_JIT=1`) always override the selected profile's defaults so power users and benchmark scripts retain full fine-grained control.
 
-### 4.2 The 8 Task Profiles (Composing `ARCH_*` × `NGSPICE_OPT_*` × Runtime Knobs)
+### 4.2 The 8 Task Profiles (Composing `ARCH_*`/`ACCEL_*` × `PLAT_*` × `NGSPICE_OPT_*` × Runtime Knobs)
 
-| Profile ID | Target Workload Archetype | Recommended Build (`ARCH_*` × `NGSPICE_OPT_*`) | Runtime Preset Mapping (Effective Knobs) | Accuracy Class | Expected Behavior / Benchmark Fit |
+| Profile ID | Target Workload Archetype | Recommended Build (`PLAT_*` / `ARCH_*` × `NGSPICE_OPT_*`) | Runtime Preset Mapping (Effective Knobs) | Accuracy Class | Expected Behavior / Benchmark Fit |
 |---|---|---|---|---|---|
-| **`strict`** *(alias: `std-ref`)* | Golden reference sign-off, regression baselines, bit-exact verification | Any `--with-arch=<host>` + `--enable-klu --enable-openmp` *(optionally `--disable-opt-exp-fast` or `--disable-opt-simd` for pure scalar binary)* | `exp_fast=0`, `KLU_JIT=0`, `KLU_FP32=0`, `KLU_INC=0`, `CHORD=0`, `DD=0`, `PARAREAL=0`, `MR_LATENT=0`, `MR_COMPFAST=0`, `BSIM4_FP32=0`, `BSIM4_LUT=0`, `STRICT_IEEE_DIV=1`, `SIMD_FP64=1` (override `NGSPICE_BSIM4_SIMD=0` for scalar bit-identity) | **Strict-Exact** (upstream golden baseline) | Bit-identical or `<= 1e-14` vs stock `ngspice-47`; zero heuristics |
-| **`std-1t`** *(default for `OMP_NUM_THREADS=1`)* | Standard-accuracy single-thread analog/mixed-signal & small/medium VLSI | `--with-arch=auto` (`ARCH_ZEN4/5`, `ARCH_N1X_X925`, `ARCH_APPLE_M*`) + `NGSPICE_OPT_SIMD=1`, `NGSPICE_OPT_KLU_JIT=1`, `NGSPICE_OPT_AC_BATCH=1` | `exp_fast=0`, `SIMD_FP64=1` (auto-dispatches AVX-512 / SoA-12+SVE / Apple 4w NEON via `ARCH_*`), `KLU_JIT=1` (FP64 Tier-A & Tier-B), `KLU_LINFIRST=1`, `KLU_FP32=0`, `CHORD=1` (strict delta-form), `MR_LATENT=1` (strict tol), `MR_TRUNC=1`, `LTI_TRAN=1`, `FAST_AC=1` (exact `ac_v8d`), `DD=0`, `PARAREAL=0` | **Strict-Exact** | 100% golden PASS across all 12 standard circuits (`opa1k`, `pll`, `sar12`, `sdm16`, `ti12`, `riscv`) |
-| **`fast-1t`** *(alias: `exp_fast`)* | Fast single-thread mixed-signal / digital-heavy exploration & design iteration | `--with-arch=auto` + `--enable-xspice` + `NGSPICE_OPT_EXP_FAST=1`, `NGSPICE_OPT_SIMD=1`, `NGSPICE_OPT_KLU_JIT=1`, `NGSPICE_OPT_MNA_COMPILER=1`, `NGSPICE_OPT_MSD_LIBERTY=1` | `exp_fast=1`, `MNA_COMPILER=1`, `MSD_LIBERTY=1` (if XSPICE), `BSIM4_FP32=1`, `BSIM4_LUT=1`, `KLU_JIT=1`, `KLU_FP32=1` (equilibrated FP32+FP64-IR), `EXP_DIG_RELTOL/VNTOL=on`, `COMPFAST=1`, `RAIL_CLAMP=1`, `FAST_AC=coarse`, `OSC/SAR/NOC=on` | **`exp_fast`** (`<= 1e-3` AC / bit-exact SAR & SDM / `<= 2%` PLL) | 3.5–4×+ speedup on mixed-signal & digital-heavy 1T workloads |
-| **`pvt-batch`** | Many short corner / Monte Carlo / `.control foreach` runs (`opa1k_pvt16`, PDK sweeps) | `--with-arch=auto` + `NGSPICE_OPT_PVT_VM=1`, `NGSPICE_OPT_PAR_FOREACH=1`, `NGSPICE_OPT_NGLIB_CACHE=1` | Inherits `std-1t` (or `fast-1t` if `.option exp_fast=1`), plus `CIRC_STASH=1`, `PROBE_FAST=1`, `WARM_DCOP=1`, `PVT_PAR=1` (fork-parallel `foreach` across `OMP_NUM_THREADS` workers, inner 1T per corner), `--precompile`/`.uselib` active | **Strict-Exact** (or `exp_fast` if combined) | ~5.7×+ on multi-corner sweeps (`opa1k_pvt16` 3.04s → 0.53s) with zero inter-corner re-parse |
-| **`mt-hybrid`** | Medium circuits (`5k–200k` eqns) on 4–20c workstations & big.LITTLE laptops (`ARCH_N1X`, `ARCH_APPLE_M*`) | `--with-arch=n1x` or `--with-arch=apple-m6` (`ARCH_IS_HYBRID=1`) + `NGSPICE_OPT_KLU_PAR=1`, `NGSPICE_OPT_TOPOLOGY_AFFINITY=1`, `NGSPICE_OPT_PARAREAL=1` | `KLU_PAR=1` (Wave 3B inc, `KLU_INC_REL=1.5e-3` or `0` if strict), `SPTRSV=1` (runtime P-core/1-cluster clamp), `OMP_SCHED=guided` (auto when `topo.is_heterogeneous`), core-class SIMD dispatch (X925 6×128b vs A725 2×128b), `AFFINITY_HEAL=1`, `APPLE_QOS=1` + `KMP_BLOCKTIME=1`, `BSIM4_MT=zero_tls_or_gather`, `DD=0`, `PARAREAL=auto` | **Exact-After-IR** (`Strict-Exact` if `KLU_INC_REL=0`) | Eliminates big.LITTLE barrier stalls & E-core priority inversion on hybrid 4–20c machines |
-| **`sls-mc`** | Super-Large-Scale (`100k–2M+` eqns, e.g. SLS #1/#2/#3) on 8–32c homogeneous servers/desktops | `--with-arch=zen4` / `zen5` / `arm64-server` + `NGSPICE_OPT_KLU_PAR=1`, `NGSPICE_OPT_SIMD=1`, `NGSPICE_OPT_TOPOLOGY_AFFINITY=1` | `KLU_PAR=1` (3-tier parallel + Wave 3B sparse sep Schur delta + 64-band L2-banded IR/Chord), `SUPER_CHORD=1` (`N>=100k`), `SPTRSV` 1-CCD clamped (`8t` Zen / `l3_cluster_cores`), `BSIM4_STEP0=1`, `BSIM4_MT=zero_tls`, `KLU_INC_REL=1.5e-3`, `DD=0` (auto-off `<32c`) | **Exact-After-IR** | Peak 8–32c scaling on 1M+ VLSI transient without DD setup overhead |
-| **`sls-manycore`** *(alias: `sls-dd`)* | Super-Large-Scale (`1M+` eqns) on 32–160c many-core servers (EPYC Turin/Genoa, Grace/Neoverse) | `--with-arch=zen4` / `zen5` / `arm64-server` + `NGSPICE_OPT_KLU_DD=1`, `NGSPICE_OPT_KLU_PAR=1`, `NGSPICE_OPT_SIMD=1` | `DD=1`, `DD_METHOD=hub_ccc_v9` (power-rail torn + 2-level RAS + fused persistent-team GMRES `1e-12`), `KLU_PAR=1` (`>64c` cap lift to 128t for `work>=4B`, sub-team `g_klu_dd_sub_threads`), `BSIM4_STEP0=1`, `BSIM4_MT=zero_tls`, `CCD_REBIND=1` | **Exact-After-IR** (`<= 1e-12` V-norm + exact KLU fallback) | Breaks single-block KLU Amdahl wall at 32–160 cores |
-| **`sls-gpu`** | Super-Large-Scale (`1M+` eqns, dense trailing Schur tail `S>=128`) on NVIDIA GPU or Apple Silicon M4/M5/M6+ | **NVIDIA**: `--with-arch=<cpu> --enable-arch-cuda --with-cuda-arch=native` + `NGSPICE_OPT_KLU_GPU_OFFLOAD=1`<br>**Apple**: `--with-arch=apple-m6 --enable-arch-sme2 --enable-arch-metal` + `NGSPICE_OPT_KLU_DENSE_TAIL=1`, `NGSPICE_OPT_KLU_GPU_OFFLOAD=1` | Inherits `sls-mc` (or `mt-hybrid` on Apple), plus:<br>• **`ARCH_CUDA`**: `CUDA_KLU=1`, `CUDA_MODE=fp32` (default, 10+ TFLOP/s + 1-step FP64 IR + auto FP64 fallback; override `ozaki`/`fp64`), `CUDA_TAIL_DENS=40`<br>• **`ARCH_APPLE_SME2`/`METAL`**: `APPLE_SME2_KLU=1`, `APPLE_METAL_KLU=1` (Ozaki-II exact FP64, auto-fallback pre-M5), `APPLE_METAL_LU=1` (`S>=1280`), `APPLE_QOS=1` | **Strict-Exact** (Apple SME2/Metal Ozaki-II & CUDA `fp64`) / **Exact-After-IR** (CUDA `fp32`/`ozaki`) | Offloads dense trailing Schur supernode (`-84.6s` on Apple M6 50ns ECG; 10+ TFLOP/s FP32 / 1.5 TFLOP/s Ozaki on Blackwell) |
+| **`strict`** *(alias: `std-ref`)* | Golden reference sign-off, regression baselines, bit-exact verification | Any `--with-platform=<host>` + `--enable-klu --enable-openmp` *(optionally `--disable-opt-exp-fast` or `--disable-opt-simd` for pure scalar binary)* | `exp_fast=0`, `KLU_JIT=0`, `KLU_FP32=0`, `KLU_INC=0`, `CHORD=0`, `DD=0`, `PARAREAL=0`, `MR_LATENT=0`, `MR_COMPFAST=0`, `BSIM4_FP32=0`, `BSIM4_LUT=0`, `STRICT_IEEE_DIV=1`, `SIMD_FP64=1` (override `NGSPICE_BSIM4_SIMD=0` for scalar bit-identity) | **Strict-Exact** (upstream golden baseline) | Bit-identical or `<= 1e-14` vs stock `ngspice-47`; zero heuristics |
+| **`std-1t`** *(default for `OMP_NUM_THREADS=1`)* | Standard-accuracy single-thread analog/mixed-signal & small/medium VLSI | `--with-platform=auto` (or `--with-arch=zen5` / `cortex-x925` / `apple-super`) + `NGSPICE_OPT_SIMD=1`, `NGSPICE_OPT_KLU_JIT=1`, `NGSPICE_OPT_AC_BATCH=1` | `exp_fast=0`, `SIMD_FP64=1` (auto-dispatches AVX-512 / SoA-12+SVE / 4w NEON via Layer 1 `ARCH_*`), `KLU_JIT=1` (FP64 Tier-A & Tier-B), `KLU_LINFIRST=1`, `KLU_FP32=0`, `CHORD=1` (strict delta-form), `MR_LATENT=1` (strict tol), `MR_TRUNC=1`, `LTI_TRAN=1`, `FAST_AC=1` (exact `ac_v8d`), `DD=0`, `PARAREAL=0` | **Strict-Exact** | 100% golden PASS across all 12 standard circuits (`opa1k`, `pll`, `sar12`, `sdm16`, `ti12`, `riscv`) |
+| **`fast-1t`** *(alias: `exp_fast`)* | Fast single-thread mixed-signal / digital-heavy exploration & design iteration | `--with-platform=auto` + `--enable-xspice` + `NGSPICE_OPT_EXP_FAST=1`, `NGSPICE_OPT_SIMD=1`, `NGSPICE_OPT_KLU_JIT=1`, `NGSPICE_OPT_MNA_COMPILER=1`, `NGSPICE_OPT_MSD_LIBERTY=1` | `exp_fast=1`, `MNA_COMPILER=1`, `MSD_LIBERTY=1` (if XSPICE), `BSIM4_FP32=1`, `BSIM4_LUT=1`, `KLU_JIT=1`, `KLU_FP32=1` (equilibrated FP32+FP64-IR), `EXP_DIG_RELTOL/VNTOL=on`, `COMPFAST=1`, `RAIL_CLAMP=1`, `FAST_AC=coarse`, `OSC/SAR/NOC=on` | **`exp_fast`** (`<= 1e-3` AC / bit-exact SAR & SDM / `<= 2%` PLL) | 3.5–4×+ speedup on mixed-signal & digital-heavy 1T workloads |
+| **`pvt-batch`** | Many short corner / Monte Carlo / `.control foreach` runs (`opa1k_pvt16`, PDK sweeps) | `--with-platform=auto` + `NGSPICE_OPT_PVT_VM=1`, `NGSPICE_OPT_PAR_FOREACH=1`, `NGSPICE_OPT_NGLIB_CACHE=1` | Inherits `std-1t` (or `fast-1t` if `.option exp_fast=1`), plus `CIRC_STASH=1`, `PROBE_FAST=1`, `WARM_DCOP=1`, `PVT_PAR=1` (fork-parallel `foreach` across `OMP_NUM_THREADS` workers, inner 1T per corner), `--precompile`/`.uselib` active | **Strict-Exact** (or `exp_fast` if combined) | ~5.7×+ on multi-corner sweeps (`opa1k_pvt16` 3.04s → 0.53s) with zero inter-corner re-parse |
+| **`mt-hybrid`** | Medium circuits (`5k–200k` eqns) on hybrid workstations & laptops (`PLAT_N1X`, `PLAT_APPLE_M1/M6`) | `--with-platform=n1x` or `--with-platform=apple-m6` (`ARCH_IS_MULTI_CORE_CLASS=1`) + `NGSPICE_OPT_KLU_PAR=1`, `NGSPICE_OPT_TOPOLOGY_AFFINITY=1`, `NGSPICE_OPT_PARAREAL=1` | `KLU_PAR=1` (Wave 3B inc, `KLU_INC_REL=1.5e-3` or `0` if strict), `SPTRSV` clamped to `topo->primary_llc_big_cores` (`5` on N1X C1, `6` on M6), `OMP_SCHED=guided` (when `topo->is_hybrid`), per-CPU core-class SIMD dispatch (`CORTEX_X925` 6×128b vs `CORTEX_A725` 2×128b), `AFFINITY_HEAL=1`, `APPLE_QOS=1` + `KMP_BLOCKTIME=1`, `BSIM4_MT=zero_tls_or_gather`, `DD=0`, `PARAREAL=auto` | **Exact-After-IR** (`Strict-Exact` if `KLU_INC_REL=0`) | Eliminates big.LITTLE barrier stalls & E-core priority inversion on hybrid 4–20c machines |
+| **`sls-mc`** | Super-Large-Scale (`100k–2M+` eqns, e.g. SLS #1/#2/#3) on 8–32c homogeneous servers/desktops | `--with-platform=ryzen-9955hx` / `ryzen-7940hx` / `epyc-9b45` / `grace` + `NGSPICE_OPT_KLU_PAR=1`, `NGSPICE_OPT_SIMD=1`, `NGSPICE_OPT_TOPOLOGY_AFFINITY=1` | `KLU_PAR=1` (3-tier parallel + Wave 3B sparse sep Schur delta + 64-band L2-banded IR/Chord), `SUPER_CHORD=1` (`N>=100k`), `SPTRSV` clamped to `topo->primary_llc_big_cores` (`8` on `ELDORA`/`DURANGO`), `BSIM4_STEP0=1`, `BSIM4_MT=zero_tls`, `KLU_INC_REL=1.5e-3`, `DD=0` (auto-off `<32c`) | **Exact-After-IR** | Peak 8–32c scaling on 1M+ VLSI transient without DD setup overhead |
+| **`sls-manycore`** *(alias: `sls-dd`)* | Super-Large-Scale (`1M+` eqns) on 32–256c many-core servers (`PLAT_EPYC_9B45`, `PLAT_EPYC_9684X`, `PLAT_GRACE_72C`) | `--with-platform=epyc-9b45` / `epyc-9684x` / `grace` + `NGSPICE_OPT_KLU_DD=1`, `NGSPICE_OPT_KLU_PAR=1`, `NGSPICE_OPT_SIMD=1` | `DD=1`, `DD_METHOD=hub_ccc_v9` (power-rail torn + 2-level RAS + fused persistent-team GMRES `1e-12`, subdomain count aligned to `topo->active_numa.numa_nodes` [NPS1/2/4]), `KLU_PAR=1` (`>64c` cap lift to 128t for `work>=4B`, sub-team `g_klu_dd_sub_threads`), `BSIM4_STEP0=1`, `BSIM4_MT=zero_tls`, `CCD_REBIND=1` | **Exact-After-IR** (`<= 1e-12` V-norm + exact KLU fallback) | Breaks single-block KLU Amdahl wall at 32–256 cores across NPS1/NPS2/NPS4 |
+| **`sls-gpu`** | Super-Large-Scale (`1M+` eqns, dense trailing Schur tail `S>=128`) on NVIDIA GPU or Apple Silicon (`ACCEL_APPLE_SME2` / `METAL4`) | **NVIDIA**: `--with-platform=<cpu> --enable-accel-cuda --with-cuda-arch=native` + `NGSPICE_OPT_KLU_GPU_OFFLOAD=1`<br>**Apple**: `--with-platform=apple-m6 --enable-accel-sme2 --enable-accel-metal4` + `NGSPICE_OPT_KLU_DENSE_TAIL=1`, `NGSPICE_OPT_KLU_GPU_OFFLOAD=1` | Inherits `sls-mc` (or `mt-hybrid` on Apple), plus:<br>• **`ACCEL_CUDA_SM`**: `CUDA_KLU=1`, `CUDA_MODE=fp32` (default, 10+ TFLOP/s + 1-step FP64 IR + auto FP64 fallback; override `ozaki`/`fp64`), `CUDA_TAIL_DENS=40`<br>• **`ACCEL_APPLE_SME2`/`METAL4`**: `APPLE_SME2_KLU=1`, `APPLE_METAL_KLU=1` (Ozaki-II exact FP64, auto-fallback pre-Metal 4), `APPLE_METAL_LU=1` (`S>=1280`), `APPLE_QOS=1` | **Strict-Exact** (Apple SME2/Metal Ozaki-II & CUDA `fp64`) / **Exact-After-IR** (CUDA `fp32`/`ozaki`) | Offloads dense trailing Schur supernode (`-84.6s` on Apple M6 50ns ECG; 10+ TFLOP/s FP32 / 1.5 TFLOP/s Ozaki on Blackwell) |
 
 ### 4.3 Env Var Normalization & Deprecation Alias Table
 
@@ -430,21 +562,21 @@ Start a new integration branch **`opt/unified`** from **`opt/AHJ11488B` (`35ce4b
 | Phase / PR | Scope & Exact Actions | Risk / Verification Gate |
 |---|---|---|
 | **PR 1: Build Hygiene & Missing Packaging Fixes** | • Add missing 5 headers (`klu_dd.h`, `klu_dd_methods.h`, `control_par_foreach.h`, `dctran_parareal.h`, `nglib_cache.h`) to `Makefile.am` `noinst_HEADERS`.<br>• Port 3-line `#elif defined(__APPLE__) st->st_mtimespec` into `nglib_cache.h`.<br>• Guard `ms_dig_part` with `#ifdef XSPICE` + `OPT_EXP_FAST`; guard `OPT_EXP_FAST` in `optdefs.h`/`cktsopt.c`; fix `klu_analyze.c`/`klu_factor.c`/`klu_solve.c`/`klusmp.c` `OPT_GENERAL=0` bugs.<br>• Add `bsim4_ckt_compat.h` accessors & decouple `g_exp_rail_*` from `dctran.c`. | **Low risk**. Gate: `--disable-opt-general`, `--disable-xspice`, `--disable-openmp`, `--disable-klu`, and `make distcheck` all pass on Linux x86-64 & ARM64. |
-| **PR 2: Unified Topology, Affinity & Spin-Wait (`opt_omp.h` + `misc_time.c`)** | • Port macOS QoS (`sysctlbyname` perflevels, `pthread_qos`, weak `kmp_set_blocktime(1)`, move `init_qos` outside `USE_OMP`) from `opt/apple-silicon-transient`.<br>• Add Linux sysfs runtime topology probe (`cpu_capacity` + L3 `shared_cpu_list`) replacing all hardcoded N1X `5t`/`10t` clamps & `schedule(guided)` guards.<br>• Move `ngspice_arm64_heal_thread_affinity` out of `cktload.c` into `misc_time.c` (drop ELF weak symbols).<br>• Unify `ngspice_cpu_relax(cnt, mask)` across `klu_refactor.c`, `klu_sptrsv.c`, `klu_dd.h`, `klu_jit_x64.c`; rename `cntvct_el0` timer to `ngspice_arm64_wtime()`.<br>• Port Apple large-core clamps in `klusmp.c` (preserving 64-band `ir_cap`/`chord_cap`!) & `klu_sptrsv.c` with unified bypass flag. | **Medium risk**. Gate: verify 1T/MT golden parity + no throughput regression on N1X big.LITTLE, Zen 4/5 CCD, and Apple M4/M6. |
-| **PR 3: 2-Axis `ARCH_* × NGSPICE_OPT_*` Flag Algebra (`configure.ac` + `opt_config.h`)** | • Implement Axis 1 (`--with-arch=<platform>` → `ARCH_ZEN4`, `ARCH_ZEN5`, `ARCH_X86_*`, `ARCH_APPLE_M*`, `ARCH_N1X_{X925,A725}`, `ARCH_ARM64_*`, `ARCH_CUDA`, `ARCH_APPLE_{SME2,METAL}` + derived `ARCH_HAS_*`) and Axis 2 (all platform-agnostic `NGSPICE_OPT_*` flags, including `NGSPICE_OPT_SIMD`) with backward-compatible legacy aliases.<br>• Replace every raw `__AVX512F__`/`target("avx512f...")`/`__aarch64__`/`NGSPICE_OPT_ZEN4`/`NGSPICE_OPT_APPLE` check across BSIM4, AC, KLU, JIT, DD, and NI with boolean `NGSPICE_OPT_<FEATURE> && ARCH_<CAP>` expressions.<br>• Move `g_klu_dd_sub_threads` to `klusmp.c` so `klu_sptrsv` & `klu_dd` compile independently.<br>• Enable macOS `MAP_JIT` + `pthread_jit_write_protect_np` in `klu_jit_x64.h` so `NGSPICE_OPT_KLU_JIT && ARCH_APPLE_ANY` unlocks Tier-A/B KLU JIT on Apple Silicon! | **Medium risk**. Gate: Full **`ARCH_* × NGSPICE_OPT_*` CI matrix** compiles & passes smoke tests, including `NGSPICE_OPT_SIMD=0` scalar build on EVERY `ARCH_*` and each `NGSPICE_OPT_*` toggled OFF in isolation. |
+| **PR 2: Layer 2 Topology (`opt_topology.h`), Affinity & Spin-Wait (`opt_omp.h` + `misc_time.c`)** | • Implement `OptPlatformTopology` (`CLUSTER_ELDORA`/`DURANGO`/`HALF_N1X`/`APPLE_M6_SP`, `NPSx(nodes, cores, ch)` descriptors, optional `libhwloc` + built-in Linux ACPI/sysfs `node`/`cache`/`cpu_capacity`/`midr_el1` + macOS `sysctl hw.perflevel*` probes).<br>• Replace all hardcoded N1X `5t`/`10t` and Zen `8t` clamps & `schedule(guided)` guards with `topo->primary_llc_big_cores` and `topo->is_hybrid`.<br>• Port macOS QoS (`pthread_qos`, weak `kmp_set_blocktime(1)`, move `init_qos` outside `USE_OMP`) from `opt/apple-silicon-transient`.<br>• Move `ngspice_arm64_heal_thread_affinity` out of `cktload.c` into `misc_time.c` (drop ELF weak symbols); unify `ngspice_cpu_relax(cnt, mask)` and rename `cntvct_el0` timer to `ngspice_arm64_wtime()`.<br>• Port Apple large-core clamps in `klusmp.c` (preserving 64-band `ir_cap`/`chord_cap`!) & `klu_sptrsv.c` with unified bypass flag. | **Medium risk**. Gate: verify 1T/MT golden parity + no throughput regression on `PLAT_N1X`, `PLAT_EPYC_9B45` (NPS1/2/4), and `PLAT_APPLE_M6`. |
+| **PR 3: Layer 1 (`ARCH_*`/`ACCEL_*`) × Layer 2 (`PLAT_*`) × Layer 3 (`NGSPICE_OPT_*`) Flag Algebra (`configure.ac` + `opt_config.h`)** | • Implement Layer 1 core codenames (`--with-arch=zen4\|zen5\|cortex-x925\|cortex-a725\|arm64-sve2\|apple-firestorm\|apple-super\|...`) + orthogonal accelerators (`--enable-accel-{sme2,metal4,cuda}`) + Layer 2 `--with-platform=<plat>` auto-derivation + Layer 3 platform-agnostic `NGSPICE_OPT_*` (including `NGSPICE_OPT_SIMD`) with backward-compatible legacy aliases.<br>• Replace every raw `__AVX512F__`/`target("avx512f...")`/`__aarch64__`/`NGSPICE_OPT_ZEN4`/`NGSPICE_OPT_APPLE` check across BSIM4, AC, KLU, JIT, DD, and NI with boolean `NGSPICE_OPT_<FEATURE> && ARCH_<CAP>` expressions.<br>• Move `g_klu_dd_sub_threads` to `klusmp.c` so `klu_sptrsv` & `klu_dd` compile independently.<br>• Enable macOS `MAP_JIT` + `pthread_jit_write_protect_np` in `klu_jit_x64.h` so `NGSPICE_OPT_KLU_JIT && ARCH_APPLE_ANY` unlocks Tier-A/B KLU JIT on Apple Silicon! | **Medium risk**. Gate: Full **`ARCH_* × PLAT_* × NGSPICE_OPT_*` CI matrix** compiles & passes smoke tests, including `NGSPICE_OPT_SIMD=0` scalar build on EVERY core/platform and each `NGSPICE_OPT_*` toggled OFF in isolation. |
 | **PR 4: `KLUDenseTailOps` Vtable & Shared Host Orchestrator** | • Extract `src/maths/KLU/klu_dense_tail_host.h` (`KLUDenseTailHost` + `sep_A_prev` delta-A snapshot + `KLUDenseTailOps` vtable).<br>• Wire ONE clean `KLUDenseTailHandle` into `klu_refactor.c` (supporting both `max_t > 1` and `1T` `n>=100k` entry + `approx_dirty` feedback). | **Medium risk**. Gate: zero perf/accuracy delta on CPU-only SLS #2/#3 benchmarks. |
-| **PR 5: Fold in `opt/apple-silicon-transient` (SME2) & `opt/apple-silicon-gpu` (Metal 4)** | • Port `klu_apple_sme2.h` (taking `as-gpu`'s `9d60ea32e` body + `as-tr`'s `NGSPICE_OPT_APPLE_SME2` guard) and `klu_apple_metal.h` on top of `KLUDenseTailOps`.<br>• Decouple `NGSPICE_OPT_APPLE_METAL` from `NGSPICE_OPT_SIMD_SME2` so Metal 4 works with or without SME2, and remove hardcoded `12`-GPU-core ceiling.<br>• Restore strict-div option in `klu_solve.c:415` (`STRICT_IEEE_DIV` / `!NGSPICE_OPT_APPLE` parity). | **Medium risk**. Gate: macOS M1 (NEON-only), M4 (SME2), M6 (SME2+Metal 4) build matrix (`SME2=0/1 × METAL=0/1`) + `soc_tinycoral_ecg_1p18m_probe` golden PASS. |
-| **PR 6: Fold in `opt/cuda` (NVIDIA GPU Dense-Tail)** | • Port `klu_cuda_dense_tail.{cu,h}` onto `KLUDenseTailOps`.<br>• Fix `configure.ac` & `src/Makefile.am`: remove global `LIBS` pollution, add `libklucuda.a` + `$(CUDA_LIBS)` to **all** KLU targets (`ngspice`, `libngspice`, `libspice`, `ngmultidec`), require `--enable-klu --enable-openmp` when `--enable-opt-cuda` is requested.<br>• Guard `cublasSetSmCountTarget()` with `#if defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120200`. | **Medium risk**. Gate: Linux x86-64/ARM64 builds with `--enable-opt-cuda` (both CLI & `--with-ngshared`) + `--disable-opt-cuda`; CUDA `fp32`/`ozaki`/`fp64` SLS golden PASS. |
+| **PR 5: Fold in `opt/apple-silicon-transient` (SME2) & `opt/apple-silicon-gpu` (Metal 4)** | • Port `klu_apple_sme2.h` (taking `as-gpu`'s `9d60ea32e` body + `ACCEL_HAS_SME2` guard) and `klu_apple_metal.h` (`ACCEL_HAS_METAL4`) on top of `KLUDenseTailOps`.<br>• Decouple `ACCEL_APPLE_METAL4` from `ACCEL_APPLE_SME2` so Metal 4 works with or without SME2, and remove hardcoded `12`-GPU-core ceiling.<br>• Restore strict-div option in `klu_solve.c:415` (`STRICT_IEEE_DIV` / `!ARCH_APPLE_ANY` parity). | **Medium risk**. Gate: `PLAT_APPLE_M1` (Firestorm/Icestorm NEON-only), `PLAT_APPLE_M4`, `PLAT_APPLE_M6` (`ACCEL_APPLE_SME2={0,1} × ACCEL_APPLE_METAL4={0,1}`) + `soc_tinycoral_ecg_1p18m_probe` golden PASS. |
+| **PR 6: Fold in `opt/cuda` (NVIDIA GPU Dense-Tail)** | • Port `klu_cuda_dense_tail.{cu,h}` (`ACCEL_HAS_CUDA`) onto `KLUDenseTailOps`.<br>• Fix `configure.ac` & `src/Makefile.am`: remove global `LIBS` pollution, add `libklucuda.a` + `$(CUDA_LIBS)` to **all** KLU targets (`ngspice`, `libngspice`, `libspice`, `ngmultidec`), require `--enable-klu --enable-openmp` when `--enable-accel-cuda` is requested.<br>• Guard `cublasSetSmCountTarget()` with `#if defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120200`. | **Medium risk**. Gate: Linux x86-64/ARM64 builds with `--enable-accel-cuda` (both CLI & `--with-ngshared`) + `--disable-accel-cuda`; CUDA `fp32`/`ozaki`/`fp64` SLS golden PASS. |
 | **PR 7: Centralized `opt_runtime.{c,h}` & 8 User-Facing Profiles** | • Implement `src/misc/opt_runtime.{c,h}` (`ngspice_opt_cfg_t`), CLI `--opt-profile=<name>`, `.option opt_profile=<name>`, `NGSPICE_OPT_PROFILE=<name>`, and all 7 env alias reconciliations.<br>• Migrate hot-path `getenv()` calls to read `g_ngspice_opt` fields.<br>• Archive/tag old sibling `opt/*` branches as deprecated once `opt/unified` passes full cross-platform regression & performance suite. | **Low–Medium risk**. Gate: All 8 profiles tested end-to-end; strict profile matches upstream golden; performance parity vs every leaf branch verified. |
 
 ### 5.2 CI Build-Matrix & Verification Gate (Mandatory per PR)
 
-To guarantee permanent build-orthogonality across all platforms and feature combinations:
+To guarantee permanent build-orthogonality across all cores, platforms, accelerators, and feature combinations:
 
 | CI Axis | Required Configurations |
 |---|---|
-| **1. Axis 1 (`ARCH_*`) Platforms** | `ARCH_ZEN4` / `ARCH_ZEN5` / `ARCH_X86_AVX2` (Linux x86-64 GCC + Clang), `ARCH_N1X_X925` / `ARCH_N1X_A725` / composite `n1x` / `ARCH_ARM64_SERVER` / `ARCH_ARM64_GENERIC` (Linux ARM64 GCC + Clang), `ARCH_APPLE_M1` / `ARCH_APPLE_M4` / `ARCH_APPLE_M6` (macOS Apple Clang, `SME2={0,1} × METAL={0,1}`), `ARCH_CUDA` (Linux + `nvcc` 12.2+ / 13.3+), `ARCH_PORTABLE`. |
-| **2. Core & Scalar Invariants** | (a) `--disable-opt-general` (all opts OFF); (b) **`--disable-opt-simd` (`NGSPICE_OPT_SIMD=0`) on EVERY `ARCH_*`** (must compile cleanly to 100% scalar with zero warnings); (c) `--disable-openmp`; (d) `--disable-xspice`; (e) `--disable-klu`; (f) `--with-ngshared` (shared library link check, incl. with `ARCH_CUDA=1`). |
-| **3. Axis 2 (`NGSPICE_OPT_*`) Isolation** | Starting from unified default, toggle **each `NGSPICE_OPT_*` flag OFF one at a time** (`simd`, `bsim4-lut`, `bsim4-fp32`, `bsim4-mrlatent`, `bsim4-omp-gather`, `fast-devices`, `ac-batch`, `fast-tran`, `sparse-flat`, `klu-par`, `klu-jit`, `klu-dd`, `klu-dense-tail`, `klu-gpu-offload`, `pvt-vm`, `par-foreach`, `parareal`, `mna-compiler`, `msd-liberty`, `exp-fast`, `topology-affinity`, `spectre`, `nglib-cache`) and verify zero warnings + clean link + `tests/bsim4` pass. |
+| **1. Layer 1 (`ARCH_*`/`ACCEL_*`) & Layer 2 (`PLAT_*`)** | • Single-core-class builds: `ARCH_ZEN4`, `ARCH_ZEN5`, `ARCH_X86_AVX2`, `ARCH_CORTEX_X925`, `ARCH_CORTEX_A725`, `ARCH_ARM64_SVE2`, `ARCH_ARM64_NEON`, `ARCH_PORTABLE`.<br>• Platform-optimized builds: `PLAT_EPYC_9B45` (verified under synthetic `hwloc` NPS1/NPS2/NPS4), `PLAT_EPYC_9684X`, `PLAT_RYZEN_9955HX`, `PLAT_N1X` (`2×HALF_N1X`), `PLAT_APPLE_M1` (`4×Firestorm + 4×Icestorm`), `PLAT_APPLE_M6` (`2×Super + 4×Performance + 6×Efficiency`, `SME2={0,1} × METAL4={0,1}`), `PLAT_GRACE_72C`.<br>• Accelerators: `ACCEL_CUDA_SM` (`nvcc` 12.2+ / 13.3+ on Linux x86-64 & ARM64), `ACCEL_APPLE_SME2`, `ACCEL_APPLE_METAL4`. |
+| **2. Core & Scalar Invariants** | (a) `--disable-opt-general` (all opts OFF); (b) **`--disable-opt-simd` (`NGSPICE_OPT_SIMD=0`) on EVERY `ARCH_*` / `PLAT_*`** (must compile cleanly to 100% scalar with zero warnings); (c) `--disable-openmp`; (d) `--disable-xspice`; (e) `--disable-klu`; (f) `--with-ngshared` (shared library link check, incl. with `ACCEL_CUDA_SM=1`). |
+| **3. Layer 3 (`NGSPICE_OPT_*`) Isolation** | Starting from unified default, toggle **each `NGSPICE_OPT_*` flag OFF one at a time** (`simd`, `bsim4-lut`, `bsim4-fp32`, `bsim4-mrlatent`, `bsim4-omp-gather`, `fast-devices`, `ac-batch`, `fast-tran`, `sparse-flat`, `klu-par`, `klu-jit`, `klu-dd`, `klu-dense-tail`, `klu-gpu-offload`, `pvt-vm`, `par-foreach`, `parareal`, `mna-compiler`, `msd-liberty`, `exp-fast`, `topology-affinity`, `spectre`, `nglib-cache`) and verify zero warnings + clean link + `tests/bsim4` pass. |
 | **4. Packaging & Dist** | Out-of-tree `VPATH` build + `make distcheck` (catches any missing `noinst_HEADERS` or `EXTRA_DIST` immediately). |
 | **5. Accuracy & Perf Smoke** | • `strict` vs `std-1t` vs `mt-hybrid`: golden waveform comparison (`compare_raw` PASS) across `opa1k_pvt16`, `pll_ring`, `sar12`, `sdm16`, `ti12`, `riscv`.<br>• `fast-1t`: mixed-signal accuracy envelope (`<= 1e-3` AC / bit-exact digital / `<= 2%` PLL).<br>• `sls-mc` / `sls-manycore` / `sls-gpu`: SLS #1/#2/#3 probe smoke + checkpoint determinism. |
