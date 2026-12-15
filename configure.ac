@@ -1329,59 +1329,740 @@ else
     AC_MSG_RESULT([OpenMP feature disabled])
 fi
 
-# Portable general optimizations (default: enabled)
-AC_ARG_ENABLE([opt-general],
-    [AS_HELP_STRING([--disable-opt-general],
-        [Disable portable C99/OpenMP algorithmic & data-structure optimizations (default: enabled)])],
-    [],
-    [enable_opt_general=yes])
-if test "x$enable_opt_general" != xno ; then
-    AC_DEFINE([CONFIG_OPT_GENERAL], [1], [Enable portable general optimizations])
-    AC_MSG_RESULT([Portable general optimizations (NGSPICE_OPT_GENERAL) enabled])
-else
-    AC_DEFINE([CONFIG_OPT_GENERAL], [0], [Disable portable general optimizations])
-    AC_MSG_RESULT([Portable general optimizations (NGSPICE_OPT_GENERAL) disabled])
+# =========================================================================
+# 3-Layer Orthogonal Build Configuration (opt/universal)
+#   Layer 1: Core Microarchitecture (ARCH_*) & Accelerators (ACCEL_*)
+#   Layer 2: Platform Topology Descriptor (PLAT_*) + optional libhwloc
+#   Layer 3: 24 Platform-Agnostic Feature Flags (NGSPICE_OPT_*)
+# =========================================================================
+
+ng_have_klu=no
+if test "x$enable_klu" = xyes || test "x$enable_klu" = x ; then
+    ng_have_klu=yes
+fi
+ng_have_omp=no
+if test "x$enable_openmp" = xyes || test "x$enable_openmp" = x ; then
+    ng_have_omp=yes
+fi
+ng_have_xspice=no
+if test "x$enable_xspice" != xno ; then
+    ng_have_xspice=yes
 fi
 
-# AMD Zen 4 / AVX-512 specific SIMD optimizations (default: auto-detect AVX-512)
+ng_is_darwin=no
+ng_is_linux=no
+ng_is_win32=no
+ng_is_posix=yes
+case "$host_os" in
+    darwin*)
+        ng_is_darwin=yes
+        ;;
+    linux*)
+        ng_is_linux=yes
+        ;;
+    mingw*|cygwin*|msys*)
+        ng_is_win32=yes
+        ng_is_posix=no
+        ;;
+esac
+
+# Optional libhwloc topology library (--with-hwloc=auto|yes|no, default: auto)
+AC_ARG_WITH([hwloc],
+    [AS_HELP_STRING([--with-hwloc=auto|yes|no],
+        [Use libhwloc for runtime ACPI/NUMA/cpukinds topology discovery (default: auto)])],
+    [with_hwloc="$withval"],
+    [with_hwloc="auto"])
+ng_have_hwloc=no
+HWLOC_LIBS=""
+if test "x$with_hwloc" != xno ; then
+    AC_CHECK_HEADER([hwloc.h], [ng_hwloc_hdr=yes], [ng_hwloc_hdr=no])
+    if test "x$ng_hwloc_hdr" = xyes ; then
+        AC_CHECK_LIB([hwloc], [hwloc_topology_init],
+            [ng_have_hwloc=yes
+             HWLOC_LIBS="-lhwloc"
+             AC_DEFINE([HAVE_LIBHWLOC], [1], [Define to 1 if libhwloc is available])],
+            [ng_have_hwloc=no])
+    fi
+    if test "x$with_hwloc" = xyes && test "x$ng_have_hwloc" != xyes ; then
+        AC_MSG_ERROR([--with-hwloc=yes requested but hwloc.h / -lhwloc not found])
+    fi
+fi
+AC_SUBST([HWLOC_LIBS])
+
+# --- Legacy Backward-Compatible Aliases (mapped cleanly onto Layers 1-3) ---
 AC_ARG_ENABLE([opt-zen4],
     [AS_HELP_STRING([--enable-opt-zen4],
-        [Enable AMD Zen 4 / AVX-512 specific SIMD optimizations (yes|no|auto, default: auto)])],
+        [Legacy alias for --with-arch=zen4 --enable-opt-simd (yes|no|auto, default: auto)])],
     [],
     [enable_opt_zen4=auto])
+AC_ARG_ENABLE([opt-apple],
+    [AS_HELP_STRING([--enable-opt-apple],
+        [Legacy alias for ARM64/Apple NEON SIMD (yes|no|auto, default: auto)])],
+    [],
+    [enable_opt_apple=auto])
+AC_ARG_ENABLE([opt-apple-sme2],
+    [AS_HELP_STRING([--enable-opt-apple-sme2],
+        [Legacy alias for --enable-accel-sme2 (yes|no|auto, default: auto)])],
+    [],
+    [enable_opt_apple_sme2=auto])
+AC_ARG_ENABLE([opt-apple-m5],
+    [AS_HELP_STRING([--enable-opt-apple-m5],
+        [Legacy alias for --with-platform=apple-m5 (yes|no|auto, default: auto)])],
+    [],
+    [enable_opt_apple_m5=auto])
+AC_ARG_ENABLE([opt-apple-m6],
+    [AS_HELP_STRING([--enable-opt-apple-m6],
+        [Legacy alias for --with-platform=apple-m6 (yes|no|auto, default: auto)])],
+    [],
+    [enable_opt_apple_m6=auto])
+AC_ARG_ENABLE([opt-cuda],
+    [AS_HELP_STRING([--enable-opt-cuda],
+        [Legacy alias for --enable-accel-cuda (default: no)])],
+    [],
+    [enable_opt_cuda=auto])
+
+# --- Layer 2: Platform Topology Selection (--with-platform=...) ---
+AC_ARG_WITH([platform],
+    [AS_HELP_STRING([--with-platform=PLAT],
+        [Target platform topology: auto|generic|epyc-9b45|epyc-9684x|ryzen-9955hx|ryzen-7940hx|xeon-broadwell|n1x|apple-m1|apple-m6|grace (default: auto)])],
+    [ng_platform="$withval"],
+    [ng_platform="auto"])
+
+# Honor legacy --enable-opt-apple-m6 / m5 when --with-platform was not explicit
+if test "x$ng_platform" = xauto ; then
+    if test "x$enable_opt_apple_m6" = xyes ; then
+        ng_platform="apple-m6"
+    elif test "x$enable_opt_apple_m5" = xyes ; then
+        ng_platform="apple-m5"
+    fi
+fi
+
+# Auto-detect host platform when --with-platform=auto
+if test "x$ng_platform" = xauto ; then
+    ng_platform="generic"
+    if test "x$cross_compiling" != xyes ; then
+        if test "x$ng_is_linux" = xyes ; then
+            case "$host_cpu" in
+                aarch64*|arm64*)
+                    ng_midr_x925=no
+                    ng_midr_a725=no
+                    ng_midr_v2=no
+                    if test -r /proc/cpuinfo ; then
+                        if grep -qi '0xd85' /proc/cpuinfo 2>/dev/null ; then ng_midr_x925=yes ; fi
+                        if grep -qi '0xd87' /proc/cpuinfo 2>/dev/null ; then ng_midr_a725=yes ; fi
+                        if grep -qi '0xd4f' /proc/cpuinfo 2>/dev/null ; then ng_midr_v2=yes ; fi
+                    fi
+                    if test "x$ng_midr_x925" = xyes && test "x$ng_midr_a725" = xyes ; then
+                        ng_platform="n1x"
+                    elif test "x$ng_midr_v2" = xyes ; then
+                        ng_ncpu=`nproc 2>/dev/null || echo 1`
+                        if test "$ng_ncpu" -ge 32 2>/dev/null ; then
+                            ng_platform="grace"
+                        fi
+                    fi
+                    ;;
+                x86_64*|amd64*)
+                    if test -r /proc/cpuinfo ; then
+                        ng_ncpu=`nproc 2>/dev/null || echo 1`
+                        ng_vendor=`grep -m1 '^vendor_id' /proc/cpuinfo 2>/dev/null | sed 's/.*: *//'`
+                        ng_family=`grep -m1 '^cpu family' /proc/cpuinfo 2>/dev/null | sed 's/.*: *//'`
+                        ng_model=`awk '/^model/ && !/^model name/ {sub(/^.*: */, ""); print; exit}' /proc/cpuinfo 2>/dev/null`
+                        if test "x$ng_vendor" = xAuthenticAMD ; then
+                            if test "x$ng_family" = x26 ; then
+                                if test "$ng_ncpu" -ge 64 2>/dev/null ; then
+                                    ng_platform="epyc-9b45"
+                                elif test "$ng_ncpu" -ge 16 2>/dev/null ; then
+                                    ng_platform="ryzen-9955hx"
+                                fi
+                            elif test "x$ng_family" = x25 ; then
+                                if test "$ng_ncpu" -ge 64 2>/dev/null ; then
+                                    ng_platform="epyc-9684x"
+                                elif test "$ng_ncpu" -ge 16 2>/dev/null ; then
+                                    ng_platform="ryzen-7940hx"
+                                fi
+                            fi
+                        elif test "x$ng_vendor" = xGenuineIntel && test "x$ng_family" = x6 && test "x$ng_model" = x79 ; then
+                            ng_platform="xeon-broadwell"
+                        fi
+                    fi
+                    ;;
+            esac
+        elif test "x$ng_is_darwin" = xyes ; then
+            case "$host_cpu" in
+                aarch64*|arm64*)
+                    ng_nperf=`sysctl -n hw.nperflevels 2>/dev/null || echo 2`
+                    ng_sme2_hw=`sysctl -n hw.optional.arm.FEAT_SME2 2>/dev/null || echo 0`
+                    if test "x$ng_nperf" = x3 ; then
+                        ng_platform="apple-m6"
+                    elif test "x$ng_sme2_hw" = x1 ; then
+                        ng_platform="apple-m5"
+                    else
+                        ng_platform="apple-m1"
+                    fi
+                    ;;
+            esac
+        fi
+    fi
+fi
+
+# Map platform token to numeric PLAT_* ID (matches opt_config.h)
+ng_platform_id=0
+ng_platform_macro="PLAT_GENERIC"
+case "$ng_platform" in
+    generic)
+        ng_platform_id=0 ; ng_platform_macro="PLAT_GENERIC" ;;
+    epyc-9b45)
+        ng_platform_id=1 ; ng_platform_macro="PLAT_EPYC_9B45" ;;
+    epyc-9684x)
+        ng_platform_id=2 ; ng_platform_macro="PLAT_EPYC_9684X" ;;
+    ryzen-9955hx)
+        ng_platform_id=3 ; ng_platform_macro="PLAT_RYZEN_9955HX" ;;
+    ryzen-7940hx)
+        ng_platform_id=4 ; ng_platform_macro="PLAT_RYZEN_7940HX" ;;
+    xeon-broadwell)
+        ng_platform_id=5 ; ng_platform_macro="PLAT_XEON_E5_1650V4" ;;
+    n1x)
+        ng_platform_id=6 ; ng_platform_macro="PLAT_N1X" ;;
+    apple-m1)
+        ng_platform_id=7 ; ng_platform_macro="PLAT_APPLE_M1" ;;
+    apple-m6|apple-m5|apple-m4)
+        ng_platform_id=8 ; ng_platform_macro="PLAT_APPLE_M6" ;;
+    grace)
+        ng_platform_id=9 ; ng_platform_macro="PLAT_GRACE_72C" ;;
+    *)
+        AC_MSG_ERROR([Unknown --with-platform value '$ng_platform' (expected: auto|generic|epyc-9b45|epyc-9684x|ryzen-9955hx|ryzen-7940hx|xeon-broadwell|n1x|apple-m1|apple-m6|grace)]) ;;
+esac
+AC_DEFINE_UNQUOTED([CONFIG_DEFAULT_PLATFORM], [$ng_platform_id],
+    [Default compile-time Layer 2 platform topology ID])
+
+# --- Layer 1: Core Microarchitecture Selection (--with-arch=...) ---
+AC_ARG_WITH([arch],
+    [AS_HELP_STRING([--with-arch=ARCH],
+        [Target core microarch(s), comma-separated: auto|portable|x86-avx2|x86-avx512|zen4|zen5|arm64-neon|arm64-sve2|cortex-a725|cortex-x925|apple-icestorm|apple-firestorm|apple-efficiency|apple-performance|apple-super (default: auto)])],
+    [ng_arch_spec="$withval"],
+    [ng_arch_spec="auto"])
+
+# Legacy --enable-opt-zen4=yes / --enable-opt-apple=yes CFLAGS & arch hooks
 if test "x$enable_opt_zen4" = xyes ; then
     case "$CFLAGS" in
         *-march=*) ;;
         *) CFLAGS="$CFLAGS -march=znver4 -mtune=znver4" ;;
     esac
-    AC_DEFINE([CONFIG_OPT_ZEN4], [1], [Enable AMD Zen 4 / AVX-512 specific optimizations])
-    AC_MSG_RESULT([AMD Zen 4 / AVX-512 optimizations (NGSPICE_OPT_ZEN4) enabled])
-elif test "x$enable_opt_zen4" = xno ; then
-    AC_DEFINE([CONFIG_OPT_ZEN4], [0], [Disable AMD Zen 4 / AVX-512 specific optimizations])
-    AC_MSG_RESULT([AMD Zen 4 / AVX-512 optimizations (NGSPICE_OPT_ZEN4) disabled])
-else
-    AC_MSG_RESULT([AMD Zen 4 / AVX-512 optimizations (NGSPICE_OPT_ZEN4): auto])
+    if test "x$ng_arch_spec" = xauto ; then
+        ng_arch_spec="zen4"
+    fi
 fi
-
-# ARM64 / Apple Silicon NEON specific SIMD optimizations (default: auto-detect ARM64 NEON)
-AC_ARG_ENABLE([opt-apple],
-    [AS_HELP_STRING([--enable-opt-apple],
-        [Enable ARM64 / Apple Silicon NEON SIMD optimizations (yes|no|auto, default: auto)])],
-    [],
-    [enable_opt_apple=auto])
 if test "x$enable_opt_apple" = xyes ; then
     case "$CFLAGS" in
         *-mcpu=*|*-march=*) ;;
         *) CFLAGS="$CFLAGS -mcpu=native" ;;
     esac
-    AC_DEFINE([CONFIG_OPT_APPLE], [1], [Enable ARM64 / Apple Silicon NEON specific optimizations])
-    AC_MSG_RESULT([ARM64 / Apple Silicon NEON optimizations (NGSPICE_OPT_APPLE) enabled])
-elif test "x$enable_opt_apple" = xno ; then
-    AC_DEFINE([CONFIG_OPT_APPLE], [0], [Disable ARM64 / Apple Silicon NEON specific optimizations])
-    AC_MSG_RESULT([ARM64 / Apple Silicon NEON optimizations (NGSPICE_OPT_APPLE) disabled])
-else
-    AC_MSG_RESULT([ARM64 / Apple Silicon NEON optimizations (NGSPICE_OPT_APPLE): auto])
 fi
+
+# Derive Layer 1 core set from Layer 2 platform or host probe when --with-arch=auto
+if test "x$ng_arch_spec" = xauto ; then
+    case "$ng_platform" in
+        epyc-9b45|ryzen-9955hx)
+            ng_arch_spec="zen5" ;;
+        epyc-9684x|ryzen-7940hx)
+            ng_arch_spec="zen4" ;;
+        xeon-broadwell)
+            ng_arch_spec="x86-avx2" ;;
+        n1x)
+            ng_arch_spec="cortex-x925,cortex-a725" ;;
+        apple-m1)
+            ng_arch_spec="apple-firestorm,apple-icestorm" ;;
+        apple-m6)
+            ng_arch_spec="apple-super,apple-performance,apple-efficiency" ;;
+        apple-m5|apple-m4)
+            ng_arch_spec="apple-super,apple-efficiency" ;;
+        grace)
+            ng_arch_spec="arm64-sve2" ;;
+        *)
+            case "$host_cpu" in
+                x86_64*|amd64*)
+                    ng_arch_spec="x86-avx2"
+                    if test "x$cross_compiling" != xyes && test -r /proc/cpuinfo ; then
+                        ng_vendor=`grep -m1 '^vendor_id' /proc/cpuinfo 2>/dev/null | sed 's/.*: *//'`
+                        ng_family=`grep -m1 '^cpu family' /proc/cpuinfo 2>/dev/null | sed 's/.*: *//'`
+                        if test "x$ng_vendor" = xAuthenticAMD && test "x$ng_family" = x26 ; then
+                            ng_arch_spec="zen5"
+                        elif test "x$ng_vendor" = xAuthenticAMD && test "x$ng_family" = x25 ; then
+                            ng_arch_spec="zen4"
+                        elif grep -q 'avx512f' /proc/cpuinfo 2>/dev/null ; then
+                            ng_arch_spec="x86-avx512"
+                        elif grep -q 'avx2' /proc/cpuinfo 2>/dev/null ; then
+                            ng_arch_spec="x86-avx2"
+                        else
+                            ng_arch_spec="portable"
+                        fi
+                    fi
+                    ;;
+                aarch64*|arm64*)
+                    if test "x$ng_is_darwin" = xyes ; then
+                        ng_arch_spec="apple-firestorm,apple-icestorm"
+                    elif test "x$cross_compiling" != xyes && test -r /proc/cpuinfo ; then
+                        if grep -qi '0xd85' /proc/cpuinfo 2>/dev/null ; then
+                            ng_arch_spec="cortex-x925"
+                        elif grep -qi '0xd87' /proc/cpuinfo 2>/dev/null ; then
+                            ng_arch_spec="cortex-a725"
+                        elif grep -qi 'sve' /proc/cpuinfo 2>/dev/null ; then
+                            ng_arch_spec="arm64-sve2"
+                        else
+                            ng_arch_spec="arm64-neon"
+                        fi
+                    else
+                        ng_arch_spec="arm64-neon"
+                    fi
+                    ;;
+                *)
+                    ng_arch_spec="portable"
+                    ;;
+            esac
+            ;;
+    esac
+fi
+
+ng_arch_portable=0
+ng_arch_x86_avx2=0
+ng_arch_x86_avx512=0
+ng_arch_zen4=0
+ng_arch_zen5=0
+ng_arch_arm64_neon=0
+ng_arch_arm64_sve2=0
+ng_arch_cortex_a725=0
+ng_arch_cortex_x925=0
+ng_arch_apple_icestorm=0
+ng_arch_apple_firestorm=0
+ng_arch_apple_efficiency=0
+ng_arch_apple_performance=0
+ng_arch_apple_super=0
+ng_arch_list=""
+
+ng_arch_tokens=`echo "$ng_arch_spec" | tr ',' ' '`
+for ng_tok in $ng_arch_tokens ; do
+    case "$ng_tok" in
+        portable)          ng_arch_portable=1          ; ng_arch_list="$ng_arch_list ARCH_PORTABLE" ;;
+        x86-avx2)          ng_arch_x86_avx2=1          ; ng_arch_list="$ng_arch_list ARCH_X86_AVX2" ;;
+        x86-avx512)        ng_arch_x86_avx512=1        ; ng_arch_list="$ng_arch_list ARCH_X86_AVX512" ;;
+        zen4)              ng_arch_zen4=1              ; ng_arch_list="$ng_arch_list ARCH_ZEN4" ;;
+        zen5)              ng_arch_zen5=1              ; ng_arch_list="$ng_arch_list ARCH_ZEN5" ;;
+        arm64-neon)        ng_arch_arm64_neon=1        ; ng_arch_list="$ng_arch_list ARCH_ARM64_NEON" ;;
+        arm64-sve2)        ng_arch_arm64_sve2=1        ; ng_arch_list="$ng_arch_list ARCH_ARM64_SVE2" ;;
+        cortex-a725)       ng_arch_cortex_a725=1       ; ng_arch_list="$ng_arch_list ARCH_CORTEX_A725" ;;
+        cortex-x925)       ng_arch_cortex_x925=1       ; ng_arch_list="$ng_arch_list ARCH_CORTEX_X925" ;;
+        apple-icestorm)    ng_arch_apple_icestorm=1    ; ng_arch_list="$ng_arch_list ARCH_APPLE_ICESTORM" ;;
+        apple-firestorm)   ng_arch_apple_firestorm=1   ; ng_arch_list="$ng_arch_list ARCH_APPLE_FIRESTORM" ;;
+        apple-efficiency)  ng_arch_apple_efficiency=1  ; ng_arch_list="$ng_arch_list ARCH_APPLE_EFFICIENCY" ;;
+        apple-performance) ng_arch_apple_performance=1 ; ng_arch_list="$ng_arch_list ARCH_APPLE_PERFORMANCE" ;;
+        apple-super)       ng_arch_apple_super=1       ; ng_arch_list="$ng_arch_list ARCH_APPLE_SUPER" ;;
+        *)
+            AC_MSG_ERROR([Unknown --with-arch token '$ng_tok']) ;;
+    esac
+done
+
+AC_DEFINE_UNQUOTED([CONFIG_ARCH_PORTABLE], [$ng_arch_portable], [Layer 1: Portable scalar core])
+AC_DEFINE_UNQUOTED([CONFIG_ARCH_X86_AVX2], [$ng_arch_x86_avx2], [Layer 1: Generic x86-64 AVX2/FMA3 core])
+AC_DEFINE_UNQUOTED([CONFIG_ARCH_X86_AVX512], [$ng_arch_x86_avx512], [Layer 1: Generic x86-64 AVX-512 core])
+AC_DEFINE_UNQUOTED([CONFIG_ARCH_ZEN4], [$ng_arch_zen4], [Layer 1: AMD Zen 4 (Persephone) core])
+AC_DEFINE_UNQUOTED([CONFIG_ARCH_ZEN5], [$ng_arch_zen5], [Layer 1: AMD Zen 5 (Nirvana) core])
+AC_DEFINE_UNQUOTED([CONFIG_ARCH_ARM64_NEON], [$ng_arch_arm64_neon], [Layer 1: Baseline ARM64 NEON core])
+AC_DEFINE_UNQUOTED([CONFIG_ARCH_ARM64_SVE2], [$ng_arch_arm64_sve2], [Layer 1: Server ARMv9 SVE2 (4x128b) core])
+AC_DEFINE_UNQUOTED([CONFIG_ARCH_CORTEX_A725], [$ng_arch_cortex_a725], [Layer 1: Arm Cortex-A725 (Chaberton) core])
+AC_DEFINE_UNQUOTED([CONFIG_ARCH_CORTEX_X925], [$ng_arch_cortex_x925], [Layer 1: Arm Cortex-X925 (Blackhawk) core])
+AC_DEFINE_UNQUOTED([CONFIG_ARCH_APPLE_ICESTORM], [$ng_arch_apple_icestorm], [Layer 1: Apple Icestorm/Blizzard/Sawtooth E-core])
+AC_DEFINE_UNQUOTED([CONFIG_ARCH_APPLE_FIRESTORM], [$ng_arch_apple_firestorm], [Layer 1: Apple Firestorm/Avalanche/Everest P-core])
+AC_DEFINE_UNQUOTED([CONFIG_ARCH_APPLE_EFFICIENCY], [$ng_arch_apple_efficiency], [Layer 1: Apple ARMv9.2 Efficiency core])
+AC_DEFINE_UNQUOTED([CONFIG_ARCH_APPLE_PERFORMANCE], [$ng_arch_apple_performance], [Layer 1: Apple ARMv9.2 Performance core])
+AC_DEFINE_UNQUOTED([CONFIG_ARCH_APPLE_SUPER], [$ng_arch_apple_super], [Layer 1: Apple ARMv9.2 Super core])
+
+# --- Layer 1: Orthogonal Accelerator ISAs (--enable-accel-{sme2,metal4,cuda}) ---
+AC_ARG_ENABLE([accel-sme2],
+    [AS_HELP_STRING([--enable-accel-sme2],
+        [Enable Apple Silicon ARMv9.2+ SME2 FMOPA accelerator (yes|no|auto, default: auto on Apple Super/Perf)])],
+    [],
+    [enable_accel_sme2=auto])
+if test "x$enable_accel_sme2" = xauto && test "x$enable_opt_apple_sme2" != xauto ; then
+    enable_accel_sme2="$enable_opt_apple_sme2"
+fi
+ng_accel_sme2=0
+if test "x$enable_accel_sme2" = xyes ; then
+    ng_accel_sme2=1
+elif test "x$enable_accel_sme2" = xauto ; then
+    if test "x$ng_is_darwin" = xyes && (test "$ng_arch_apple_super" = 1 || test "$ng_arch_apple_performance" = 1) ; then
+        ng_accel_sme2=1
+    fi
+fi
+AC_DEFINE_UNQUOTED([CONFIG_ACCEL_APPLE_SME2], [$ng_accel_sme2], [Layer 1 Accel: Apple Silicon SME2 FMOPA])
+
+AC_ARG_ENABLE([accel-metal4],
+    [AS_HELP_STRING([--enable-accel-metal4],
+        [Enable Apple Silicon Metal 4 Neural-Accelerator Ozaki-II FP64 GPU offload (yes|no|auto, default: auto on macOS ARM64, no on Linux)])],
+    [],
+    [enable_accel_metal4=auto])
+ng_accel_metal4=0
+if test "x$enable_accel_metal4" = xyes ; then
+    ng_accel_metal4=1
+elif test "x$enable_accel_metal4" = xauto ; then
+    if test "x$ng_is_darwin" = xyes && (test "$ng_arch_apple_super" = 1 || test "$ng_arch_apple_performance" = 1) ; then
+        ng_accel_metal4=1
+    fi
+fi
+AC_DEFINE_UNQUOTED([CONFIG_ACCEL_APPLE_METAL4], [$ng_accel_metal4], [Layer 1 Accel: Apple Silicon Metal 4 GPU])
+
+AC_ARG_ENABLE([accel-cuda],
+    [AS_HELP_STRING([--enable-accel-cuda],
+        [Enable NVIDIA CUDA GPGPU dense-tail KLU accelerator (default: no)])],
+    [],
+    [enable_accel_cuda=no])
+if test "x$enable_accel_cuda" = xno && test "x$enable_opt_cuda" = xyes ; then
+    enable_accel_cuda=yes
+fi
+AC_ARG_WITH([cuda],
+    [AS_HELP_STRING([--with-cuda=DIR],
+        [Path to NVIDIA CUDA toolkit root (default: /usr/local/cuda)])],
+    [cuda_root="$withval"],
+    [cuda_root="/usr/local/cuda"])
+AC_ARG_WITH([cuda-arch],
+    [AS_HELP_STRING([--with-cuda-arch=ARCH],
+        [NVCC GPU architecture target, e.g. sm_120 or native (default: native)])],
+    [cuda_arch="$withval"],
+    [cuda_arch="native"])
+
+ng_accel_cuda=0
+NVCC=""
+CUDA_NVCCFLAGS=""
+CUDA_LIBS=""
+if test "x$enable_accel_cuda" = xyes ; then
+    if test "x$ng_have_klu" != xyes || test "x$ng_have_omp" != xyes ; then
+        AC_MSG_ERROR([--enable-accel-cuda requires --enable-klu and --enable-openmp])
+    fi
+    if test -x "$cuda_root/bin/nvcc" ; then
+        NVCC="$cuda_root/bin/nvcc"
+    else
+        AC_PATH_PROG([NVCC], [nvcc], [])
+    fi
+    if test "x$NVCC" = x ; then
+        AC_MSG_ERROR([--enable-accel-cuda requested but nvcc not found (checked $cuda_root/bin/nvcc and PATH)])
+    fi
+    CUDA_LIBDIR="$cuda_root/lib64"
+    if test ! -d "$CUDA_LIBDIR" && test -d "$cuda_root/lib" ; then
+        CUDA_LIBDIR="$cuda_root/lib"
+    fi
+    CUDA_NVCCFLAGS="-O3 -arch=$cuda_arch -std=c++17"
+    CUDA_LIBS="-L$CUDA_LIBDIR -Wl,-rpath,$CUDA_LIBDIR -lcublas -lcudart -lstdc++"
+    ng_accel_cuda=1
+fi
+AC_DEFINE_UNQUOTED([CONFIG_ACCEL_CUDA_SM], [$ng_accel_cuda], [Layer 1 Accel: NVIDIA CUDA SM])
+AM_CONDITIONAL([OPT_CUDA], [test "$ng_accel_cuda" = 1])
+AC_SUBST([NVCC])
+AC_SUBST([CUDA_NVCCFLAGS])
+AC_SUBST([CUDA_LIBS])
+
+# --- Layer 3: 24 Platform-Agnostic Feature Flags (NGSPICE_OPT_*) ---
+# 1. Master portable optimization baseline
+AC_ARG_ENABLE([opt-general],
+    [AS_HELP_STRING([--disable-opt-general],
+        [Disable portable C99/OpenMP algorithmic & data-structure optimizations (default: enabled)])],
+    [],
+    [enable_opt_general=yes])
+ng_opt_general=1
+if test "x$enable_opt_general" = xno ; then ng_opt_general=0 ; fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_GENERAL], [$ng_opt_general], [Layer 3: Master portable optimizations])
+
+# 2. Master SIMD toggle (0 => 100% scalar on EVERY ARCH_* / PLAT_*)
+AC_ARG_ENABLE([opt-simd],
+    [AS_HELP_STRING([--disable-opt-simd],
+        [Disable all SIMD kernels across BSIM4, AC, KLU, DD, NI (default: enabled)])],
+    [],
+    [enable_opt_simd=auto])
+ng_opt_simd=1
+if test "x$enable_opt_simd" = xno ; then
+    ng_opt_simd=0
+elif test "x$enable_opt_simd" = xauto ; then
+    case "$host_cpu" in
+        x86_64*|amd64*) if test "x$enable_opt_zen4" = xno ; then ng_opt_simd=0 ; fi ;;
+        aarch64*|arm64*) if test "x$enable_opt_apple" = xno ; then ng_opt_simd=0 ; fi ;;
+    esac
+fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_SIMD], [$ng_opt_simd], [Layer 3: Master SIMD toggle])
+
+# 3. Experimental fast mixed-signal mode (.option exp_fast)
+AC_ARG_ENABLE([opt-exp-fast],
+    [AS_HELP_STRING([--disable-opt-exp-fast],
+        [Disable experimental fast mixed-signal mode (.option exp_fast) (default: tracks opt-general)])],
+    [],
+    [enable_opt_exp_fast=auto])
+ng_opt_exp_fast=$ng_opt_general
+if test "x$enable_opt_exp_fast" = xyes ; then ng_opt_exp_fast=1
+elif test "x$enable_opt_exp_fast" = xno ; then ng_opt_exp_fast=0 ; fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_EXP_FAST], [$ng_opt_exp_fast], [Layer 3: Experimental fast mixed-signal mode])
+
+# 4. BSIM4 2D Bicubic Hermite Digital LUT surrogate
+AC_ARG_ENABLE([opt-bsim4-lut],
+    [AS_HELP_STRING([--disable-opt-bsim4-lut],
+        [Disable BSIM4 2D digital LUT surrogate (default: tracks opt-exp-fast)])],
+    [],
+    [enable_opt_bsim4_lut=auto])
+ng_opt_bsim4_lut=$ng_opt_exp_fast
+if test "x$enable_opt_bsim4_lut" = xyes ; then ng_opt_bsim4_lut=1
+elif test "x$enable_opt_bsim4_lut" = xno ; then ng_opt_bsim4_lut=0 ; fi
+if test "$ng_opt_exp_fast" = 0 ; then ng_opt_bsim4_lut=0 ; fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_BSIM4_LUT], [$ng_opt_bsim4_lut], [Layer 3: BSIM4 digital LUT surrogate])
+
+# 5. BSIM4 FP32 RHS-only evaluator
+AC_ARG_ENABLE([opt-bsim4-fp32],
+    [AS_HELP_STRING([--disable-opt-bsim4-fp32],
+        [Disable BSIM4 FP32 RHS-only evaluator (default: tracks opt-exp-fast)])],
+    [],
+    [enable_opt_bsim4_fp32=auto])
+ng_opt_bsim4_fp32=$ng_opt_exp_fast
+if test "x$enable_opt_bsim4_fp32" = xyes ; then ng_opt_bsim4_fp32=1
+elif test "x$enable_opt_bsim4_fp32" = xno ; then ng_opt_bsim4_fp32=0 ; fi
+if test "$ng_opt_exp_fast" = 0 ; then ng_opt_bsim4_fp32=0 ; fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_BSIM4_FP32], [$ng_opt_bsim4_fp32], [Layer 3: BSIM4 FP32 RHS-only evaluator])
+
+# 6. BSIM4 multi-rate latent freeze & Step0 delta-stamp
+AC_ARG_ENABLE([opt-bsim4-mrlatent],
+    [AS_HELP_STRING([--disable-opt-bsim4-mrlatent],
+        [Disable BSIM4 multi-rate latent freeze & Step0 delta-stamp (default: tracks opt-general)])],
+    [],
+    [enable_opt_bsim4_mrlatent=auto])
+ng_opt_bsim4_mrlatent=$ng_opt_general
+if test "x$enable_opt_bsim4_mrlatent" = xyes ; then ng_opt_bsim4_mrlatent=1
+elif test "x$enable_opt_bsim4_mrlatent" = xno ; then ng_opt_bsim4_mrlatent=0 ; fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_BSIM4_MRLATENT], [$ng_opt_bsim4_mrlatent], [Layer 3: BSIM4 multi-rate latent & Step0])
+
+# 7. BSIM4 OpenMP gather stamping mode
+AC_ARG_ENABLE([opt-bsim4-omp-gather],
+    [AS_HELP_STRING([--disable-opt-bsim4-omp-gather],
+        [Disable BSIM4 OpenMP gather stamping mode (default: tracks opt-general)])],
+    [],
+    [enable_opt_bsim4_omp_gather=auto])
+ng_opt_bsim4_omp_gather=$ng_opt_general
+if test "x$enable_opt_bsim4_omp_gather" = xyes ; then ng_opt_bsim4_omp_gather=1
+elif test "x$enable_opt_bsim4_omp_gather" = xno ; then ng_opt_bsim4_omp_gather=0 ; fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_BSIM4_OMP_GATHER], [$ng_opt_bsim4_omp_gather], [Layer 3: BSIM4 OpenMP gather stamping])
+
+# 8. Fast passive/behavioral devices & unified CKTload
+AC_ARG_ENABLE([opt-fast-devices],
+    [AS_HELP_STRING([--disable-opt-fast-devices],
+        [Disable pre-baked RES/flat CAP/fast ASRC/unified CKTload (default: tracks opt-general)])],
+    [],
+    [enable_opt_fast_devices=auto])
+ng_opt_fast_devices=$ng_opt_general
+if test "x$enable_opt_fast_devices" = xyes ; then ng_opt_fast_devices=1
+elif test "x$enable_opt_fast_devices" = xno ; then ng_opt_fast_devices=0 ; fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_FAST_DEVICES], [$ng_opt_fast_devices], [Layer 3: Fast passive/behavioral devices & CKTload])
+
+# 9. Batched multi-frequency AC solver (requires KLU)
+AC_ARG_ENABLE([opt-ac-batch],
+    [AS_HELP_STRING([--disable-opt-ac-batch],
+        [Disable batched multi-frequency AC solver (default: tracks opt-general when KLU enabled)])],
+    [],
+    [enable_opt_ac_batch=auto])
+ng_opt_ac_batch=0
+if test "x$ng_have_klu" = xyes ; then
+    ng_opt_ac_batch=$ng_opt_general
+    if test "x$enable_opt_ac_batch" = xyes ; then ng_opt_ac_batch=1
+    elif test "x$enable_opt_ac_batch" = xno ; then ng_opt_ac_batch=0 ; fi
+fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_AC_BATCH], [$ng_opt_ac_batch], [Layer 3: Batched multi-frequency AC solver])
+
+# 10. Fast transient engine
+AC_ARG_ENABLE([opt-fast-tran],
+    [AS_HELP_STRING([--disable-opt-fast-tran],
+        [Disable fast transient engine (LTI-BDF2, TA-Pred, Chord, ckpt) (default: tracks opt-general)])],
+    [],
+    [enable_opt_fast_tran=auto])
+ng_opt_fast_tran=$ng_opt_general
+if test "x$enable_opt_fast_tran" = xyes ; then ng_opt_fast_tran=1
+elif test "x$enable_opt_fast_tran" = xno ; then ng_opt_fast_tran=0 ; fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_FAST_TRAN], [$ng_opt_fast_tran], [Layer 3: Fast transient engine])
+
+# 11. Flat contiguous-CSC Sparse 1.3 solver
+AC_ARG_ENABLE([opt-sparse-flat],
+    [AS_HELP_STRING([--disable-opt-sparse-flat],
+        [Disable flat contiguous-CSC Sparse 1.3 fast-path (default: tracks opt-general)])],
+    [],
+    [enable_opt_sparse_flat=auto])
+ng_opt_sparse_flat=$ng_opt_general
+if test "x$enable_opt_sparse_flat" = xyes ; then ng_opt_sparse_flat=1
+elif test "x$enable_opt_sparse_flat" = xno ; then ng_opt_sparse_flat=0 ; fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_SPARSE_FLAT], [$ng_opt_sparse_flat], [Layer 3: Flat contiguous-CSC Sparse 1.3])
+
+# 12. Parallel KLU refactor, Wave 3/3B, klu_sptrsv, 64-band IR/Chord
+AC_ARG_ENABLE([opt-klu-par],
+    [AS_HELP_STRING([--disable-opt-klu-par],
+        [Disable parallel KLU refactor, SpTRSV, and 64-band IR/Chord (default: tracks opt-general when KLU & OpenMP enabled)])],
+    [],
+    [enable_opt_klu_par=auto])
+ng_opt_klu_par=0
+if test "x$ng_have_klu" = xyes && test "x$ng_have_omp" = xyes ; then
+    ng_opt_klu_par=$ng_opt_general
+    if test "x$enable_opt_klu_par" = xyes ; then ng_opt_klu_par=1
+    elif test "x$enable_opt_klu_par" = xno ; then ng_opt_klu_par=0 ; fi
+fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_KLU_PAR], [$ng_opt_klu_par], [Layer 3: Parallel KLU refactor, SpTRSV, IR/Chord])
+
+# 13. Two-tier KLU runtime JIT & Flat-LU
+AC_ARG_ENABLE([opt-klu-jit],
+    [AS_HELP_STRING([--disable-opt-klu-jit],
+        [Disable two-tier KLU runtime JIT & Flat-CSC/CSR solver (default: auto when KLU enabled)])],
+    [],
+    [enable_opt_klu_jit=auto])
+ng_opt_klu_jit=0
+if test "x$ng_have_klu" = xyes ; then
+    ng_opt_klu_jit=$ng_opt_general
+    if test "x$enable_opt_klu_jit" = xyes ; then ng_opt_klu_jit=1
+    elif test "x$enable_opt_klu_jit" = xno ; then ng_opt_klu_jit=0 ; fi
+fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_KLU_JIT], [$ng_opt_klu_jit], [Layer 3: Two-tier KLU runtime JIT & Flat-LU])
+
+# 14. N-Way Schur Domain Decomposition & Hub-CCC V8/V9 GMRES
+AC_ARG_ENABLE([opt-klu-dd],
+    [AS_HELP_STRING([--disable-opt-klu-dd],
+        [Disable N-Way Schur Domain Decomposition & Hub-CCC GMRES (default: tracks opt-general when KLU & OpenMP enabled)])],
+    [],
+    [enable_opt_klu_dd=auto])
+ng_opt_klu_dd=0
+if test "x$ng_have_klu" = xyes && test "x$ng_have_omp" = xyes ; then
+    ng_opt_klu_dd=$ng_opt_general
+    if test "x$enable_opt_klu_dd" = xyes ; then ng_opt_klu_dd=1
+    elif test "x$enable_opt_klu_dd" = xno ; then ng_opt_klu_dd=0 ; fi
+fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_KLU_DD], [$ng_opt_klu_dd], [Layer 3: KLU Domain Decomposition & Hub-CCC GMRES])
+
+# 15. Dense-tail trailing Schur host orchestrator & KLUDenseTailOps
+AC_ARG_ENABLE([opt-klu-dense-tail],
+    [AS_HELP_STRING([--disable-opt-klu-dense-tail],
+        [Disable dense-tail trailing Schur host orchestrator (default: tracks opt-klu-par)])],
+    [],
+    [enable_opt_klu_dense_tail=auto])
+ng_opt_klu_dense_tail=0
+if test "x$ng_have_klu" = xyes ; then
+    ng_opt_klu_dense_tail=$ng_opt_klu_par
+    if test "x$enable_opt_klu_dense_tail" = xyes ; then ng_opt_klu_dense_tail=1
+    elif test "x$enable_opt_klu_dense_tail" = xno ; then ng_opt_klu_dense_tail=0 ; fi
+fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_KLU_DENSE_TAIL], [$ng_opt_klu_dense_tail], [Layer 3: KLU dense-tail Schur host orchestrator])
+
+# 16. GPU backend dispatch inside KLUDenseTailOps
+AC_ARG_ENABLE([opt-klu-gpu-offload],
+    [AS_HELP_STRING([--enable-opt-klu-gpu-offload],
+        [Enable GPU backend dispatch inside KLU dense-tail (default: auto when accel-cuda or accel-metal4 enabled)])],
+    [],
+    [enable_opt_klu_gpu_offload=auto])
+ng_opt_klu_gpu_offload=0
+if test "$ng_opt_klu_dense_tail" = 1 ; then
+    if test "x$enable_opt_klu_gpu_offload" = xyes ; then
+        ng_opt_klu_gpu_offload=1
+    elif test "x$enable_opt_klu_gpu_offload" = xauto ; then
+        if test "$ng_accel_cuda" = 1 || test "$ng_accel_metal4" = 1 ; then
+            ng_opt_klu_gpu_offload=1
+        fi
+    fi
+fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_KLU_GPU_OFFLOAD], [$ng_opt_klu_gpu_offload], [Layer 3: KLU dense-tail GPU offload dispatch])
+
+# 17. PVT-VM compiled-circuit stash, probe-only output, warm DCOP
+AC_ARG_ENABLE([opt-pvt-vm],
+    [AS_HELP_STRING([--disable-opt-pvt-vm],
+        [Disable PVT-VM compiled-circuit stash, probe-only output & warm DCOP (default: tracks opt-general)])],
+    [],
+    [enable_opt_pvt_vm=auto])
+ng_opt_pvt_vm=$ng_opt_general
+if test "x$enable_opt_pvt_vm" = xyes ; then ng_opt_pvt_vm=1
+elif test "x$enable_opt_pvt_vm" = xno ; then ng_opt_pvt_vm=0 ; fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_PVT_VM], [$ng_opt_pvt_vm], [Layer 3: PVT-VM circuit stash & warm DCOP])
+
+# 18. Fork-parallel PVT foreach
+AC_ARG_ENABLE([opt-par-foreach],
+    [AS_HELP_STRING([--disable-opt-par-foreach],
+        [Disable fork-parallel PVT foreach engine (default: auto on POSIX with OpenMP)])],
+    [],
+    [enable_opt_par_foreach=auto])
+ng_opt_par_foreach=0
+if test "x$ng_is_posix" = xyes && test "x$ng_have_omp" = xyes ; then
+    ng_opt_par_foreach=$ng_opt_general
+    if test "x$enable_opt_par_foreach" = xyes ; then ng_opt_par_foreach=1
+    elif test "x$enable_opt_par_foreach" = xno ; then ng_opt_par_foreach=0 ; fi
+fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_PAR_FOREACH], [$ng_opt_par_foreach], [Layer 3: Fork-parallel PVT foreach engine])
+
+# 19. Fork-Parareal time-parallel transient
+AC_ARG_ENABLE([opt-parareal],
+    [AS_HELP_STRING([--disable-opt-parareal],
+        [Disable Fork-Parareal time-parallel transient engine (default: auto on POSIX with OpenMP)])],
+    [],
+    [enable_opt_parareal=auto])
+ng_opt_parareal=0
+if test "x$ng_is_posix" = xyes && test "x$ng_have_omp" = xyes ; then
+    ng_opt_parareal=$ng_opt_general
+    if test "x$enable_opt_parareal" = xyes ; then ng_opt_parareal=1
+    elif test "x$enable_opt_parareal" = xno ; then ng_opt_parareal=0 ; fi
+fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_PARAREAL], [$ng_opt_parareal], [Layer 3: Fork-Parareal time-parallel transient])
+
+# 20. Pre-execution RC/SPEF netlist contraction (mna_compiler)
+AC_ARG_ENABLE([opt-mna-compiler],
+    [AS_HELP_STRING([--disable-opt-mna-compiler],
+        [Disable pre-execution RC/SPEF netlist contraction (default: tracks opt-exp-fast)])],
+    [],
+    [enable_opt_mna_compiler=auto])
+ng_opt_mna_compiler=$ng_opt_exp_fast
+if test "x$enable_opt_mna_compiler" = xyes ; then ng_opt_mna_compiler=1
+elif test "x$enable_opt_mna_compiler" = xno ; then ng_opt_mna_compiler=0 ; fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_MNA_COMPILER], [$ng_opt_mna_compiler], [Layer 3: MNA RC/SPEF netlist compiler])
+
+# 21. Liberty std-cell-to-XSPICE digital partitioner (requires XSPICE)
+AC_ARG_ENABLE([opt-msd-liberty],
+    [AS_HELP_STRING([--disable-opt-msd-liberty],
+        [Disable Liberty mixed-signal digital partitioner (default: tracks opt-exp-fast when XSPICE enabled)])],
+    [],
+    [enable_opt_msd_liberty=auto])
+ng_opt_msd_liberty=0
+if test "x$ng_have_xspice" = xyes ; then
+    ng_opt_msd_liberty=$ng_opt_exp_fast
+    if test "x$enable_opt_msd_liberty" = xyes ; then ng_opt_msd_liberty=1
+    elif test "x$enable_opt_msd_liberty" = xno ; then ng_opt_msd_liberty=0 ; fi
+fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_MSD_LIBERTY], [$ng_opt_msd_liberty], [Layer 3: Liberty mixed-signal digital partitioner])
+
+# 22. Runtime topology discovery, affinity heal, CCD/NUMA rebind, macOS QoS, spin-wait
+AC_ARG_ENABLE([opt-topology-affinity],
+    [AS_HELP_STRING([--disable-opt-topology-affinity],
+        [Disable runtime topology discovery, affinity heal, QoS & adaptive spin-wait (default: tracks opt-general)])],
+    [],
+    [enable_opt_topology_affinity=auto])
+ng_opt_topology_affinity=$ng_opt_general
+if test "x$enable_opt_topology_affinity" = xyes ; then ng_opt_topology_affinity=1
+elif test "x$enable_opt_topology_affinity" = xno ; then ng_opt_topology_affinity=0 ; fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_TOPOLOGY_AFFINITY], [$ng_opt_topology_affinity], [Layer 3: Topology discovery, affinity & QoS])
+
+# 23. Native Spectre (.scs) parser & OSDI compatibility
+AC_ARG_ENABLE([opt-spectre],
+    [AS_HELP_STRING([--disable-opt-spectre],
+        [Disable native Spectre (.scs) parser & OSDI compatibility (default: enabled)])],
+    [],
+    [enable_opt_spectre=yes])
+ng_opt_spectre=1
+if test "x$enable_opt_spectre" = xno ; then ng_opt_spectre=0 ; fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_SPECTRE], [$ng_opt_spectre], [Layer 3: Native Spectre (.scs) translator])
+
+# 24. Explicit PDK precompiler (--precompile / .uselib binary cache)
+AC_ARG_ENABLE([opt-nglib-cache],
+    [AS_HELP_STRING([--disable-opt-nglib-cache],
+        [Disable --precompile / .uselib binary PDK cache (default: auto on non-Win32)])],
+    [],
+    [enable_opt_nglib_cache=auto])
+ng_opt_nglib_cache=0
+if test "x$ng_is_win32" != xyes ; then
+    ng_opt_nglib_cache=$ng_opt_general
+    if test "x$enable_opt_nglib_cache" = xyes ; then ng_opt_nglib_cache=1
+    elif test "x$enable_opt_nglib_cache" = xno ; then ng_opt_nglib_cache=0 ; fi
+fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_NGLIB_CACHE], [$ng_opt_nglib_cache], [Layer 3: Explicit PDK precompiler (.uselib cache)])
 
 # Output Files
 # ------------
@@ -1545,3 +2226,22 @@ AC_SUBST(AR_FLAGS, [cr])
 
 
 AC_OUTPUT
+
+cat <<EOF
+
+=========================================================================
+  ngspice opt/universal 3-Layer Build Configuration Summary
+=========================================================================
+  Host / Subsystems     : $host (KLU=$ng_have_klu OpenMP=$ng_have_omp XSPICE=$ng_have_xspice)
+  Layer 2 Platform      : $ng_platform ($ng_platform_macro, libhwloc=$ng_have_hwloc)
+  Layer 1 Core ARCH_*   :$ng_arch_list
+  Layer 1 Accelerators  : SME2=$ng_accel_sme2 Metal4=$ng_accel_metal4 CUDA=$ng_accel_cuda
+  Layer 3 NGSPICE_OPT_* :
+    general=$ng_opt_general  simd=$ng_opt_simd  exp_fast=$ng_opt_exp_fast  spectre=$ng_opt_spectre  nglib_cache=$ng_opt_nglib_cache
+    bsim4_lut=$ng_opt_bsim4_lut  bsim4_fp32=$ng_opt_bsim4_fp32  bsim4_mrlatent=$ng_opt_bsim4_mrlatent  bsim4_omp_gather=$ng_opt_bsim4_omp_gather
+    fast_devices=$ng_opt_fast_devices  ac_batch=$ng_opt_ac_batch  fast_tran=$ng_opt_fast_tran  sparse_flat=$ng_opt_sparse_flat
+    klu_par=$ng_opt_klu_par  klu_jit=$ng_opt_klu_jit  klu_dd=$ng_opt_klu_dd  klu_dense_tail=$ng_opt_klu_dense_tail  klu_gpu_offload=$ng_opt_klu_gpu_offload
+    pvt_vm=$ng_opt_pvt_vm  par_foreach=$ng_opt_par_foreach  parareal=$ng_opt_parareal  mna_compiler=$ng_opt_mna_compiler  msd_liberty=$ng_opt_msd_liberty
+    topology_affinity=$ng_opt_topology_affinity
+=========================================================================
+EOF

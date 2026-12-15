@@ -2,6 +2,9 @@
 
 noinst_LTLIBRARIES = libckt.la
 
+noinst_HEADERS = \
+		dctran_parareal.h
+
 libckt_la_SOURCES = \
 		acan.c		\
 		acaskq.c	\

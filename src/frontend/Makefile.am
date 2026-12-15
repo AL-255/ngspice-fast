@@ -4,6 +4,10 @@ SUBDIRS = plotting help parser wdisp numparam trannoise
 DIST_SUBDIRS = plotting help parser wdisp numparam trannoise
 EXTRA_DIST = testcommands.c parse-bison-y.h
 
+noinst_HEADERS = \
+    control_par_foreach.h \
+    nglib_cache.h
+
 BUILT_SOURCES = parse-bison.h
 
 noinst_LTLIBRARIES = libfte.la

@@ -11,6 +11,8 @@ noinst_HEADERS = \
     klu_version.h \
     klu_sptrsv.h \
     klu_sptrsv.c \
+    klu_dd.h \
+    klu_dd_methods.h \
     klu_jit_x64.h \
     klu_jit_arm64_emit.h
 
