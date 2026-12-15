@@ -8,14 +8,44 @@
  *   - Adaptive incremental KLU delta-stamping (zero matrix/RHS stamps on L1 hits!)
  *   - Fast convTest and 2-wide NEON trunc over compact BSIM4AppleCheck
  */
-#if NGSPICE_OPT_APPLE
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
 
 #include "ngspice/bsim4_apple_core.h"
+#include "ngspice/bsim4_ckt_compat.h"
+#include "ngspice/opt_omp.h"
+#if ARCH_HAS_6X128_PIPES
 #include "ngspice/bsim4_soa12_arm64.h"
+#endif
+#if NGSPICE_OPT_BSIM4_LUT
 #include "ngspice/bsim4_lut_arm64.h"
+#endif
+#if NGSPICE_OPT_BSIM4_FP32
 #include "ngspice/bsim4_arm64_fp32.h"
+#endif
 
 #define B4S_MAX_SG 8
+#ifndef B4S_MAX_W
+#define B4S_MAX_W 24
+#endif
+
+/* Hybrid multi-core-class runtime dispatch:
+ * On PLAT_N1X (ARCH_CORTEX_X925 && ARCH_CORTEX_A725), threads on Cortex-X925
+ * dispatch to the 6x128b BSIM4Soa24 kernel while threads on Cortex-A725
+ * dispatch to the low-footprint B4A_W=2 (+ SVE FEXPA) kernel (2ns vDSO check).
+ * On single-core-class builds this folds to a compile-time constant 0 or 1. */
+static inline int
+b4a_use_soa12_here(void)
+{
+#if ARCH_HAS_6X128_PIPES
+#  if ARCH_IS_MULTI_CORE_CLASS && ARCH_HAS_2X128_PIPES
+    return (ngspice_current_cpu_arch() != OPT_ARCH_CORTEX_A725);
+#  else
+    return 1;
+#  endif
+#else
+    return 0;
+#endif
+}
 
 #define B4A_PF_HIST_VALID 1u
 
@@ -94,13 +124,7 @@ int B4P(AvxNeedAosSync) = 0;
 static inline int
 B4P(isAvxEligibleTran)(CKTcircuit *ckt)
 {
-    static int disabled = -1;
-    if (disabled < 0) {
-        disabled = (getenv("NGSPICE_NO_NEON") != NULL ||
-                    getenv("NGSPICE_NO_SIMD") != NULL ||
-                    getenv("NGSPICE_NO_AVX512") != NULL) ? 1 : 0;
-    }
-    if (disabled)
+    if (b4_env_simd_disabled())
         return 0;
 
     long mode = ckt->CKTmode;
@@ -118,13 +142,7 @@ B4P(isAvxEligibleTran)(CKTcircuit *ckt)
 static inline int
 B4P(isAvxEligibleDcOp)(CKTcircuit *ckt)
 {
-    static int disabled = -1;
-    if (disabled < 0) {
-        disabled = (getenv("NGSPICE_NO_NEON") != NULL ||
-                    getenv("NGSPICE_NO_SIMD") != NULL ||
-                    getenv("NGSPICE_NO_AVX512") != NULL) ? 1 : 0;
-    }
-    if (disabled)
+    if (b4_env_simd_disabled())
         return 0;
 
     long mode = ckt->CKTmode;
@@ -182,6 +200,9 @@ static void B4P(latentUnfreezeAll)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix 
 static inline int
 B4P(mrLatentEnabled)(void)
 {
+#if !NGSPICE_OPT_BSIM4_MRLATENT
+    return 0;
+#else
     static int init = 0, en = 1;
     if (!init) {
         en = 1;
@@ -195,6 +216,7 @@ B4P(mrLatentEnabled)(void)
         init = 1;
     }
     return en;
+#endif
 }
 
 static inline double
@@ -212,14 +234,16 @@ B4P(mrLatentVtol)(const CKTcircuit *ckt, int is_digital)
     }
     if (has_ov) return ov;
     double vt = ckt->CKTvoltTol;
-    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
-    if (is_digital && ckt->CKTexpFast) {
+    const int exp_fast = B4_CKT_EXP_FAST(ckt);
+    const int adev_flag = B4_CKT_ADEV_FLAG(ckt);
+    const int is_msd_med = (exp_fast != 0 && adev_flag != 0 && ckt->CKTmaxEqNum >= 700);
+    if (is_digital && exp_fast) {
         if (ckt->CKTmaxEqNum >= 10000)
             return 1.0e-4;
         if (ckt->CKTreltol <= 3.0e-3 &&
             ((ckt->CKTmode & MODEUIC) || (ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10)) &&
             (ckt->CKTmaxEqNum >= 950 || is_msd_med ||
-             ((ckt->CKTmode & MODEUIC) && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))
+             ((ckt->CKTmode & MODEUIC) && adev_flag != 0 && ckt->CKTmaxEqNum >= 150)))
         {
             static int s_dv_init = 0;
             static double s_dv_cap = 1.65e-4;
@@ -237,7 +261,7 @@ B4P(mrLatentVtol)(const CKTcircuit *ckt, int is_digital)
         double vdig = (ckt->CKTmaxEqNum >= 1500 || is_msd_med) ? 2.5e-5 : 1.0e-5;
         return (vt < vdig && !(ckt->CKTmaxEqNum >= 1500 || is_msd_med)) ? vt : vdig;
     }
-    if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+    if (exp_fast != 0 && !(ckt->CKTmode & MODEUIC) &&
         ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3)
         return 4.5e-5;
     double vcap = (ckt->CKTmaxEqNum >= 10000) ? 1.0e-4 : 1.0e-5;
@@ -277,13 +301,15 @@ B4P(mrLatentStreakReq)(const CKTcircuit *ckt, int is_digital)
         init = 1;
     }
     if (has_ov) return req;
-    if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+    const int exp_fast = B4_CKT_EXP_FAST(ckt);
+    const int adev_flag = B4_CKT_ADEV_FLAG(ckt);
+    if (exp_fast != 0 && !(ckt->CKTmode & MODEUIC) &&
         ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3)
         return (ckt->CKTmaxEqNum >= 3000) ? 2 : 1;
-    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
-    if (is_digital && ckt->CKTexpFast && ckt->CKTreltol <= 3.0e-3 &&
+    const int is_msd_med = (exp_fast != 0 && adev_flag != 0 && ckt->CKTmaxEqNum >= 700);
+    if (is_digital && exp_fast && ckt->CKTreltol <= 3.0e-3 &&
         (ckt->CKTmaxEqNum >= 1100 || is_msd_med || ((ckt->CKTmode & MODEUIC) &&
-         (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))))
+         (ckt->CKTmaxEqNum >= 950 || (adev_flag != 0 && ckt->CKTmaxEqNum >= 150)))))
     {
         if (ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10 &&
             (ckt->CKTmaxEqNum >= 1150 || is_msd_med) && ckt->CKTmaxEqNum < 10000)
@@ -375,7 +401,9 @@ B4P(freeApplePack)(B4P(model) *head)
             memset(&B4P(g_direct_tbl), 0, sizeof(B4P(g_direct_tbl)));
         }
 #endif
+#if NGSPICE_OPT_BSIM4_LUT
         b4a_lut_free(pack->lutSet);
+#endif
         free(pack->f32Groups);
         free(pack->f32Jcts);
         free(pack->groups);
@@ -789,8 +817,14 @@ B4P(ppFeatureMask)(const BSIM4ApplePParam *pp)
 static void
 B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
 {
-    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
-    const int want_f32 = (ckt->CKTexpFast != 0 && (ckt->CKTmaxEqNum >= 1150 || is_msd_med));
+    const int exp_fast = B4_CKT_EXP_FAST(ckt);
+    const int adev_flag = B4_CKT_ADEV_FLAG(ckt);
+    const int is_msd_med = (exp_fast != 0 && adev_flag != 0 && ckt->CKTmaxEqNum >= 700);
+#if NGSPICE_OPT_BSIM4_FP32
+    const int want_f32 = (exp_fast != 0 && (ckt->CKTmaxEqNum >= 1150 || is_msd_med));
+#else
+    const int want_f32 = 0;
+#endif
     double *ax = NULL;
     unsigned int nz = 0;
 #ifdef KLU
@@ -866,7 +900,8 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
     int nDigGeoms = 0;
     int nDigInsts = 0;
     double lut_vdd = 0.0;
-    if (ckt->CKTexpFast != 0 && nElig > 32) {
+#if NGSPICE_OPT_BSIM4_LUT
+    if (exp_fast != 0 && nElig > 32) {
         instGeomId = (int16_t *)malloc((size_t)count * sizeof(int16_t));
         instIsDig  = (uint8_t *)calloc((size_t)count, sizeof(uint8_t));
         instSymLut = (uint8_t *)calloc((size_t)count, sizeof(uint8_t));
@@ -875,31 +910,31 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                 instGeomId[idx] = -1;
         }
     }
-    if (ckt->CKTexpFast != 0 && instGeomId && nElig > 32) {
+    if (exp_fast != 0 && instGeomId && nElig > 32) {
         uint8_t *rail_kind = NULL;
         int is_single_supply = 0;
         lut_vdd = b4a_lut_discover_rails(ckt, &rail_kind, &is_single_supply);
         if (rail_kind && lut_vdd >= 1.2) {
             const int nmax_eq = ckt->CKTmaxEqNum;
-#if NGSPICE_OPT_GENERAL
-            if (is_single_supply && g_exp_rail_ckt == (const void *)ckt && g_exp_rail_flags != NULL) {
-                unsigned char *rfl = g_exp_rail_flags;
-                int max_u = g_exp_rail_len - 1;
-                for (int ei = 0; ei < nElig; ei++) {
-                    B4P(instance) *h = InstArray[eligIdx[ei]];
-                    B4P(model) *m = B4P(modPtr)(h);
-                    int bn = h->B4P(bNodePrime);
-                    int want_rk = (m->B4P(type) > 0) ? 1 : 2;
-                    if (bn < 0 || bn > nmax_eq || rail_kind[bn] != want_rk)
-                        continue;
-                    unsigned char bit_r = (want_rk == 1) ? 1u : 2u;
-                    int dn = h->B4P(dNodePrime);
-                    int sn = h->B4P(sNodePrime);
-                    if (dn > 0 && dn <= max_u) rfl[dn] |= bit_r;
-                    if (sn > 0 && sn <= max_u) rfl[sn] |= bit_r;
+            {
+                unsigned char *rfl = B4_RAIL_FLAGS(ckt);
+                if (is_single_supply && rfl != NULL) {
+                    int max_u = B4_RAIL_LEN(ckt) - 1;
+                    for (int ei = 0; ei < nElig; ei++) {
+                        B4P(instance) *h = InstArray[eligIdx[ei]];
+                        B4P(model) *m = B4P(modPtr)(h);
+                        int bn = h->B4P(bNodePrime);
+                        int want_rk = (m->B4P(type) > 0) ? 1 : 2;
+                        if (bn < 0 || bn > nmax_eq || rail_kind[bn] != want_rk)
+                            continue;
+                        unsigned char bit_r = (want_rk == 1) ? 1u : 2u;
+                        int dn = h->B4P(dNodePrime);
+                        int sn = h->B4P(sNodePrime);
+                        if (dn > 0 && dn <= max_u) rfl[dn] |= bit_r;
+                        if (sn > 0 && sn <= max_u) rfl[sn] |= bit_r;
+                    }
                 }
             }
-#endif
             uint8_t *node_mos_types = (uint8_t *)calloc((size_t)(nmax_eq + 1), sizeof(uint8_t));
             uint8_t *inst_dig_cand  = (uint8_t *)calloc((size_t)count, sizeof(uint8_t));
             /* Pass 1: mark diode-connected current-mirror bias gates (rail_kind = 3) */
@@ -953,10 +988,10 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                     if (e_pl && *e_pl)
                         pex_lut_min_n = atoi(e_pl);
                 }
-                const int is_sc_lut_skip = (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+                const int is_sc_lut_skip = (exp_fast != 0 && !(ckt->CKTmode & MODEUIC) &&
                                             ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 &&
                                             ckt->CKTreltol <= 3.0e-3);
-                const int allow_pex_lut = (ckt->CKTexpFast != 0 && !is_sc_lut_skip &&
+                const int allow_pex_lut = (exp_fast != 0 && !is_sc_lut_skip &&
                                            (ckt->CKTmaxEqNum >= pex_lut_min_n || is_msd_med));
                 int hmask = hcap - 1;
                 int hused = 0;
@@ -1012,7 +1047,7 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                         continue;
                     if (!has_cmos_comp && has_nonzero_ad_as)
                         continue;
-                    if (ckt->CKTexpFast != 0 && !is_pex_db_lut)
+                    if (exp_fast != 0 && !is_pex_db_lut)
                         inst_dig_cand[idx] = (uint8_t)((!has_nonzero_ad_as && sym_jct) ? 2 : 1);
                     if (instSymLut && sym_jct)
                         instSymLut[idx] = 1;
@@ -1092,16 +1127,15 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
         }
         free(rail_kind);
     }
+#endif /* NGSPICE_OPT_BSIM4_LUT */
 
-#if NGSPICE_OPT_GENERAL
-    if (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
+    if (exp_fast != 0 && (ckt->CKTmode & MODEUIC) &&
         ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
-         (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)))
+         (adev_flag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)))
     {
-        if (g_exp_rail_ckt == (const void *)ckt && g_exp_rail_flags &&
-            g_exp_rail_len > ckt->CKTmaxEqNum)
+        unsigned char *rfl = B4_RAIL_FLAGS(ckt);
+        if (rfl && B4_RAIL_LEN(ckt) > ckt->CKTmaxEqNum)
         {
-            unsigned char *rfl = g_exp_rail_flags;
             int nmax_r = ckt->CKTmaxEqNum;
             for (int idx = 0; idx < count; idx++) {
                 B4P(instance) *h = InstArray[idx];
@@ -1119,15 +1153,14 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
             }
         }
     }
-#endif
 
     const int uic_tt_no_dig = ((ckt->CKTmode & MODEUIC) &&
                                ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
-                                (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 &&
+                                (exp_fast != 0 && adev_flag != 0 &&
                                  ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)));
     const int tiny_ckt = (ckt->CKTmaxEqNum < 500);
-    const int do_dig_sort = (!tiny_ckt && ckt->CKTexpFast != 0);
-    const int do_topo_sort = ((!tiny_ckt && ckt->CKTexpFast != 0 &&
+    const int do_dig_sort = (!tiny_ckt && exp_fast != 0);
+    const int do_topo_sort = ((!tiny_ckt && exp_fast != 0 &&
                                !(ckt->CKTmode & MODEUIC) && ckt->CKTmaxStep >= 5.0e-9 &&
                                ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3) ||
                               getenv("NGSPICE_TOPO_SORT") != NULL);
@@ -1249,7 +1282,11 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
     size_t ax_bytes = (size_t)nz * sizeof(double);
 
     int gi = -1;
-    const int allow_lut_flag = (ckt->CKTexpFast != 0 && getenv("NGSPICE_NO_BSIM4_LUT") == NULL);
+#if NGSPICE_OPT_BSIM4_LUT
+    const int allow_lut_flag = (exp_fast != 0 && !b4_env_lut_disabled());
+#else
+    const int allow_lut_flag = 0;
+#endif
     for (int i = 0; i < nElig; i++) {
         int orig_idx = keys[i].orig_idx;
         B4P(instance) *h = InstArray[orig_idx];
@@ -1266,7 +1303,7 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
             pack->groups[gi].count  = 0;
             pack->groups[gi].lut_geom_id = -1;
             pack->groups[gi].super_gid   = -1;
-            pack->groups[gi].is_digital = (ckt->CKTexpFast != 0 && nDigInsts > 0) ? 1 : 0;
+            pack->groups[gi].is_digital = (exp_fast != 0 && nDigInsts > 0) ? 1 : 0;
             pack->groups[gi].has_f32 = 0;
             pack->groups[gi].has_lut = 0;
             B4P(fillApplePParam)(&pack->groups[gi].pp, h, m, ckt);
@@ -1383,7 +1420,7 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
         jc->flags = jf;
 
         /* Assign per-instance digital / LUT metadata */
-        uint8_t is_d = (ckt->CKTexpFast != 0 && instIsDig != NULL && instIsDig[orig_idx] != 0 &&
+        uint8_t is_d = (exp_fast != 0 && instIsDig != NULL && instIsDig[orig_idx] != 0 &&
                         !(uic_tt_no_dig && pack->groups[gi].pp.has_trap_tunnel)) ? 1u : 0u;
         sp->is_digital = is_d;
         if (!is_d)
@@ -1408,6 +1445,7 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
 
     /* Build lazy-populated 2D Bicubic Hermite Digital LUT + 4-wide NEON FP32 pack */
     if (nElig > 0) {
+#if NGSPICE_OPT_BSIM4_LUT
         if (allow_lut_flag && nDigGeoms > 0 && lut_vdd >= 1.2) {
             BSIM4ApplePParam *protoPPs  = (BSIM4ApplePParam *)calloc((size_t)nDigGeoms, sizeof(BSIM4ApplePParam));
             BSIM4AppleJct    *protoJcts = (BSIM4AppleJct *)calloc((size_t)nDigGeoms, sizeof(BSIM4AppleJct));
@@ -1499,9 +1537,15 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
             free(protoJcts);
             free(proto_done);
         }
+#else
+        (void)allow_lut_flag;
+        (void)nDigGeoms;
+        (void)lut_vdd;
+#endif /* NGSPICE_OPT_BSIM4_LUT */
 
         /* Pack 4-wide NEON FP32 parameter tables when exp_fast wants FP32 Chord eval */
-        if (want_f32 && getenv("NGSPICE_NO_FP32_BSIM4") == NULL) {
+#if NGSPICE_OPT_BSIM4_FP32
+        if (want_f32 && !b4_env_fp32_disabled()) {
             BSIM4Arm64PParamF32 *f32g = NULL;
             BSIM4Arm64JctF32    *f32j = NULL;
             if (posix_memalign((void **)&f32g, 64, (size_t)nGroups * sizeof(BSIM4Arm64PParamF32)) == 0 &&
@@ -1522,6 +1566,9 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                 free(f32j);
             }
         }
+#else
+        (void)want_f32;
+#endif /* NGSPICE_OPT_BSIM4_FP32 */
     }
 
     free(instSymLut);
@@ -1593,7 +1640,7 @@ B4P(avxBypassTol)(const CKTcircuit *ckt)
     }
     if (mode == 1) return -1.0;
     if (mode == 2) return override_tol;
-    if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+    if (B4_CKT_EXP_FAST(ckt) != 0 && !(ckt->CKTmode & MODEUIC) &&
         ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3)
         return 9.0e-5;
     double vt = ckt->CKTvoltTol;
@@ -1636,8 +1683,19 @@ B4P(instCacheMatch)(
     int is_rail  = is_ohmic || (l2->a_vgs <= 0.05);
     double eff_vtol = vtol;
     if (dig_fast) {
-        eff_vtol = (exp_fast >= 2) ? (is_rail ? 1.60e-4 : 3.5e-5)
-                                   : (is_rail ? 8.0e-5  : 2.5e-5);
+        static int s_ed_init = 0;
+        static double s_ed_act = -1.0, s_ed_rail = -1.0;
+        if (!s_ed_init) {
+            const char *ea = getenv("NGSPICE_EXP_DIG_BYPASS_TOL");
+            const char *er = getenv("NGSPICE_EXP_DIG_RAIL_TOL");
+            if (ea && ea[0]) s_ed_act = atof(ea);
+            if (er && er[0]) s_ed_rail = atof(er);
+            s_ed_init = 1;
+        }
+        double def_rail = (exp_fast >= 2) ? 1.60e-4 : 8.0e-5;
+        double def_act  = (exp_fast >= 2) ? 3.5e-5  : 2.5e-5;
+        eff_vtol = is_rail ? ((s_ed_rail > 0.0) ? s_ed_rail : def_rail)
+                           : ((s_ed_act  > 0.0) ? s_ed_act  : def_act);
     }
     if (dv > eff_vtol)
         return 0;
@@ -2716,7 +2774,7 @@ static void
 B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
 {
     int lat_en = B4P(mrLatentEnabled)();
-    int cf_active = ckt->CKTmrSubActive;
+    int cf_active = B4_CKT_MR_SUB_ACTIVE(ckt);
     BSIM4ApplePack *pack = (BSIM4ApplePack *)head->B4P(AvxBlocks);
     BSIM4AppleLatentState *lat_cur = (BSIM4AppleLatentState *)head->B4P(AvxLatent);
 
@@ -2806,15 +2864,18 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
             int uniq[4];
             int woke_any = 0;
 
-            int sub_only = (cf_active && ckt->CKTmrFastNodes && ckt->CKTmrSubNFast > 0);
-            int n_loop = sub_only ? ckt->CKTmrSubNFast : (N - 1);
+            const int *mr_fn = B4_CKT_MR_FAST_NODES(ckt);
+            int mr_nfast = B4_CKT_MR_SUB_NFAST(ckt);
+            int sub_only = (cf_active && mr_fn && mr_nfast > 0);
+            int n_loop = sub_only ? mr_nfast : (N - 1);
+            const int exp_fast_l = B4_CKT_EXP_FAST(ckt);
             for (int li = 0; li < n_loop; li++) {
-                int node = sub_only ? ckt->CKTmrFastNodes[li] : (li + 1);
+                int node = sub_only ? mr_fn[li] : (li + 1);
                 if (node <= 0 || node >= N || fcnt[node] == 0) continue;
                 double vnow = rhsOld[node];
                 double dv_n = fabs(vnow - vsnap[node]);
                 if (dv_n <= half_wake_min) continue;
-                double node_vt = (ckt->CKTexpFast && !lat->isAnalogNode[node]) ? vtol_dig : vtol_ana;
+                double node_vt = (exp_fast_l && !lat->isAnalogNode[node]) ? vtol_dig : vtol_ana;
                 if (node_vt >= 0.0 && dv_n <= 0.5 * node_vt) continue;
                 int woke_node = 0;
                 int p0 = niptr[node], p1 = niptr[node + 1];
@@ -2867,10 +2928,13 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
 
         /* 2. Freeze pass: only on full-circuit steps (not during compound-fast micro-bursts) */
         if (!cf_active && acc > lat->lastAccepted && acc >= 3 && is_pred) {
+            double *ta_s0 = B4_CKT_TA_SOL(ckt, 0);
+            double *ta_s1 = B4_CKT_TA_SOL(ckt, 1);
+            const int ta_act = B4_CKT_TA_PRED_ACTIVE(ckt);
             const double * restrict v_acc =
-                (ckt->CKTtaPredActive && ckt->CKTtaSol[0]) ? ckt->CKTtaSol[0] : rhsOld;
+                (ta_act && ta_s0) ? ta_s0 : rhsOld;
             const double * restrict v_prev =
-                (ckt->CKTtaPredActive && ckt->CKTtaSol[0] && ckt->CKTtaSol[1]) ? ckt->CKTtaSol[1] : NULL;
+                (ta_act && ta_s0 && ta_s1) ? ta_s1 : NULL;
             int prev_acc = lat->lastAccepted;
             int delta_acc = (prev_acc >= 0) ? (acc - prev_acc) : 1;
             if (delta_acc < 1) delta_acc = 1;
@@ -2889,18 +2953,20 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
             double reltol = ckt->CKTreltol;
             double abstol = ckt->CKTabstol;
             double icap_floor_ana = B4P(mrLatentItol)(ckt);
-            const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
-            const int is_uic_ms  = (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
+            const int exp_fast_f = B4_CKT_EXP_FAST(ckt);
+            const int adev_flag_f = B4_CKT_ADEV_FLAG(ckt);
+            const int is_msd_med = (exp_fast_f != 0 && adev_flag_f != 0 && ckt->CKTmaxEqNum >= 700);
+            const int is_uic_ms  = (exp_fast_f != 0 && (ckt->CKTmode & MODEUIC) &&
                                     ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
-                                     (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)));
-            const int is_sub500p_ms = (ckt->CKTexpFast != 0 &&
+                                     (adev_flag_f != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)));
+            const int is_sub500p_ms = (exp_fast_f != 0 &&
                                        ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10 &&
                                        (ckt->CKTmaxEqNum >= 1150 || is_msd_med) && ckt->CKTmaxEqNum < 10000);
             double dig_mult = (ckt->CKTmaxEqNum >= 1500 || is_msd_med) ? 15.0 : 5.0;
-            double icap_floor_dig = ckt->CKTexpFast ? MAX(icap_floor_ana, dig_mult * abstol) : icap_floor_ana;
-            if (ckt->CKTexpFast && ckt->CKTreltol <= 3.0e-3 &&
+            double icap_floor_dig = exp_fast_f ? MAX(icap_floor_ana, dig_mult * abstol) : icap_floor_ana;
+            if (exp_fast_f && ckt->CKTreltol <= 3.0e-3 &&
                 (ckt->CKTmaxEqNum >= 1100 || is_msd_med || ((ckt->CKTmode & MODEUIC) &&
-                 (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))) &&
+                 (ckt->CKTmaxEqNum >= 950 || (adev_flag_f != 0 && ckt->CKTmaxEqNum >= 150)))) &&
                 ckt->CKTmaxEqNum < 10000)
             {
                 static int s_dit_init = 0;
@@ -2924,7 +2990,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 BSIM4AppleCheck *c = &checks[idx];
                 BSIM4AppleStamp *sp = &stamps_mut[idx];
                 BSIM4AppleL2    *l2 = &l2s[idx];
-                int is_dig = (ckt->CKTexpFast != 0) ? (int)sp->is_digital : 0;
+                int is_dig = (exp_fast_f != 0) ? (int)sp->is_digital : 0;
                 double inst_vtol = is_dig ? vtol_dig : vtol_ana;
                 int inst_streak_req = is_dig ? streak_req_dig : streak_req_ana;
                 double icap_floor = is_dig ? icap_floor_dig : icap_floor_ana;
@@ -2942,7 +3008,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 const int can_reanchor = (is_dig &&
                                           (ckt->CKTmaxEqNum >= 6000 || is_sub500p_ms ||
                                            ((ckt->CKTmode & MODEUIC) &&
-                                            (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))));
+                                            (ckt->CKTmaxEqNum >= 950 || (adev_flag_f != 0 && ckt->CKTmaxEqNum >= 150)))));
                 const int lat_ef = (is_dig && (is_sub500p_ms || is_uic_ms)) ? 2 : 0;
                 if (!B4P(instCacheMatch)(c, sp, l2, vds_r, vgs_r, vbs_r,
                                          inst_vtol, reltol, abstol, ag0, lat_ef, &ez_s, &ez_b)) {
@@ -2972,7 +3038,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 {
                     icap_ok = 0;
                 }
-                if (icap_ok && ckt->CKTexpFast) {
+                if (icap_ok && exp_fast_f) {
                     double cqb, cqg, cqd;
                     if (is_gear3) {
                         cqb = ag0 * pqb + ag1 * s1[st + 11] + ag2 * s2[st + 11] + ag3 * s3[st + 11];
@@ -3013,8 +3079,8 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 const double slew_fac = (lat_ef == 2) ? 0.30 : 0.20;
                 for (int k = 0; k < nu; k++) {
                     int u = uniq[k];
-                    double vtol_u = (ckt->CKTexpFast && !lat->isAnalogNode[u]) ? vtol_dig : vtol_ana;
-                    if (!ckt->CKTexpFast) vtol_u = inst_vtol;
+                    double vtol_u = (exp_fast_f && !lat->isAnalogNode[u]) ? vtol_dig : vtol_ana;
+                    if (!exp_fast_f) vtol_u = inst_vtol;
                     double vu = v_acc[u];
                     if (check_slew) {
                         if (v_prev != NULL && fabs(vu - v_prev[u]) > slew_fac * vtol_u) {
@@ -3122,13 +3188,13 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
     }
 
 build_cf_list:
-    if (cf_active && ckt->CKTmrFastNodes && ckt->CKTmrSubNFast > 0 &&
-        lat->cfEpoch != ckt->CKTmrSubEpoch)
+    if (cf_active && B4_CKT_MR_FAST_NODES(ckt) && B4_CKT_MR_SUB_NFAST(ckt) > 0 &&
+        lat->cfEpoch != B4_CKT_MR_SUB_EPOCH(ckt))
     {
         memset(lat->cfIsFastInst, 0, (size_t)nElig);
         memset(lat->cfGrpCnt, 0, (size_t)nGroups * sizeof(int));
-        const int * restrict fn = ckt->CKTmrFastNodes;
-        int nF = ckt->CKTmrSubNFast;
+        const int * restrict fn = B4_CKT_MR_FAST_NODES(ckt);
+        int nF = B4_CKT_MR_SUB_NFAST(ckt);
         const int * restrict niptr = lat->nodeInstPtr;
         const int * restrict niidx = lat->nodeInstIdx;
         int * restrict tmp = pack->eval_q;
@@ -3169,7 +3235,7 @@ build_cf_list:
             lat->cfFastList[lat->cfGrpStart[gi] + lat->cfGrpCnt[gi]++] = idx;
         }
         lat->cfNFast = n_fast_inst;
-        lat->cfEpoch = ckt->CKTmrSubEpoch;
+        lat->cfEpoch = B4_CKT_MR_SUB_EPOCH(ckt);
         if (n_fast_inst < nElig - lat->nFrozen)
             lat->cfNeedsSync = 1;
     }
@@ -3252,6 +3318,7 @@ B4P(flushSgPoolBucket)(
         bvbs[nact]   = bvbs[nact - 1];
     }
 
+#if ARCH_HAS_6X128_PIPES
     if (nact == 1) {
         bsim4_apple_eval_batch(
             pp_arr[0], jpts, cpts, spts, l2pts, 1,
@@ -3266,6 +3333,16 @@ B4P(flushSgPoolBucket)(
             ckt->CKTgmin, ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
             ckt->CKTstate0, ckt->CKTstate1, ckt->CKTstate2, ckt->CKTstate3, 0);
     }
+#else
+    for (int l = 0; l < nact; l++) {
+        bsim4_apple_eval_batch(
+            pp_arr[l], &jpts[l], &cpts[l], &spts[l], &l2pts[l], 1,
+            &bvds[l], &bvgs[l], &bvbs[l],
+            ckt->CKTgmin, ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+            ckt->CKTstate0, ckt->CKTstate1, ckt->CKTstate2, ckt->CKTstate3,
+            NULL, 0, 0);
+    }
+#endif
 
     for (int l = 0; l < nact; l++) {
         spts[l]->f32_used = 0;
@@ -3287,6 +3364,7 @@ B4P(flushSgPoolBucket)(
     }
 }
 
+#if NGSPICE_OPT_BSIM4_LUT
 /* Wave B4: Flush up to 12 LUT full-load candidates via 6x128b b4a_lut_eval_batch_full;
  * any out-of-range LUT misses are appended to eval_q[] for FP64 analytical evaluation. */
 __attribute__((noinline))
@@ -3342,12 +3420,14 @@ B4P(flushLutBatchFull)(
         }
     }
 
-    if (n_lut == 1) {
-        hit_mask[0] = (uint8_t)b4a_lut_eval_one_full(
-            lut, gids[0], rflags[0], cpts[0], spts[0], l2pts[0],
-            lut_vds[0], lut_vgs[0], lut_vbs[0], ckt->CKTgmin,
-            ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
-            ckt->CKTstate0, ckt->CKTstate1, ckt->CKTstate2, ckt->CKTstate3);
+    if (n_lut == 1 || !b4a_use_soa12_here()) {
+        for (int l = 0; l < n_lut; l++) {
+            hit_mask[l] = (uint8_t)b4a_lut_eval_one_full(
+                lut, gids[l], rflags[l], cpts[l], spts[l], l2pts[l],
+                lut_vds[l], lut_vgs[l], lut_vbs[l], ckt->CKTgmin,
+                ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+                ckt->CKTstate0, ckt->CKTstate1, ckt->CKTstate2, ckt->CKTstate3);
+        }
     } else {
         b4a_lut_eval_batch_full(
             lut, gids, rflags, cpts, spts, l2pts, n_lut,
@@ -3386,6 +3466,7 @@ B4P(flushLutBatchFull)(
     }
     *n_eval_io = ne;
 }
+#endif /* NGSPICE_OPT_BSIM4_LUT */
 
 /*
  * Evaluate one BSIM4AppleGroup (all instances when idx_list == NULL, or a subset idx_list[0..idx_count-1]):
@@ -3425,8 +3506,12 @@ B4P(evalAppleGroupList)(
     BSIM4AppleStamp * restrict stamps = pack->stamps;
     BSIM4AppleL2    * restrict l2s    = pack->l2s;
     const BSIM4AppleJct * restrict jcts = pack->jcts;
-    BSIM4Arm64LutSet *lut = (!dc_only && ckt->CKTexpFast && grp->has_lut)
+    const int exp_fast = B4_CKT_EXP_FAST(ckt);
+    const int adev_flag = B4_CKT_ADEV_FLAG(ckt);
+#if NGSPICE_OPT_BSIM4_LUT
+    BSIM4Arm64LutSet *lut = (!dc_only && exp_fast && grp->has_lut)
                           ? (BSIM4Arm64LutSet *)pack->lutSet : NULL;
+#endif
 
     const double * restrict rhsOld = ckt->CKTrhsOld;
     double * restrict s0 = ckt->CKTstate0;
@@ -3453,11 +3538,11 @@ B4P(evalAppleGroupList)(
     const int do_l2 = (!dc_only && !need_aos && vtol >= 0.0 && l2_gmin_ok);
     const int acc   = ckt->CKTstat->STATaccepted;
     const int is_delta = (stamp_mode == 5);
-    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
-    const int is_uic_ms  = (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
+    const int is_msd_med = (exp_fast != 0 && adev_flag != 0 && ckt->CKTmaxEqNum >= 700);
+    const int is_uic_ms  = (exp_fast != 0 && (ckt->CKTmode & MODEUIC) &&
                             ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
-                             (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)));
-    const int exp_fast_mode = ckt->CKTexpFast
+                             (adev_flag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)));
+    const int exp_fast_mode = exp_fast
                             ? (((ckt->CKTmaxEqNum >= 1150 || is_msd_med || is_uic_ms) && pack->nElig < 8192) ? 2 : 1)
                             : 0;
 
@@ -3465,9 +3550,11 @@ B4P(evalAppleGroupList)(
     int n_iter = idx_list ? idx_count : grp->count;
     int n_eval = 0;
     int noncon_add = 0;
+#if NGSPICE_OPT_BSIM4_LUT
     int lut_idx[12];
     double lut_vds[12], lut_vgs[12], lut_vbs[12];
     int n_lut = 0;
+#endif
 
     for (int ii = 0; ii < n_iter; ii++) {
         int i = idx_list ? idx_list[ii] : (start + ii);
@@ -3532,15 +3619,13 @@ B4P(evalAppleGroupList)(
             s0[st + 2] = s0_vgs = s1_vgs;
             s0[st + 1] = s0_vbs = s1_vbs;
             s0[st + 0] = s0_vbd = s1_vbd;
-#if NGSPICE_OPT_GENERAL
-            if (ckt->CKTtaPredActive) {
+            if (B4_CKT_TA_PRED_ACTIVE(ckt)) {
                 double vs = rhsOld[c->sNodePrime];
                 double t  = c->type;
                 vds = (rhsOld[c->dNodePrime] - vs) * t;
                 vgs = (rhsOld[c->gNodePrime] - vs) * t;
                 vbs = (rhsOld[c->bNodePrime] - vs) * t;
             } else
-#endif
             {
                 vds = one_p_xf * s1_vds - xfact * s2[st + 3];
                 vgs = one_p_xf * s1_vgs - xfact * s2[st + 2];
@@ -3601,6 +3686,7 @@ B4P(evalAppleGroupList)(
             }
         }
 
+#if NGSPICE_OPT_BSIM4_LUT
         /* 2D Bicubic Hermite Digital LUT fast path (batched 6x128b over chunks of 12) */
         if (lut && !need_aos && sp->lut_geom_id >= 0 && (sp->lut_rail_flags & 3u)) {
             lut_idx[n_lut] = i;
@@ -3615,6 +3701,7 @@ B4P(evalAppleGroupList)(
             }
             continue;
         }
+#endif
 
         /* Active miss: compact into dense 6x128b SoA batch for this pParam group */
         eval_q[n_eval]   = i;
@@ -3624,12 +3711,14 @@ B4P(evalAppleGroupList)(
         n_eval++;
     }
 
+#if NGSPICE_OPT_BSIM4_LUT
     if (n_lut > 0) {
         B4P(flushLutBatchFull)(lut, lut_idx, lut_vds, lut_vgs, lut_vbs, n_lut,
                                pack, InstArray, ckt, my_ax, my_rhs, stamp_mode, cancel_risk_out,
                                eval_q, eval_vds, eval_vgs, eval_vbs, &n_eval);
         n_lut = 0;
     }
+#endif
 
     if (noncon_add) {
 #ifdef USE_OMP
@@ -3644,10 +3733,13 @@ B4P(evalAppleGroupList)(
     }
 
     /* Flush compacted active misses:
-     *   - Fast path (!need_aos): Wave B2 fissioned 6x128b SoA tiles (B <= 24, 0 Q-spills),
-     *     plus Wave B3 fmask super-group tail pooling for small tails (1..5 misses)!
-     *   - AoS sync or tiny 1-lane tail without SG pool: B4A_W=2 kernel (with SVE FEXPA). */
-    if (!need_aos && n_eval > 0) {
+     *   - Fast path (ARCH_HAS_6X128_PIPES && b4a_use_soa12_here() && !need_aos):
+     *     Wave B2 fissioned 6x128b SoA tiles (B <= 24, 0 Q-spills) + Wave B3 SG pooling!
+     *   - Cortex-A725 / Apple M1-M6 / Grace / generic NEON / AoS sync:
+     *     bsim4_apple_eval_batch at B4A_W (4-wide on 4x128b, 2-wide on 2x128b + SVE FEXPA). */
+#if ARCH_HAS_6X128_PIPES
+    const int use_soa12 = (!need_aos && b4a_use_soa12_here());
+    if (use_soa12 && n_eval > 0) {
         int q = 0;
         while (q < n_eval) {
             int rem = n_eval - q;
@@ -3743,7 +3835,11 @@ B4P(evalAppleGroupList)(
             }
             q += nact;
         }
-    } else if (n_eval > 0) {
+    } else
+#else
+    (void)sg_pool;
+#endif /* ARCH_HAS_6X128_PIPES */
+    if (n_eval > 0) {
         BSIM4AppleOut out;
         for (int q = 0; q < n_eval; q += B4A_W) {
             int nact = n_eval - q;
@@ -3777,7 +3873,7 @@ B4P(evalAppleGroupList)(
                 pp, jpts, cpts, spts, l2pts, nact,
                 bvds, bvgs, bvbs,
                 cur_gmin, ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
-                s0, s1, s2, s3, &out, 1, dc_only);
+                s0, s1, s2, s3, need_aos ? &out : NULL, need_aos, dc_only);
 
             for (int l = 0; l < nact; l++) {
                 spts[l]->f32_used = 0;
@@ -3787,13 +3883,17 @@ B4P(evalAppleGroupList)(
                     cpts[l]->phys_valid = 0;
                     cpts[l]->stamp_valid = 0;
                     spts[l]->pad_flags &= (uint8_t)~B4A_PF_HIST_VALID;
-                    B4P(scatterAosOne)(InstArray[cpts[l]->instIdx], &out, l);
+                    if (need_aos)
+                        B4P(scatterAosOne)(InstArray[cpts[l]->instIdx], &out, l);
+                    else
+                        InstArray[cpts[l]->instIdx]->B4P(von) = spts[l]->von;
                 } else {
                     cpts[l]->last_active_step = acc;
                     cpts[l]->phys_valid = 1;
-                    cpts[l]->stamp_valid = 0;
+                    cpts[l]->stamp_valid = need_aos ? 0 : 1;
                     spts[l]->pad_flags |= B4A_PF_HIST_VALID;
-                    B4P(scatterAosOne)(InstArray[cpts[l]->instIdx], &out, l);
+                    if (need_aos)
+                        B4P(scatterAosOne)(InstArray[cpts[l]->instIdx], &out, l);
                 }
                 if (is_delta) {
                     if (!had_valid[l] || B4P(stampCancelRiskArr)(old_st[l]) || B4P(stampCancelRiskArr)(spts[l]->st)) {
@@ -3853,27 +3953,17 @@ B4P(runApplePackEx)(
 
 #ifdef USE_OMP
     if (omp_in_parallel()) {
-#if defined(__aarch64__) && defined(__linux__)
-        {
-            extern void ngspice_arm64_heal_thread_affinity(void) __attribute__((weak));
-            if (ngspice_arm64_heal_thread_affinity)
-                ngspice_arm64_heal_thread_affinity();
-        }
-#endif
+        ngspice_heal_thread_affinity();
         /* Groups are capped at B4A_MAX_GROUP_CHUNK (512), so scratch buffers live
          * on the stack (zero malloc/free per iter, L1-resident) and guided chunking
-         * naturally load-balances heterogeneous N1X X925+A725 cores with low overhead. */
+         * naturally load-balances heterogeneous big.LITTLE cores with low overhead. */
         int tq[B4A_MAX_GROUP_CHUNK + 4];
         double tvd[B4A_MAX_GROUP_CHUNK + 4];
         double tvg[B4A_MAX_GROUP_CHUNK + 4];
         double tvb[B4A_MAX_GROUP_CHUNK + 4];
         const BSIM4AppleLatentState *lat_p = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
         int use_lat_p = (stamp_mode == 1 && !dc_only && lat_p && lat_p->nFrozen > 0);
-#if defined(__aarch64__) && defined(__linux__)
         #pragma omp for schedule(guided, 1) nowait
-#else
-        #pragma omp for schedule(guided, 2) nowait
-#endif
         for (int gi = 0; gi < nGroups; gi++) {
             if (use_lat_p) {
                 int gcnt = lat_p->grpActiveCnt[gi];
@@ -3905,7 +3995,7 @@ B4P(runApplePackEx)(
     }
 #endif
 
-    const int use_sg_pool = (!dc_only && !(B4P(AvxNeedAosSync) || force_aos) && pack->nSuperGroups > 0 && nGroups > 1);
+    const int use_sg_pool = (b4a_use_soa12_here() && !dc_only && !(B4P(AvxNeedAosSync) || force_aos) && pack->nSuperGroups > 0 && nGroups > 1);
     B4P(SgTailPool) sg_pool_buf;
     B4P(SgTailPool) *sg_pool = NULL;
     if (use_sg_pool) {
@@ -3914,7 +4004,7 @@ B4P(runApplePackEx)(
     }
 
     const BSIM4AppleLatentState *lat = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
-    if ((stamp_mode == 1 || stamp_mode == 5) && !dc_only && ckt->CKTmrSubActive && lat && lat->cfEpoch == ckt->CKTmrSubEpoch) {
+    if ((stamp_mode == 1 || stamp_mode == 5) && !dc_only && B4_CKT_MR_SUB_ACTIVE(ckt) && lat && lat->cfEpoch == B4_CKT_MR_SUB_EPOCH(ckt)) {
         for (int gi = 0; gi < nGroups; gi++) {
             int gcnt = lat->cfGrpCnt[gi];
             if (gcnt <= 0) continue;
@@ -4043,6 +4133,7 @@ B4P(restampAvxStep0)(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *
     }
 }
 
+#if NGSPICE_OPT_BSIM4_LUT
 /* Wave B4: Flush up to 12 LUT RHS-only candidates via 6x128b b4a_lut_eval_batch_rhs_only */
 __attribute__((noinline))
 static void
@@ -4091,13 +4182,15 @@ B4P(flushLutBatchRhsOnly)(
         rflags[l] = spts[l]->lut_rail_flags;
     }
 
-    if (n_lut == 1) {
-        hit_mask[0] = (uint8_t)b4a_lut_eval_one_rhs_only(
-            lut, gids[0], rflags[0], cpts[0], spts[0], l2pts[0],
-            lut_vds[0], lut_vgs[0], lut_vbs[0], ckt->CKTgmin,
-            ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, (int)lut_same[0],
-            ckt->CKTstate0, ckt->CKTstate1, ckt->CKTstate2, ckt->CKTstate3,
-            &out_rd[0], &out_rg[0], &out_rb[0], &out_rs[0]);
+    if (n_lut == 1 || !b4a_use_soa12_here()) {
+        for (int l = 0; l < n_lut; l++) {
+            hit_mask[l] = (uint8_t)b4a_lut_eval_one_rhs_only(
+                lut, gids[l], rflags[l], cpts[l], spts[l], l2pts[l],
+                lut_vds[l], lut_vgs[l], lut_vbs[l], ckt->CKTgmin,
+                ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, (int)lut_same[l],
+                ckt->CKTstate0, ckt->CKTstate1, ckt->CKTstate2, ckt->CKTstate3,
+                &out_rd[l], &out_rg[l], &out_rb[l], &out_rs[l]);
+        }
     } else {
         b4a_lut_eval_batch_rhs_only(
             lut, gids, rflags, cpts, spts, l2pts, n_lut,
@@ -4129,6 +4222,7 @@ B4P(flushLutBatchRhsOnly)(
     }
     *n_eval_io = ne;
 }
+#endif /* NGSPICE_OPT_BSIM4_LUT */
 
 /*
  * RHS-Only per-group ARM64 NEON evaluator for Delta-Form Chord iterations (CKTloadRhsOnly):
@@ -4160,11 +4254,19 @@ B4P(evalAppleGroupListRhsOnly)(
     BSIM4AppleStamp * restrict stamps = pack->stamps;
     BSIM4AppleL2    * restrict l2s    = pack->l2s;
     const BSIM4AppleJct * restrict jcts = pack->jcts;
-    BSIM4Arm64LutSet *lut = (ckt->CKTexpFast && grp->has_lut)
+    const int exp_fast = B4_CKT_EXP_FAST(ckt);
+    const int adev_flag = B4_CKT_ADEV_FLAG(ckt);
+#if NGSPICE_OPT_BSIM4_LUT
+    BSIM4Arm64LutSet *lut = (exp_fast && grp->has_lut)
                           ? (BSIM4Arm64LutSet *)pack->lutSet : NULL;
+#endif
+#if NGSPICE_OPT_BSIM4_FP32
     const BSIM4Arm64PParamF32 *pp_f32 = (use_f32_grp && grp->has_f32 && pack->f32Groups)
                                       ? &((const BSIM4Arm64PParamF32 *)pack->f32Groups)[gi] : NULL;
     const BSIM4Arm64JctF32 *jcts_f32 = (pp_f32 != NULL) ? (const BSIM4Arm64JctF32 *)pack->f32Jcts : NULL;
+#else
+    (void)use_f32_grp;
+#endif
 
     const double * restrict rhsOld = ckt->CKTrhsOld;
     double * restrict s0 = ckt->CKTstate0;
@@ -4183,13 +4285,13 @@ B4P(evalAppleGroupListRhsOnly)(
     const int is_gear2 = (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 2);
     const int is_trap2 = (ckt->CKTintegrateMethod == TRAPEZOIDAL && ckt->CKTorder == 2);
     const double vtol  = B4P(avxBypassTol)(ckt);
-    const double ro_dv_cap_dig = (ckt->CKTexpFast && reltol <= 2.0e-3) ? 2.0e-3 : 1.0e-3;
+    const double ro_dv_cap_dig = (exp_fast && reltol <= 2.0e-3) ? 2.0e-3 : 1.0e-3;
     const double ro_dv_cap_ana = 1.0e-3;
     const double xfact = is_pred ? (ckt->CKTdelta / ckt->CKTdeltaOld[1]) : 0.0;
     const double one_p_xf = 1.0 + xfact;
     const int acc = ckt->CKTstat->STATaccepted;
-    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
-    const int exp_fast_mode = ckt->CKTexpFast
+    const int is_msd_med = (exp_fast != 0 && adev_flag != 0 && ckt->CKTmaxEqNum >= 700);
+    const int exp_fast_mode = exp_fast
                             ? (((ckt->CKTmaxEqNum >= 1150 || is_msd_med) && pack->nElig < 8192) ? 2 : 1)
                             : 0;
 
@@ -4197,10 +4299,12 @@ B4P(evalAppleGroupListRhsOnly)(
     int n_iter = idx_list ? idx_count : grp->count;
     int n_eval = 0;
     int noncon_add = 0;
+#if NGSPICE_OPT_BSIM4_LUT
     int lut_idx[12];
     double lut_vds[12], lut_vgs[12], lut_vbs[12];
     uint8_t lut_same[12];
     int n_lut = 0;
+#endif
 
     for (int ii = 0; ii < n_iter; ii++) {
         int i = idx_list ? idx_list[ii] : (start + ii);
@@ -4208,7 +4312,11 @@ B4P(evalAppleGroupListRhsOnly)(
         BSIM4AppleStamp * restrict sp = &stamps[i];
         BSIM4AppleL2    * restrict l2 = &l2s[i];
         int same_step = (!is_pred && l1_step_ok && (c->stamp_valid || (sp->pad_flags & B4A_PF_HIST_VALID)));
+#if NGSPICE_OPT_BSIM4_FP32
         int f32_reject = (!pp_f32 && sp->f32_used);
+#else
+        int f32_reject = 0;
+#endif
         double dv_cap = sp->is_digital ? ro_dv_cap_dig : ro_dv_cap_ana;
         if (vtol >= 0.0 && dv_cap < vtol) dv_cap = vtol;
 
@@ -4259,15 +4367,13 @@ B4P(evalAppleGroupListRhsOnly)(
             s0[st + 2] = s0_vgs = s1_vgs;
             s0[st + 1] = s0_vbs = s1_vbs;
             s0[st + 0] = s0_vbd = s1_vbd;
-#if NGSPICE_OPT_GENERAL
-            if (ckt->CKTtaPredActive) {
+            if (B4_CKT_TA_PRED_ACTIVE(ckt)) {
                 double vs = rhsOld[c->sNodePrime];
                 double t  = c->type;
                 vds = (rhsOld[c->dNodePrime] - vs) * t;
                 vgs = (rhsOld[c->gNodePrime] - vs) * t;
                 vbs = (rhsOld[c->bNodePrime] - vs) * t;
             } else
-#endif
             {
                 vds = one_p_xf * s1_vds - xfact * s2[st + 3];
                 vgs = one_p_xf * s1_vgs - xfact * s2[st + 2];
@@ -4304,7 +4410,7 @@ B4P(evalAppleGroupListRhsOnly)(
             int ez_step = 0, ez_base = 0;
             int hit_l2 = same_step
                        ? B4P(instRhsCacheMatch)(c, l2, vds, vgs, vbs, dv_cap, ag0, reltol, abstol, &ez_step, &ez_base)
-                       : (ckt->CKTexpFast
+                       : (exp_fast
                           ? (B4P(instCacheMatch)(c, sp, l2, vds, vgs, vbs, vtol, reltol, abstol, ag0, exp_fast_mode, &ez_step, &ez_base) ||
                              B4P(instRhsCacheMatch)(c, l2, vds, vgs, vbs, dv_cap, ag0, reltol, abstol, &ez_step, &ez_base))
                           : B4P(instRhsCacheMatch)(c, l2, vds, vgs, vbs, dv_cap, ag0, reltol, abstol, &ez_step, &ez_base));
@@ -4323,6 +4429,7 @@ B4P(evalAppleGroupListRhsOnly)(
             }
         }
 
+#if NGSPICE_OPT_BSIM4_LUT
         /* 2D Bicubic Hermite Digital LUT RHS-only fast path (batched 6x128b over chunks of 12) */
         if (lut && sp->lut_geom_id >= 0 && (sp->lut_rail_flags & 3u)) {
             lut_idx[n_lut]  = i;
@@ -4338,6 +4445,7 @@ B4P(evalAppleGroupListRhsOnly)(
             }
             continue;
         }
+#endif
 
         eval_q[n_eval]    = i;
         eval_vds[n_eval]  = vds;
@@ -4347,12 +4455,14 @@ B4P(evalAppleGroupListRhsOnly)(
         n_eval++;
     }
 
+#if NGSPICE_OPT_BSIM4_LUT
     if (n_lut > 0) {
         B4P(flushLutBatchRhsOnly)(lut, lut_idx, lut_vds, lut_vgs, lut_vbs, lut_same, n_lut,
                                   pack, InstArray, ckt, my_rhs,
                                   eval_q, eval_vds, eval_vgs, eval_vbs, eval_same, &n_eval);
         n_lut = 0;
     }
+#endif
 
     if (noncon_add) {
 #ifdef USE_OMP
@@ -4366,10 +4476,13 @@ B4P(evalAppleGroupListRhsOnly)(
         }
     }
 
+    const int use_soa12 = b4a_use_soa12_here();
+#if NGSPICE_OPT_BSIM4_FP32
     if (pp_f32 != NULL && jcts_f32 != NULL) {
+        const int f32_max = use_soa12 ? 24 : 4;
         for (int q = 0; q < n_eval; ) {
             int rem = n_eval - q;
-            int nact = (rem > 24) ? 24 : rem;
+            int nact = (rem > f32_max) ? f32_max : rem;
 
             const BSIM4Arm64JctF32 *jfpts[24];
             BSIM4AppleCheck *cpts[24];
@@ -4426,10 +4539,13 @@ B4P(evalAppleGroupListRhsOnly)(
             }
             q += nact;
         }
-    } else {
+    } else
+#endif /* NGSPICE_OPT_BSIM4_FP32 */
+    {
+        const int f64_max = use_soa12 ? B4S_MAX_W : B4A_W;
         for (int q = 0; q < n_eval; ) {
             int rem = n_eval - q;
-            int nact = (rem > B4S_MAX_W) ? B4S_MAX_W : rem;
+            int nact = (rem > f64_max) ? f64_max : rem;
 
             const BSIM4AppleJct *jpts[B4S_MAX_W];
             BSIM4AppleCheck *cpts[B4S_MAX_W];
@@ -4439,7 +4555,7 @@ B4P(evalAppleGroupListRhsOnly)(
             double out_rd[B4S_MAX_W], out_rg[B4S_MAX_W], out_rb[B4S_MAX_W], out_rs[B4S_MAX_W];
             uint32_t same_mask = 0;
 
-            int npad = (nact + 1) & ~1;
+            int npad = use_soa12 ? ((nact + 1) & ~1) : B4A_W;
             for (int l = 0; l < nact; l++) {
                 int ql = q + l;
                 int idx = eval_q[ql];
@@ -4453,24 +4569,27 @@ B4P(evalAppleGroupListRhsOnly)(
                 if (eval_same[ql])
                     same_mask |= (1u << l);
             }
-            if (nact < npad) {
-                jpts[nact]  = jpts[nact - 1];
-                cpts[nact]  = cpts[nact - 1];
-                spts[nact]  = spts[nact - 1];
-                l2pts[nact] = l2pts[nact - 1];
-                bvds[nact]  = bvds[nact - 1];
-                bvgs[nact]  = bvgs[nact - 1];
-                bvbs[nact]  = bvbs[nact - 1];
+            for (int l = nact; l < npad; l++) {
+                jpts[l]  = jpts[nact - 1];
+                cpts[l]  = cpts[nact - 1];
+                spts[l]  = spts[nact - 1];
+                l2pts[l] = l2pts[nact - 1];
+                bvds[l]  = bvds[nact - 1];
+                bvgs[l]  = bvgs[nact - 1];
+                bvbs[l]  = bvbs[nact - 1];
             }
 
-            if (nact == 1) {
-                bsim4_apple_eval_batch_rhs_only(
-                    pp, jpts, cpts, spts, l2pts, 1,
+#if ARCH_HAS_6X128_PIPES
+            if (use_soa12 && nact > 1) {
+                bsim4_soa12_eval_batch_rhs_only(
+                    pp, jpts, cpts, spts, l2pts, nact,
                     bvds, bvgs, bvbs, cur_gmin,
                     ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, same_mask,
                     s0, s1, s2, s3, out_rd, out_rg, out_rb, out_rs);
-            } else {
-                bsim4_soa12_eval_batch_rhs_only(
+            } else
+#endif
+            {
+                bsim4_apple_eval_batch_rhs_only(
                     pp, jpts, cpts, spts, l2pts, nact,
                     bvds, bvgs, bvbs, cur_gmin,
                     ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, same_mask,
@@ -4506,7 +4625,7 @@ B4P(runApplePackRhsOnly)(
     static _Thread_local int ro_f32_max_it_ov = 0;
     static _Thread_local int ro_f32_dig_only = 1;
     if (!ro_cfg_init) {
-        if (getenv("NGSPICE_NO_FP32_BSIM4") != NULL)
+        if (b4_env_fp32_disabled())
             ro_f32_allow = 0;
         const char *ef = getenv("NGSPICE_SC_FP32_ITERS");
         ro_f32_max_it_ov = (ef && *ef) ? atoi(ef) : 0;
@@ -4557,24 +4676,25 @@ B4P(runApplePackRhsOnly)(
         }
     }
 
-    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
-    const int is_sc_coarse = (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+    const int exp_fast = B4_CKT_EXP_FAST(ckt);
+    const int adev_flag = B4_CKT_ADEV_FLAG(ckt);
+    const int is_msd_med = (exp_fast != 0 && adev_flag != 0 && ckt->CKTmaxEqNum >= 700);
+    const int is_sc_coarse = (exp_fast != 0 && !(ckt->CKTmode & MODEUIC) &&
                               ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 &&
                               ckt->CKTreltol <= 3.0e-3);
     const int eff_f32_it = (ro_f32_max_it_ov > 0) ? ro_f32_max_it_ov : (is_sc_coarse ? 12 : 4);
-    const int use_f32 = (ckt->CKTexpFast != 0 && (ckt->CKTmaxEqNum >= 1150 || is_msd_med) &&
+#if NGSPICE_OPT_BSIM4_FP32
+    const int use_f32 = (exp_fast != 0 && (ckt->CKTmaxEqNum >= 1150 || is_msd_med) &&
                          pack->nElig >= 128 && pack->hasF32 && ro_f32_allow &&
                          s_ro_iter < eff_f32_it && ag0 <= 1.5e12);
+#else
+    const int use_f32 = 0;
+    (void)eff_f32_it;
+#endif
 
 #ifdef USE_OMP
     if (omp_in_parallel()) {
-#if defined(__aarch64__) && defined(__linux__)
-        {
-            extern void ngspice_arm64_heal_thread_affinity(void) __attribute__((weak));
-            if (ngspice_arm64_heal_thread_affinity)
-                ngspice_arm64_heal_thread_affinity();
-        }
-#endif
+        ngspice_heal_thread_affinity();
         int tq[B4A_MAX_GROUP_CHUNK + 4];
         double tvd[B4A_MAX_GROUP_CHUNK + 4];
         double tvg[B4A_MAX_GROUP_CHUNK + 4];
@@ -4582,11 +4702,7 @@ B4P(runApplePackRhsOnly)(
         uint8_t tsame[B4A_MAX_GROUP_CHUNK + 4];
         const BSIM4AppleLatentState *lat_p = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
         int use_lat_p = (lat_p && lat_p->nFrozen > 0);
-#if defined(__aarch64__) && defined(__linux__)
         #pragma omp for schedule(guided, 1) nowait
-#else
-        #pragma omp for schedule(guided, 2) nowait
-#endif
         for (int gi = 0; gi < nGroups; gi++) {
             int g_f32 = (use_f32 && (!ro_f32_dig_only || pack->groups[gi].is_digital));
             if (use_lat_p) {
@@ -4615,7 +4731,7 @@ B4P(runApplePackRhsOnly)(
 
     uint8_t tsame[B4A_MAX_GROUP_CHUNK + 4];
     const BSIM4AppleLatentState *lat = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
-    if (ckt->CKTmrSubActive && lat && lat->cfEpoch == ckt->CKTmrSubEpoch) {
+    if (B4_CKT_MR_SUB_ACTIVE(ckt) && lat && lat->cfEpoch == B4_CKT_MR_SUB_EPOCH(ckt)) {
         for (int gi = 0; gi < nGroups; gi++) {
             int gcnt = lat->cfGrpCnt[gi];
             if (gcnt <= 0) continue;
@@ -4675,7 +4791,7 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
     const BSIM4AppleLatentState *lat = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
     const int *act_list = NULL;
     int n_iter = nElig;
-    if (ckt->CKTmrSubActive && lat && lat->cfEpoch == ckt->CKTmrSubEpoch) {
+    if (B4_CKT_MR_SUB_ACTIVE(ckt) && lat && lat->cfEpoch == B4_CKT_MR_SUB_EPOCH(ckt)) {
         act_list = lat->cfFastList;
         n_iter = lat->cfNFast;
     } else if (lat && lat->nFrozen > 0) {
@@ -4688,26 +4804,13 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
         int max_t = omp_get_max_threads();
         int cap = (n_iter < 65536) ? 8 : ((n_iter < 262144) ? 16 : 32);
         int eff = (max_t < cap) ? max_t : cap;
-#if defined(__aarch64__) && defined(__linux__)
-        {
-            extern int ngspice_arm64_clamp_load_threads(int nt, int n_eqns);
-            eff = ngspice_arm64_clamp_load_threads(eff, ckt->CKTmaxEqNum);
-        }
-#endif
+        eff = ngspice_topo_clamp_load_threads(eff, ckt->CKTmaxEqNum);
         if (eff > 1) {
             int noncon = 0;
             #pragma omp parallel num_threads(eff)
             {
-#if defined(__aarch64__) && defined(__linux__)
-                {
-                    extern void ngspice_arm64_heal_thread_affinity(void) __attribute__((weak));
-                    if (ngspice_arm64_heal_thread_affinity)
-                        ngspice_arm64_heal_thread_affinity();
-                }
+                ngspice_heal_thread_affinity();
                 #pragma omp for schedule(guided, 256)
-#else
-                #pragma omp for schedule(dynamic, 256)
-#endif
                 for (int i = 0; i < n_iter; i++) {
                     if (__atomic_load_n(&noncon, __ATOMIC_RELAXED))
                         continue;
@@ -4926,19 +5029,11 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
     int max_t = omp_get_max_threads();
     int cap = (nElig < 65536) ? 8 : ((nElig < 262144) ? 16 : 32);
     int eff = (max_t < cap) ? max_t : cap;
-#if defined(__aarch64__) && defined(__linux__)
-    {
-        extern int ngspice_arm64_clamp_load_threads(int nt, int n_eqns);
-        eff = ngspice_arm64_clamp_load_threads(eff, ckt->CKTmaxEqNum);
-    }
-#endif
+    eff = ngspice_topo_clamp_load_threads(eff, ckt->CKTmaxEqNum);
     if (nElig >= 4096 && eff > 1) {
-#if defined(__aarch64__) && defined(__linux__)
         #pragma omp parallel num_threads(eff) reduction(min:minStep)
         {
-            extern void ngspice_arm64_heal_thread_affinity(void) __attribute__((weak));
-            if (ngspice_arm64_heal_thread_affinity)
-                ngspice_arm64_heal_thread_affinity();
+            ngspice_heal_thread_affinity();
             #pragma omp for schedule(guided, 256)
             for (int i = 0; i < nElig; i += 2) {
                 int a0 = !(mr_trunc_en && checks[i].phys_valid && checks[i].last_active_step < active_cutoff);
@@ -4952,27 +5047,13 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
                 minStep = B4P(terrPairNeon)(st0, st1, nact, s0, s1, s2, s3, s4, ord, &tp, minStep);
             }
         }
-#else
-        #pragma omp parallel for schedule(dynamic, 256) num_threads(eff) reduction(min:minStep)
-        for (int i = 0; i < nElig; i += 2) {
-            int a0 = !(mr_trunc_en && checks[i].phys_valid && checks[i].last_active_step < active_cutoff);
-            int a1 = (i + 1 < nElig) &&
-                     !(mr_trunc_en && checks[i + 1].phys_valid && checks[i + 1].last_active_step < active_cutoff);
-            if (!a0 && !a1)
-                continue;
-            int st0 = a0 ? checks[i].stateBase : checks[i + 1].stateBase;
-            int st1 = (a0 && a1) ? checks[i + 1].stateBase : st0;
-            int nact = (a0 && a1) ? 2 : 1;
-            minStep = B4P(terrPairNeon)(st0, st1, nact, s0, s1, s2, s3, s4, ord, &tp, minStep);
-        }
-#endif
     } else
 #endif
     {
         const BSIM4AppleLatentState *lat = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
         const int *act_list = NULL;
         int n_iter = nElig;
-        if (ckt->CKTmrSubActive && lat && lat->cfEpoch == ckt->CKTmrSubEpoch) {
+        if (B4_CKT_MR_SUB_ACTIVE(ckt) && lat && lat->cfEpoch == B4_CKT_MR_SUB_EPOCH(ckt)) {
             act_list = lat->cfFastList;
             n_iter = lat->cfNFast;
         } else if (lat && lat->nFrozen > 0) {
@@ -5013,4 +5094,4 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
     return OK;
 }
 
-#endif /* NGSPICE_OPT_APPLE */
+#endif /* NGSPICE_OPT_SIMD && ARCH_HAS_NEON */

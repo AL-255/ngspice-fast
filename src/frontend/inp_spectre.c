@@ -15,6 +15,7 @@ Portable C99 implementation supporting commercial Spectre PDK model decks:
 **********/
 
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_config.h"
 #include "ngspice/compatmode.h"
 #include "ngspice/cpdefs.h"
 #include "ngspice/ftedefs.h"
@@ -23,6 +24,8 @@ Portable C99 implementation supporting commercial Spectre PDK model decks:
 #include "ngspice/ifsim.h"
 #include "ngspice/stringutil.h"
 #include "inp_spectre.h"
+
+#if NGSPICE_OPT_SPECTRE
 
 #ifdef OSDI
 #include "../spicelib/devices/dev.h" /* load_osdi() */
@@ -3111,3 +3114,26 @@ char **inp_spectre_translate_fp(FILE *fp, const char *dir_name,
     *out_nlines = out.count;
     return out.lines;
 }
+#else
+bool
+inp_spectre_should_translate(FILE *fp, const char *file_name)
+{
+    NG_IGNORE(fp);
+    NG_IGNORE(file_name);
+    return FALSE;
+}
+
+char **
+inp_spectre_translate_fp(FILE *fp, const char *dir_name,
+                         const char *file_name, bool is_top_level,
+                         size_t *out_nlines)
+{
+    NG_IGNORE(fp);
+    NG_IGNORE(dir_name);
+    NG_IGNORE(file_name);
+    NG_IGNORE(is_top_level);
+    if (out_nlines)
+        *out_nlines = 0;
+    return NULL;
+}
+#endif /* NGSPICE_OPT_SPECTRE */

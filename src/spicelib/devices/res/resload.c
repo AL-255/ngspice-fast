@@ -116,7 +116,7 @@ int
 RESload(GENmodel *inModel, CKTcircuit *ckt)
 {
     RESmodel *model = (RESmodel *)inModel;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
     int need_current = (ckt->CKTmode & MODEINITSMSIG) != 0;
 
     if (!need_current) {

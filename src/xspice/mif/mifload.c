@@ -355,7 +355,11 @@ MIFload(
                             } /* end switch on type of port */
 
                             /* If convergence limiting enabled, limit maximum input change */
+#if NGSPICE_OPT_GENERAL && NGSPICE_OPT_EXP_FAST
                             if(ckt->enh->conv_limit.enabled && !ckt->CKTexpFast) {
+#else
+                            if(ckt->enh->conv_limit.enabled) {
+#endif
                                 /* compute the maximum the input is allowed to change */
                                 conv_limit = fabs(last_input) * ckt->enh->conv_limit.step;
                                 if(conv_limit < ckt->enh->conv_limit.abs_step)

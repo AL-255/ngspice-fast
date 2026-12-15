@@ -34,7 +34,7 @@ typedef struct sISRCinstance {
     int ISRCfunctionOrder;  /* order of the function for the source */
     int ISRCrBreakpt;       /* pwl repeat breakpoint index */
     double  ISRCbreak_time; /* time of most-recent breakpoint */
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
     unsigned int ISRCjobEpoch;
 #endif
     double *ISRCcoeffs; /* pointer to array of coefficients */

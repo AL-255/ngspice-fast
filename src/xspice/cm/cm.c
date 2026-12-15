@@ -477,6 +477,7 @@ int cm_analog_set_perm_bkpt(
     ckt  = g_mif_info.ckt;
     here = g_mif_info.instance;
 
+#if NGSPICE_OPT_GENERAL && NGSPICE_OPT_EXP_FAST
     /* Under exp_fast with L-stable Gear integration on mixed-signal circuits (N >= 500),
      * avoid injecting permanent CKTbreaks[] ONLY for dac_bridge instances (never drop
      * permanent breakpoints for pwlts, oneshot, bidi_bridge, seegenerator, etc.). */
@@ -489,6 +490,7 @@ int cm_analog_set_perm_bkpt(
         if (dname && dname[0] == 'd' && strcmp(dname, "dac_bridge") == 0)
             return MIF_OK;
     }
+#endif
 
     /* Call cm_analog_set_temp_bkpt() to force backup if less than current time */
     if(time < (ckt->CKTtime + ckt->CKTminBreak))

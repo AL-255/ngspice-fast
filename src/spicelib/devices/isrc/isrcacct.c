@@ -41,7 +41,7 @@ ISRCaccept(CKTcircuit *ckt, GENmodel *inModel)
                 /* not transient, so shouldn't be here */
                 return(OK);
             } else {
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
                 if (here->ISRCjobEpoch != ckt->CKTjobEpoch) {
                     here->ISRCbreak_time = -1.0;
                     here->ISRCrBreakpt = 0;

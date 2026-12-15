@@ -87,7 +87,7 @@ CKTnewTask(CKTcircuit *ckt, TSKtask **taskPtr, IFuid taskName, TSKtask **defPtr)
         tsk->TSKlteTrtol       = def->TSKlteTrtol;
         tsk->TSKnewtrunc       = def->TSKnewtrunc;
 #if NGSPICE_OPT_GENERAL
-        tsk->TSKexpFast        = def->TSKexpFast;
+        tsk->TSKexpFast        = NGSPICE_OPT_EXP_FAST ? def->TSKexpFast : 0;
 #endif
     } else {
 #endif /*CDHW*/
@@ -148,8 +148,12 @@ CKTnewTask(CKTcircuit *ckt, TSKtask **taskPtr, IFuid taskName, TSKtask **defPtr)
 #endif
 #if NGSPICE_OPT_GENERAL
         {
+#if NGSPICE_OPT_EXP_FAST
             const char *ef_env = getenv("NGSPICE_EXP_FAST");
             tsk->TSKexpFast = (ef_env && ef_env[0] != '\0') ? atoi(ef_env) : 0;
+#else
+            tsk->TSKexpFast = 0;
+#endif
             if (ckt)
                 ckt->CKTexpFast = tsk->TSKexpFast;
         }

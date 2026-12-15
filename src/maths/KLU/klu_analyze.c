@@ -7,7 +7,7 @@
  * using a given ordering (use klu_analyze_given for that case). */
 
 #include "klu_internal.h"
-#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
 #include <omp.h>
 #endif
 
@@ -61,7 +61,7 @@ static Int analyze_worker       /* returns KLU_OK or < 0 if error */
         Pinv [k] = EMPTY ;
     }
 #endif
-#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
     #pragma omp parallel for schedule(static) if(n >= 16384)
 #endif
     for (k = 0 ; k < n ; k++)
@@ -82,7 +82,7 @@ static Int analyze_worker       /* returns KLU_OK or < 0 if error */
     /* order each block */
     /* ---------------------------------------------------------------------- */
 
-#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
     if (n >= 16384 && nblocks >= 64 && ordering == 0 && !omp_in_parallel () &&
         omp_get_max_threads () > 1)
     {

@@ -83,6 +83,9 @@ nglib_build_algo_sig(void)
 static const char *
 nglib_get_auto_cache_dir(void)
 {
+#if !NGSPICE_OPT_NGLIB_CACHE
+    return NULL;
+#else
     static char dir_buf[128];
     static int dir_state = 0; /* 0=uninit, 1=valid, -1=invalid */
     if (dir_state == 1)
@@ -112,6 +115,7 @@ nglib_get_auto_cache_dir(void)
     dir_state = 1;
     return dir_buf;
 #endif
+#endif /* NGSPICE_OPT_NGLIB_CACHE */
 }
 #endif
 
@@ -1207,6 +1211,12 @@ extern unsigned long long ng_rng_draw_gen;
 static int
 nglib_precompile_ex(const char *in_file, const char *out_file, int silent, int auto_mode)
 {
+#if !NGSPICE_OPT_NGLIB_CACHE
+    (void)in_file; (void)out_file; (void)auto_mode;
+    if (!silent)
+        fprintf(cp_err, "Error: nglib precompile disabled at build time (--disable-opt-nglib-cache)\n");
+    return 1;
+#else
     (void)auto_mode;
     if (!in_file || !out_file) {
         fprintf(cp_err, "Error: precompile requires <out.nglib> <in_pdk.spice>\n");
@@ -1552,6 +1562,7 @@ nglib_precompile_ex(const char *in_file, const char *out_file, int silent, int a
     for (int i = 0; i < nzeros; i++) tfree(zeros[i]);
     FREE(zeros);
     return 0;
+#endif /* NGSPICE_OPT_NGLIB_CACHE */
 }
 
 int
@@ -2631,7 +2642,10 @@ nglib_get_cached_index(const char *blob_path)
 struct card *
 nglib_load_blob(const char *blob_path, int *line_num_io)
 {
-#if NGSPICE_OPT_GENERAL
+#if !NGSPICE_OPT_NGLIB_CACHE
+    (void)blob_path; (void)line_num_io;
+    return NULL;
+#elif NGSPICE_OPT_GENERAL
     const NgDeckIndex *idx = nglib_get_cached_index(blob_path);
     if (!idx)
         return NULL;

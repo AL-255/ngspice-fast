@@ -45,7 +45,7 @@ CKTtrunc(CKTcircuit *ckt, double *timeStep)
         startTime = SPfrontEnd->IFseconds();
 #endif
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_TRAN && NGSPICE_OPT_GENERAL
         /* Precompute divided-difference linear weights once per timepoint for CKTterr */
         {
             static const double gearCoeff[] = {
@@ -87,7 +87,7 @@ CKTtrunc(CKTcircuit *ckt, double *timeStep)
         ckt->CKTterrCacheValid = 0;
 #endif
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_TRAN && NGSPICE_OPT_GENERAL
         {
             static int mr_trunc_init = 0, mr_trunc_en = 1, cap_dev_idx = -2, diag_rej_tr = 0;
             if (!mr_trunc_init) {

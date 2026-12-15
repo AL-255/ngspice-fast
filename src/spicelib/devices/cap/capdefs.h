@@ -163,7 +163,7 @@ typedef struct sCAPmodel {      /* model structure for a capacitor */
     unsigned long long CAPfastVer;
     double *CAPfastKluAxBase;
     unsigned int CAPfastKluNz;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
     /* Multirate deferred nodal CAP integration & active-node CAPtrunc state */
     int           CAPmrBuilt;
     unsigned long long CAPmrVer;

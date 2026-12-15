@@ -23,7 +23,7 @@ extern int CAPsoaCheck(CKTcircuit *, GENmodel *);
 extern void CAPbumpVersion(void);
 extern int CAPmDelete(GENmodel*);
 extern void CAPensureFastCache(GENmodel*, CKTcircuit*);
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
 extern int CAPaccept(CKTcircuit*, GENmodel*);
 extern int CAPmrDeferredEnabled(void);
 extern int CAPmrActiveTruncEnabled(void);

@@ -25,7 +25,7 @@
 
 #include "ngspice/bsim4_apple_core.h"
 
-#if NGSPICE_OPT_APPLE
+#if NGSPICE_OPT_BSIM4_FP32 && NGSPICE_OPT_SIMD && ARCH_HAS_NEON
 
 /* fp32-safe BSIM4 physical/threshold constants (normal range [1.18e-38, 3.40e38]) */
 #define B4F_MAX_EXP        5.8346174e14f
@@ -2564,5 +2564,5 @@ bsim4_arm64_eval_batch_f32_rhs_only(
 
 #endif /* B4_APPLE_DEFINE_KERNEL */
 
-#endif /* NGSPICE_OPT_APPLE */
+#endif /* NGSPICE_OPT_BSIM4_FP32 && NGSPICE_OPT_SIMD && ARCH_HAS_NEON */
 #endif /* NGSPICE_BSIM4_ARM64_FP32_H */

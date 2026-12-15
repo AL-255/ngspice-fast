@@ -19,7 +19,7 @@ ASRCtemp(GENmodel *inModel, CKTcircuit *ckt)
         for (here = ASRCinstances(model); here; here = ASRCnextInstance(here)) {
 
             /* Default Value Processing for Source Instance */
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
             here->ASRCevalValid = 0;
 #endif
 

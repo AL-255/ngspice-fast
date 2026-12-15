@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include "ngspice/opt_omp.h"
 
 extern void ngspice_note_circuit_work(const void *ckt, int work, int nz);
 extern int  ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work);
@@ -248,13 +249,7 @@ b4_sum_heavy_chunk(const double * restrict stampBuf, const uint32_t * restrict c
 static inline void
 b4_exec_gather_in_parallel(const B4GatherSched * restrict gs, double * restrict rhs)
 {
-#if defined(__aarch64__) && defined(__linux__)
-    {
-        extern void ngspice_arm64_heal_thread_affinity(void) __attribute__((weak));
-        if (ngspice_arm64_heal_thread_affinity)
-            ngspice_arm64_heal_thread_affinity();
-    }
-#endif
+    ngspice_heal_thread_affinity();
     const double * restrict stampBuf = gs->stampBuf;
 
     if (gs->nMatHeavyChunks > 0) {
@@ -262,7 +257,7 @@ b4_exec_gather_in_parallel(const B4GatherSched * restrict gs, double * restrict 
         const uint32_t * restrict colIdx = gs->matColIdx;
         double * restrict partials = gs->matHeavyPartials;
         int nhc = gs->nMatHeavyChunks;
-#if NGSPICE_OPT_APPLE
+#if ARCH_IS_MULTI_CORE_CLASS
         #pragma omp for schedule(guided, 4) nowait
 #else
         #pragma omp for schedule(static) nowait
@@ -277,7 +272,7 @@ b4_exec_gather_in_parallel(const B4GatherSched * restrict gs, double * restrict 
         const uint32_t * restrict colIdx = gs->rhsColIdx;
         double * restrict partials = gs->rhsHeavyPartials;
         int nhc = gs->nRhsHeavyChunks;
-#if NGSPICE_OPT_APPLE
+#if ARCH_IS_MULTI_CORE_CLASS
         #pragma omp for schedule(guided, 4) nowait
 #else
         #pragma omp for schedule(static) nowait
@@ -293,7 +288,7 @@ b4_exec_gather_in_parallel(const B4GatherSched * restrict gs, double * restrict 
         const uint32_t * restrict rowPtr = gs->matRowPtr;
         const uint32_t * restrict colIdx = gs->matColIdx;
         int nb = gs->nMatBlocks;
-#if NGSPICE_OPT_APPLE
+#if ARCH_IS_MULTI_CORE_CLASS
         #pragma omp for schedule(guided, 4) nowait
 #else
         #pragma omp for schedule(static) nowait
@@ -318,7 +313,7 @@ b4_exec_gather_in_parallel(const B4GatherSched * restrict gs, double * restrict 
         const uint32_t * restrict rowPtr = gs->rhsRowPtr;
         const uint32_t * restrict colIdx = gs->rhsColIdx;
         int nb = gs->nRhsBlocks;
-#if NGSPICE_OPT_APPLE
+#if ARCH_IS_MULTI_CORE_CLASS
         #pragma omp for schedule(guided, 4)
 #else
         #pragma omp for schedule(static)
@@ -673,6 +668,10 @@ B4P(packInstStampsFromHere)(const B4P(instance) *here, const B4GatherSched * res
 static B4GatherSched *
 B4P(ensureGather)(B4P(model) *head, CKTcircuit *ckt)
 {
+#if !NGSPICE_OPT_BSIM4_OMP_GATHER
+    (void)head; (void)ckt;
+    return NULL;
+#else
     int count = head->B4P(InstCount);
     B4P(instance) **InstArray = head->B4P(InstanceArray);
     if (count <= 0 || !InstArray || !ckt || !ckt->CKTmatrix)
@@ -1155,6 +1154,7 @@ B4P(ensureGather)(B4P(model) *head, CKTcircuit *ckt)
     gs->valid     = 1;
     head->B4P(Gather) = gs;
     return gs;
+#endif /* NGSPICE_OPT_BSIM4_OMP_GATHER */
 }
 
 #undef B4_VISIT_LAYOUT

@@ -24,8 +24,9 @@
  *    242.7 KB/geom total footprint fitting inside Zen 5's L2/L3 cache with zero DRAM traffic).
  */
 
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_OPT_SIMD && ARCH_HAS_AVX512
 
+#include "ngspice/bsim4_ckt_compat.h"
 #include "../../spicelib/devices/vsrc/vsrcdefs.h"
 #include "../../spicelib/devices/isrc/isrcdefs.h"
 
@@ -86,13 +87,7 @@ b4_free_lut_set(void *p)
     free(lut);
 }
 
-#if NGSPICE_OPT_GENERAL
-extern const void    *g_exp_rail_ckt;
-extern int            g_exp_rail_len;
-extern double         g_exp_rail_vdd;
-extern unsigned char *g_exp_rail_flags;
-extern unsigned char *exp_rail_flags_ensure(const void *ckt, int len, double vdd);
-#endif
+/* Rail flags decoupled via bsim4_ckt_compat.h (B4_RAIL_ENSURE) */
 
 /* Discover constant DC supply rail nodes: rail_kind[u] = 1 (0V ground/VSS), 2 (VDD >= 1.2V), 0 (other).
  * Also marks independent Vsource terminal nodes (bit 2 = 4u) in g_exp_rail_flags when single-supply. */
@@ -184,9 +179,8 @@ b4_lut_discover_rails(CKTcircuit *ckt, uint8_t **rail_kind_out, int *single_supp
         *rail_kind_out = rk;
         int is_single = (vss_min >= -1.0e-6);
         if (single_supply_out) *single_supply_out = is_single;
-#if NGSPICE_OPT_GENERAL
         if (is_single) {
-            unsigned char *rfl = exp_rail_flags_ensure((const void *)ckt, N + 1, vdd_max);
+            unsigned char *rfl = B4_RAIL_ENSURE(ckt, N + 1, vdd_max);
             if (rfl) {
                 for (int u = 1; u <= N; u++) {
                     if (vterm[u])
@@ -194,7 +188,6 @@ b4_lut_discover_rails(CKTcircuit *ckt, uint8_t **rail_kind_out, int *single_supp
                 }
             }
         }
-#endif
     } else {
         free(rk);
         vdd_max = 0.0;
@@ -971,4 +964,4 @@ b4_lut2d_eval_block(
 }
 
 #endif /* B4_LUT_TYPES_DEFINED */
-#endif /* NGSPICE_OPT_ZEN4 */
+#endif /* NGSPICE_OPT_SIMD && ARCH_HAS_AVX512 */

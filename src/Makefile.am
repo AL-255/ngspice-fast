@@ -199,7 +199,8 @@ endif
 
 ngspice_LDADD += \
 	maths/sparse/libsparse.la \
-	misc/libmisc.la
+	misc/libmisc.la \
+	$(HWLOC_LIBS)
 
 if SP_WANTED
 ngspice_LDADD += \
@@ -236,7 +237,8 @@ if !NO_HELP
 # that would otherwise occur (thanks to Andreas Unger for this fix).
 nghelp_LDADD = \
 	frontend/terminal.lo \
-	misc/libmisc.la
+	misc/libmisc.la \
+	$(HWLOC_LIBS)
 if !NO_X
 nghelp_LDADD += \
 	frontend/help/libhlp.la
@@ -259,7 +261,8 @@ ngsconvert_LDADD = \
     misc/string.lo \
     misc/wlist.lo \
     misc/misc_time.lo \
-    misc/alloc.lo
+    misc/alloc.lo \
+    $(HWLOC_LIBS)
 
 ## proc2mod:
 
@@ -269,7 +272,8 @@ ngproc2mod_LDADD =  \
 	frontend/libfte.la \
 	frontend/parser/libparser.la \
 	spicelib/parser/libinp.la \
-	misc/libmisc.la
+	misc/libmisc.la \
+	$(HWLOC_LIBS)
 
 
 ## multidec:
@@ -280,7 +284,8 @@ ngmultidec_LDADD =  \
 	frontend/libfte.la \
 	frontend/parser/libparser.la \
 	maths/sparse/libsparse.la \
-	misc/libmisc.la
+	misc/libmisc.la \
+	$(HWLOC_LIBS)
 
 if KLU_WANTED
 ngmultidec_LDADD += maths/KLU/libKLU.la
@@ -294,7 +299,8 @@ ngmakeidx_SOURCES = makeidx.c
 ngmakeidx_LDADD =  \
 	frontend/libfte.la \
 	frontend/parser/libparser.la \
-	misc/libmisc.la
+	misc/libmisc.la \
+	$(HWLOC_LIBS)
 
 ## create index for online help:
 
@@ -454,6 +460,7 @@ libspice_la_LIBADD += \
 	maths/ni/libni.la \
 	maths/sparse/libsparse.la \
 	misc/libmisc.la \
+	$(HWLOC_LIBS) \
 	$(LIBS)
 
 if SP_WANTED
@@ -580,6 +587,7 @@ libngspice_la_LIBADD += \
 	maths/ni/libni.la \
 	maths/sparse/libsparse.la \
 	misc/libmisc.la \
+	$(HWLOC_LIBS) \
 	$(LIBS) \
 	$(OPENMP_CFLAGS)
 

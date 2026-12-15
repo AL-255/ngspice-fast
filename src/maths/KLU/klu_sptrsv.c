@@ -3,42 +3,24 @@
 /* ========================================================================== */
 
 #include "klu_sptrsv.h"
+#include "ngspice/opt_omp.h"
 
-#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
 
 #include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#if NGSPICE_OPT_APPLE && defined(__aarch64__)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
 #include <arm_neon.h>
 #endif
-#if defined(__linux__) || defined(__APPLE__)
-#include <sched.h>
-#endif
 
-#if defined(__x86_64__)
 #define KLU_SPTRSV_SPIN_PAUSE(cnt) do { \
-    __builtin_ia32_pause () ; \
-    if ((++(cnt) & 2047u) == 0u) sched_yield () ; \
+    ++(cnt) ; \
+    ngspice_cpu_relax ((unsigned int)(cnt), 2047u) ; \
 } while (0)
-#elif defined(__aarch64__)
-#define KLU_SPTRSV_SPIN_PAUSE(cnt) do { \
-    __asm__ __volatile__ ("isb" ::: "memory") ; \
-    if ((++(cnt) & 2047u) == 0u) sched_yield () ; \
-} while (0)
-#else
-#define KLU_SPTRSV_SPIN_PAUSE(cnt) do { (void) ++(cnt) ; } while (0)
-#endif
 
-#if defined(__aarch64__) && defined(__linux__) && defined(_OPENMP)
-extern void ngspice_arm64_heal_thread_affinity (void) __attribute__((weak)) ;
-#define KLU_SPTRSV_HEAL_AFFINITY() do { \
-    if (ngspice_arm64_heal_thread_affinity) ngspice_arm64_heal_thread_affinity () ; \
-} while (0)
-#else
-#define KLU_SPTRSV_HEAL_AFFINITY() ((void) 0)
-#endif
+#define KLU_SPTRSV_HEAL_AFFINITY() ngspice_heal_thread_affinity ()
 
 #define KLU_SPTRSV_WIDE_ROWS 256
 #define KLU_SPTRSV_WAVE_NNZ  4096
@@ -48,17 +30,12 @@ static KLUSolveSched **g_klu_solve_table = NULL ;
 static int g_klu_solve_len = 0 ;
 static int g_klu_solve_cap = 0 ;
 static volatile int g_klu_solve_lock = 0 ;
-__thread int g_klu_dd_sub_threads = 0 ;
 
 static inline void klu_solve_spin_lock (void)
 {
     while (__atomic_test_and_set (&g_klu_solve_lock, __ATOMIC_ACQUIRE))
     {
-#if defined(__x86_64__)
-        __builtin_ia32_pause () ;
-#elif defined(__aarch64__)
-        __asm__ __volatile__ ("isb" ::: "memory") ;
-#endif
+        ngspice_cpu_relax (0u, 0u) ;
     }
 }
 
@@ -636,31 +613,14 @@ void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_co
             int v = atoi (env_st) ;
             if (v > 0 && v < nthreads) nthreads = v ;
         }
-#if defined(__aarch64__) && defined(__linux__)
         else
         {
-            /* Keep SpTRSV within Cluster 1's 5 Cortex-X925 cores (16 MiB shared L3 on N1X)
-             * to avoid cross-cluster atomic row_done snoop thrashing & A725 stragglers.
-             * Override with NGSPICE_SPTRSV_THREADS to A/B test 5 vs 8 vs 10. */
-            if (nthreads > 5) nthreads = 5 ;
+            /* Topology-driven 1-LLC/CCD big-core clamp (5 on N1X C1 16MiB L3,
+             * 8 on Zen 4/5 ELDORA/DURANGO, 6 on Apple M6 Super+P, 72 on Grace). */
+            int llc_cap = ngspice_topo_primary_llc_big_cores () ;
+            if (llc_cap > 0 && nthreads > llc_cap)
+                nthreads = llc_cap ;
         }
-#else
-        else if (n < 160000 && total_nz < 8000000LL)
-        {
-            if (nthreads > 8) nthreads = 8 ;
-        }
-        else if (n < 500000 || total_nz < 15000000LL)
-        {
-            /* Keep medium/L3-bound SpTRSV within 1 Zen 5 CCD (8 cores, 32 MiB shared L3) */
-            if (nthreads > 8) nthreads = 8 ;
-        }
-        else
-        {
-            /* Keep SpTRSV within 1 Zen 5 CCD (8 cores, 32 MiB shared L3) to avoid
-             * cross-CCD barrier & atomic row_done snoop thrashing on SLS matrices. */
-            if (nthreads > 8) nthreads = 8 ;
-        }
-#endif
     }
 
     klu_solve_sched_free (Numeric) ;
@@ -1027,7 +987,7 @@ static inline double klu_csr_dot8 (const double * restrict val,
                                    const double * restrict X,
                                    Int p_start, Int p_end)
 {
-#if NGSPICE_OPT_APPLE && defined(__aarch64__)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
     /* Cortex-X925 silicon finding: packing gathered scalars into float64x2_t emits
      * `ins v.d[1]` (1.0 op/cyc bottleneck). Instead:
      *  - Short rows (deg < 12, majority of sparse SLS rows where nnz/n ~ 7): lean 4-acc
@@ -1620,4 +1580,4 @@ Int klu_solve_parallel_exec
     return TRUE ;
 }
 
-#endif /* !COMPLEX && !DLONG && NGSPICE_OPT_GENERAL && USE_OMP */
+#endif /* !COMPLEX && !DLONG && NGSPICE_OPT_KLU_PAR */

@@ -28,6 +28,7 @@
 
 #if defined(KLU_JIT_X64_AVAILABLE)
 #include "klu_internal.h"
+#include "ngspice/opt_omp.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -36,6 +37,10 @@
 #include <math.h>
 #include <limits.h>
 #include <sys/mman.h>
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <pthread.h>
+#include <libkern/OSCacheControl.h>
+#endif
 #if defined(__x86_64__)
 #include <immintrin.h>
 #define KLU_JIT_AVX512_FMA __attribute__((target("avx512f,avx512vl,avx512dq,fma")))
@@ -671,11 +676,7 @@ static inline void klu_jit_spin_lock (void)
 {
     while (__atomic_test_and_set (&g_jit_lock, __ATOMIC_ACQUIRE))
     {
-#if defined(__x86_64__)
-        __builtin_ia32_pause () ;
-#elif defined(__aarch64__)
-        __asm__ __volatile__ ("isb" ::: "memory") ;
-#endif
+        ngspice_cpu_relax (0u, 0u) ;
     }
 }
 
@@ -723,9 +724,13 @@ static void klu_jit_init_env (void)
 #if defined(__x86_64__)
         __builtin_cpu_init () ;
         g_jit_cpu_ok    = (__builtin_cpu_supports ("avx2") && __builtin_cpu_supports ("fma")) ? 1 : 0 ;
+#if ARCH_HAS_AVX512
         g_jit_avx512_ok = (__builtin_cpu_supports ("avx512f") &&
                            __builtin_cpu_supports ("avx512vl") &&
                            __builtin_cpu_supports ("avx512dq")) ? 1 : 0 ;
+#else
+        g_jit_avx512_ok = 0 ;
+#endif
 #elif defined(__aarch64__)
         g_jit_cpu_ok    = 1 ;
         g_jit_avx512_ok = 1 ; /* ARM64 NEON Contiguous-CSC Flat-LU/SpTRSV always available */
@@ -7021,6 +7026,27 @@ static int klu_jit_compile
             return 0 ;
         }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+        size_t page_sz = 16384 ;
+        mmap_sz = (total_code + page_sz - 1) & ~(page_sz - 1) ;
+        exec_mem = mmap (NULL, mmap_sz, PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0) ;
+        if (exec_mem == MAP_FAILED)
+        {
+            jb_free (&jb) ;
+            free (unit_of_az) ;
+            free (z_guard) ;
+            free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
+            free (blk_u_sync) ; free (blk_l_sync) ;
+            klu_jit_release_compiled (st) ;
+            return 0 ;
+        }
+        pthread_jit_write_protect_np (0) ;
+        memcpy (exec_mem, jb.data, total_code) ;
+        pthread_jit_write_protect_np (1) ;
+        jb_free (&jb) ;
+        sys_icache_invalidate (exec_mem, total_code) ;
+#else
         size_t page_sz = 4096 ;
         mmap_sz = (total_code + page_sz - 1) & ~(page_sz - 1) ;
         exec_mem = mmap (NULL, mmap_sz, PROT_READ | PROT_WRITE,
@@ -7051,6 +7077,7 @@ static int klu_jit_compile
             klu_jit_release_compiled (st) ;
             return 0 ;
         }
+#endif
 
         uint8_t *code_base = (uint8_t *) exec_mem ;
         for (int u = 0 ; u < n_units ; u++)

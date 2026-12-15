@@ -9,7 +9,7 @@
  * workers sharded by design chunk (outer loop = design, inner loop = PVT
  * corner) for 100% warm-stash locality and bit-exact results.
  */
-#if defined(__linux__) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if NGSPICE_OPT_PAR_FOREACH && NGSPICE_OPT_GENERAL && defined(__linux__) && defined(USE_OMP)
 
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -372,4 +372,4 @@ control_try_parallel_foreach(struct control *bl)
     return all_ok ? TRUE : FALSE;
 }
 
-#endif /* __linux__ && NGSPICE_OPT_GENERAL && USE_OMP */
+#endif /* NGSPICE_OPT_PAR_FOREACH && NGSPICE_OPT_GENERAL && __linux__ && USE_OMP */

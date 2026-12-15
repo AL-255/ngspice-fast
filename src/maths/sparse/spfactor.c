@@ -302,7 +302,7 @@ Done:
     Matrix->NeedsOrdering = NO;
     Matrix->Reordered = YES;
     Matrix->Factored = YES;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
     Matrix->FlatValid = 0;
     Matrix->FlatFactored = 0;
 #endif
@@ -310,7 +310,7 @@ Done:
     return Matrix->Error;
 }
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
 void
 spcSyncFlatToElems(MatrixPtr Matrix)
 {
@@ -500,7 +500,7 @@ spFactor(MatrixPtr Matrix)
         return (Matrix->Error = spOKAY);
     }
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
     {
         static int flat_disabled = -1;
         if (flat_disabled < 0)
@@ -607,7 +607,7 @@ spFactor(MatrixPtr Matrix)
             pColumn = Matrix->FirstInCol[Step];
             while (pColumn->Row < Step) {
                 pElement = Matrix->Diag[pColumn->Row];
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
                 Mult = Dest[pColumn->Row] * pElement->Real;
                 pColumn->Real = Mult;
                 if (Mult != 0.0) {
@@ -648,7 +648,7 @@ spFactor(MatrixPtr Matrix)
             while (pColumn->Row < Step) {
                 pElement = Matrix->Diag[pColumn->Row];
                 Mult = (*pDest[pColumn->Row] *= pElement->Real);
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
                 if (Mult != 0.0) {
                     while ((pElement = pElement->NextInCol) != NULL)
                         *pDest[pElement->Row] -= Mult * pElement->Real;
@@ -735,7 +735,7 @@ FactorComplexMatrix( MatrixPtr Matrix )
             pColumn = Matrix->FirstInCol[Step];
             while (pColumn->Row < Step) {
                 pElement = Matrix->Diag[pColumn->Row];
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
                 ComplexNumber dc = Dest[pColumn->Row];
                 if (dc.Real != 0.0 || dc.Imag != 0.0) {
                     CMPLX_MULT(Mult, dc, *pElement);
@@ -786,7 +786,7 @@ FactorComplexMatrix( MatrixPtr Matrix )
             pColumn = Matrix->FirstInCol[Step];
             while (pColumn->Row < Step) {
                 pElement = Matrix->Diag[pColumn->Row];
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
                 ComplexNumber *pd = pDest[pColumn->Row];
                 ComplexNumber dc = *pd;
                 if (dc.Real != 0.0 || dc.Imag != 0.0) {
@@ -2398,7 +2398,7 @@ spcRowExchange( MatrixPtr Matrix, int Row1, int Row2 )
     ElementPtr  Element1, Element2;
 
     /* Begin `spcRowExchange'. */
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
     Matrix->FlatValid = 0;
     Matrix->FlatFactored = 0;
 #endif
@@ -2496,7 +2496,7 @@ spcColExchange( MatrixPtr Matrix, int Col1, int Col2 )
     ElementPtr  Element1, Element2;
 
     /* Begin `spcColExchange'. */
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
     Matrix->FlatValid = 0;
     Matrix->FlatFactored = 0;
 #endif

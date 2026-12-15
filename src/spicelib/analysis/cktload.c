@@ -12,10 +12,8 @@ Modified: 2000 AlansFixes
  * given circuit
  */
 
-#if defined(__aarch64__) && defined(__linux__) && !defined(_GNU_SOURCE)
-#define _GNU_SOURCE
-#endif
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_omp.h"
 #include "ngspice/smpdefs.h"
 #include "ngspice/cktdefs.h"
 #include "ngspice/devdefs.h"
@@ -23,12 +21,6 @@ Modified: 2000 AlansFixes
 #include <string.h>
 #ifdef USE_OMP
 #include <omp.h>
-#if defined(__aarch64__) && defined(__linux__)
-#include <sched.h>
-#include <pthread.h>
-#include <stdio.h>
-#include <stdlib.h>
-#endif
 #endif
 
 #ifdef XSPICE
@@ -41,213 +33,7 @@ Modified: 2000 AlansFixes
 
 static int ZeroNoncurRow(SMPmatrix *matrix, CKTnode *nodes, int rownum);
 
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-/* Automatic heterogeneous ARM64 big-core + largest-L3-first OpenMP placement
- * and small/medium circuit cluster clamp (e.g. NVIDIA N1X: 5x X925 16MiB L3 +
- * 5x X925 8MiB L3 + 5x A725 16MiB L3 + 5x A725 8MiB L3). */
-static int s_arm64_topo_init = 0;
-static int s_arm64_hetero = 0;
-static int s_arm64_ncpus = 0;
-static int s_arm64_top_cluster = 5;
-static int s_arm64_n_big = 10;
-static int s_arm64_ranked[256];
-static int s_arm64_rebound_nt = 0;
-
-static long
-ckt_arm64_read_sys_long(const char *path)
-{
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return 0;
-    long v = 0;
-    char buf[64];
-    if (fgets(buf, sizeof(buf), f)) {
-        v = strtol(buf, NULL, 10);
-        if (strchr(buf, 'K') || strchr(buf, 'k'))
-            v *= 1024L;
-        else if (strchr(buf, 'M') || strchr(buf, 'm'))
-            v *= 1024L * 1024L;
-    }
-    fclose(f);
-    return v;
-}
-
-static void
-ckt_arm64_init_topo(void)
-{
-    if (s_arm64_topo_init)
-        return;
-    s_arm64_topo_init = 1;
-
-    if (getenv("NGSPICE_NO_ARM64_REBIND") != NULL)
-        return;
-
-    /* Respect any explicit user OMP_PLACES CPU list (only reorder default/generic places) */
-    const char *pl = getenv("OMP_PLACES");
-    if (pl && pl[0] &&
-        strcmp(pl, "cores") != 0 && strcmp(pl, "threads") != 0 && strcmp(pl, "sockets") != 0)
-        return;
-
-    int cpus[256];
-    int ncpus = 0;
-    int np = omp_get_num_places();
-    if (np > 1) {
-        for (int p = 0; p < np && ncpus < 256; p++) {
-            int n = omp_get_place_num_procs(p);
-            if (n > 0 && n <= 64) {
-                int ids[64];
-                omp_get_place_proc_ids(p, ids);
-                for (int k = 0; k < n && ncpus < 256; k++)
-                    cpus[ncpus++] = ids[k];
-            }
-        }
-    }
-    if (ncpus <= 1) {
-        ncpus = 0;
-        cpu_set_t mask;
-        CPU_ZERO(&mask);
-        if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
-            for (int c = 0; c < CPU_SETSIZE && ncpus < 256; c++) {
-                if (CPU_ISSET(c, &mask))
-                    cpus[ncpus++] = c;
-            }
-        }
-    }
-    if (ncpus <= 1)
-        return;
-
-    long freq[256], l3[256];
-    long max_f = 0, min_f = 0x7fffffffL, max_l3 = 0, min_l3 = 0x7fffffffL;
-    for (int i = 0; i < ncpus; i++) {
-        char path[128];
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpus[i]);
-        freq[i] = ckt_arm64_read_sys_long(path);
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index3/size", cpus[i]);
-        l3[i] = ckt_arm64_read_sys_long(path);
-        if (freq[i] > max_f) max_f = freq[i];
-        if (freq[i] < min_f) min_f = freq[i];
-        if (l3[i] > max_l3)  max_l3 = l3[i];
-        if (l3[i] < min_l3)  min_l3 = l3[i];
-    }
-
-    if (max_f <= min_f && max_l3 <= min_l3)
-        return; /* homogeneous CPU set */
-
-    /* Sort descending by (max_freq, L3_size), ascending cpu_id on tie */
-    for (int i = 0; i < ncpus; i++) {
-        for (int j = i + 1; j < ncpus; j++) {
-            if (freq[j] > freq[i] ||
-                (freq[j] == freq[i] && l3[j] > l3[i]) ||
-                (freq[j] == freq[i] && l3[j] == l3[i] && cpus[j] < cpus[i])) {
-                int tc = cpus[i]; cpus[i] = cpus[j]; cpus[j] = tc;
-                long tf = freq[i]; freq[i] = freq[j]; freq[j] = tf;
-                long tl = l3[i]; l3[i] = l3[j]; l3[j] = tl;
-            }
-        }
-    }
-
-    int n_big = 0, n_top = 0;
-    for (int i = 0; i < ncpus; i++) {
-        s_arm64_ranked[i] = cpus[i];
-        if (freq[i] == max_f) {
-            n_big++;
-            if (l3[i] == max_l3)
-                n_top++;
-        }
-    }
-    s_arm64_ncpus = ncpus;
-    s_arm64_n_big = (n_big > 0) ? n_big : ncpus;
-    s_arm64_top_cluster = (n_top > 0) ? n_top : s_arm64_n_big;
-    s_arm64_hetero = 1;
-}
-
-/* Move ONLY the single main thread onto the #1 big+largest-L3 core at startup
- * when libgomp already pinned it to cpu 0 (0 worker threads spawned -> 100% fork-safe!). */
-__attribute__((constructor))
-static void
-ckt_arm64_pin_main_ctor(void)
-{
-    ckt_arm64_init_topo();
-    if (!s_arm64_hetero || s_arm64_ncpus <= 1)
-        return;
-    if (omp_get_num_places() > 1) {
-        cpu_set_t one;
-        CPU_ZERO(&one);
-        CPU_SET(s_arm64_ranked[0], &one);
-        (void)sched_setaffinity(0, sizeof(one), &one);
-    }
-}
-
-void
-ngspice_arm64_heal_thread_affinity(void)
-{
-    if (!s_arm64_hetero)
-        return;
-    int tid = omp_get_thread_num();
-    if (tid < s_arm64_ncpus) {
-        int want = s_arm64_ranked[tid];
-        if (__builtin_expect(sched_getcpu() != want, 0)) {
-            cpu_set_t one;
-            CPU_ZERO(&one);
-            CPU_SET(want, &one);
-            (void)pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
-        }
-    }
-}
-
-void
-ngspice_arm64_ensure_big_first(void)
-{
-    if (!s_arm64_topo_init)
-        ckt_arm64_init_topo();
-    if (!s_arm64_hetero || s_arm64_ncpus <= 1 || omp_in_parallel())
-        return;
-    int max_t = omp_get_max_threads();
-    if (max_t <= 1 || max_t == s_arm64_rebound_nt)
-        return;
-    int n_bind = (max_t < s_arm64_ncpus) ? max_t : s_arm64_ncpus;
-    #pragma omp parallel num_threads(max_t)
-    {
-        int tid = omp_get_thread_num();
-        if (tid < n_bind) {
-            cpu_set_t one;
-            CPU_ZERO(&one);
-            CPU_SET(s_arm64_ranked[tid], &one);
-            (void)pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
-        }
-    }
-    s_arm64_rebound_nt = max_t;
-}
-
-int
-ngspice_arm64_big_core_count(void)
-{
-    if (!s_arm64_topo_init)
-        ckt_arm64_init_topo();
-    return s_arm64_hetero ? s_arm64_n_big : 10;
-}
-
-int
-ngspice_arm64_clamp_load_threads(int nt, int n_eqns)
-{
-    static int s_env_init = 0, s_env_cap = 0;
-    if (!s_env_init) {
-        const char *e = getenv("NGSPICE_LOAD_MAX_THREADS");
-        if (e && e[0])
-            s_env_cap = atoi(e);
-        s_env_init = 1;
-    }
-    if (s_env_cap > 0)
-        return (nt > s_env_cap) ? s_env_cap : nt;
-    if (!s_arm64_topo_init)
-        ckt_arm64_init_topo();
-    int small_cap = s_arm64_hetero ? s_arm64_top_cluster : 5;
-    if (small_cap < 1) small_cap = 1;
-    if (n_eqns <= 8192 && nt > small_cap)
-        return small_cap;
-    return nt;
-}
-#endif
+/* Topology-driven affinity/placement/clamping provided directly by opt_omp.h (misc_time.c) */
 
 #if NGSPICE_OPT_GENERAL && defined(KLU) && defined(USE_OMP)
 extern void ngspice_note_circuit_work(const void *ckt, int work, int nz);
@@ -584,14 +370,10 @@ CKTload(CKTcircuit *ckt)
         int clamped_tls = (tls_work > 0x7FFFFFFFLL) ? 0x7FFFFFFF : (int)tls_work;
         int eff_tls = 1;
         if (tls_count > 0) {
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-            ngspice_arm64_ensure_big_first();
-#endif
+            ngspice_ensure_big_first();
             ngspice_note_circuit_work(ckt, clamped_tls, nz);
             eff_tls = ngspice_get_circuit_omp_threads(ckt, clamped_tls, 128);
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-            eff_tls = ngspice_arm64_clamp_load_threads(eff_tls, size);
-#endif
+            eff_tls = ngspice_topo_clamp_load_threads(eff_tls, size);
         }
         int par_error = 0;
 
@@ -624,12 +406,10 @@ CKTload(CKTcircuit *ckt)
 
             #pragma omp parallel num_threads(eff_tls) reduction(|:par_error)
             {
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-                ngspice_arm64_heal_thread_affinity();
-#endif
+                ngspice_heal_thread_affinity();
                 if (want_latent) {
                     if (res_base != NULL && cap_unit != NULL) {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                         #pragma omp for schedule(guided, 4096) nowait
 #else
                         #pragma omp for schedule(static) nowait
@@ -637,7 +417,7 @@ CKTload(CKTcircuit *ckt)
                         for (int j = 0; j < nz; j++)
                             ax_main[j] = (res_base[j] + lat_dc[j]) + cap_ag0 * (cap_unit[j] + lat_cap[j]);
                     } else if (cap_unit != NULL) {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                         #pragma omp for schedule(guided, 4096) nowait
 #else
                         #pragma omp for schedule(static) nowait
@@ -645,7 +425,7 @@ CKTload(CKTcircuit *ckt)
                         for (int j = 0; j < nz; j++)
                             ax_main[j] = lat_dc[j] + cap_ag0 * (cap_unit[j] + lat_cap[j]);
                     } else if (res_base != NULL) {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                         #pragma omp for schedule(guided, 4096) nowait
 #else
                         #pragma omp for schedule(static) nowait
@@ -653,7 +433,7 @@ CKTload(CKTcircuit *ckt)
                         for (int j = 0; j < nz; j++)
                             ax_main[j] = (res_base[j] + lat_dc[j]) + cap_ag0 * lat_cap[j];
                     } else {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                         #pragma omp for schedule(guided, 4096) nowait
 #else
                         #pragma omp for schedule(static) nowait
@@ -662,7 +442,7 @@ CKTload(CKTcircuit *ckt)
                             ax_main[j] = lat_dc[j] + cap_ag0 * lat_cap[j];
                     }
                 } else if (res_base != NULL && cap_unit != NULL) {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                     #pragma omp for schedule(guided, 4096) nowait
 #else
                     #pragma omp for schedule(static) nowait
@@ -670,7 +450,7 @@ CKTload(CKTcircuit *ckt)
                     for (int j = 0; j < nz; j++)
                         ax_main[j] = res_base[j] + cap_ag0 * cap_unit[j];
                 } else if (cap_unit != NULL) {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                     #pragma omp for schedule(guided, 4096) nowait
 #else
                     #pragma omp for schedule(static) nowait
@@ -678,7 +458,7 @@ CKTload(CKTcircuit *ckt)
                     for (int j = 0; j < nz; j++)
                         ax_main[j] = cap_ag0 * cap_unit[j];
                 } else if (res_base != NULL) {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                     #pragma omp for schedule(guided, 4096) nowait
 #else
                     #pragma omp for schedule(static) nowait
@@ -686,7 +466,7 @@ CKTload(CKTcircuit *ckt)
                     for (int j = 0; j < nz; j++)
                         ax_main[j] = res_base[j];
                 } else {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                     #pragma omp for schedule(guided, 4096) nowait
 #else
                     #pragma omp for schedule(static) nowait
@@ -697,7 +477,7 @@ CKTload(CKTcircuit *ckt)
 
                 if (lat_rhs_dc != NULL) {
                     if (cap_rhs != NULL) {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                         #pragma omp for schedule(guided, 2048)
 #else
                         #pragma omp for schedule(static)
@@ -705,7 +485,7 @@ CKTload(CKTcircuit *ckt)
                         for (int j = 0; j < rhs_len; j++)
                             rhs_main[j] = cap_rhs[j] + lat_rhs_dc[j] + cap_ag0 * lat_rhs_cap[j];
                     } else {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                         #pragma omp for schedule(guided, 2048)
 #else
                         #pragma omp for schedule(static)
@@ -714,7 +494,7 @@ CKTload(CKTcircuit *ckt)
                             rhs_main[j] = lat_rhs_dc[j] + cap_ag0 * lat_rhs_cap[j];
                     }
                 } else if (cap_rhs != NULL) {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                     #pragma omp for schedule(guided, 2048)
 #else
                     #pragma omp for schedule(static)
@@ -722,7 +502,7 @@ CKTload(CKTcircuit *ckt)
                     for (int j = 0; j < rhs_len; j++)
                         rhs_main[j] = cap_rhs[j];
                 } else {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                     #pragma omp for schedule(guided, 2048)
 #else
                     #pragma omp for schedule(static)
@@ -778,9 +558,7 @@ CKTload(CKTcircuit *ckt)
 
             #pragma omp parallel num_threads(eff_tls) reduction(|:par_error)
             {
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-                ngspice_arm64_heal_thread_affinity();
-#endif
+                ngspice_heal_thread_affinity();
                 int tid = omp_get_thread_num();
                 double * restrict my_ax  = ax_tls_base  + (size_t)tid * ax_stride;
                 double * restrict my_rhs = rhs_tls_base + (size_t)tid * rhs_stride;
@@ -801,7 +579,7 @@ CKTload(CKTcircuit *ckt)
                 #pragma omp barrier
 
                 /* Cache-tiled deterministic parallel reduction (t = 0 .. eff_tls-1) */
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                 #pragma omp for schedule(guided, 16) nowait
 #else
                 #pragma omp for schedule(static) nowait
@@ -845,7 +623,7 @@ CKTload(CKTcircuit *ckt)
                             ax_main[j] += src[j];
                     }
                 }
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                 #pragma omp for schedule(guided, 16)
 #else
                 #pragma omp for schedule(static)
@@ -892,28 +670,22 @@ CKTload(CKTcircuit *ckt)
             km->KLUmatrixStep0Valid = 0;
             /* Match circuit team size so pool->last_team never thrashes between cktload and DEVload! */
             int init_work = (nz / 16 > (int)state_work) ? (nz / 16) : (int)state_work;
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-            ngspice_arm64_ensure_big_first();
-#endif
+            ngspice_ensure_big_first();
             ngspice_note_circuit_work(ckt, init_work, nz);
             int eff_init = ngspice_get_circuit_omp_threads(ckt, init_work, 4096);
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-            eff_init = ngspice_arm64_clamp_load_threads(eff_init, size);
-#endif
+            eff_init = ngspice_topo_clamp_load_threads(eff_init, size);
             if (eff_init <= 1) eff_init = 2;
 
             #pragma omp parallel num_threads(eff_init) reduction(|:par_error)
             {
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-                ngspice_arm64_heal_thread_affinity();
-#endif
+                ngspice_heal_thread_affinity();
                 for (int k = 0; k < state_count; k++) {
                     int di = state_devs[k];
                     int e = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, NULL, NULL);
                     if (e) par_error |= e;
                 }
                 if (res_base != NULL && cap_unit != NULL) {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                     #pragma omp for schedule(guided, 4096) nowait
 #else
                     #pragma omp for schedule(static) nowait
@@ -921,7 +693,7 @@ CKTload(CKTcircuit *ckt)
                     for (int j = 0; j < nz; j++)
                         ax_main[j] = res_base[j] + cap_ag0 * cap_unit[j];
                 } else if (cap_unit != NULL) {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                     #pragma omp for schedule(guided, 4096) nowait
 #else
                     #pragma omp for schedule(static) nowait
@@ -929,7 +701,7 @@ CKTload(CKTcircuit *ckt)
                     for (int j = 0; j < nz; j++)
                         ax_main[j] = cap_ag0 * cap_unit[j];
                 } else if (res_base != NULL) {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                     #pragma omp for schedule(guided, 4096) nowait
 #else
                     #pragma omp for schedule(static) nowait
@@ -937,7 +709,7 @@ CKTload(CKTcircuit *ckt)
                     for (int j = 0; j < nz; j++)
                         ax_main[j] = res_base[j];
                 } else {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                     #pragma omp for schedule(guided, 4096) nowait
 #else
                     #pragma omp for schedule(static) nowait
@@ -946,7 +718,7 @@ CKTload(CKTcircuit *ckt)
                         ax_main[j] = 0.0;
                 }
                 if (cap_rhs != NULL) {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                     #pragma omp for schedule(guided, 2048)
 #else
                     #pragma omp for schedule(static)
@@ -954,7 +726,7 @@ CKTload(CKTcircuit *ckt)
                     for (int j = 0; j < rhs_len; j++)
                         rhs_main[j] = cap_rhs[j];
                 } else {
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
                     #pragma omp for schedule(guided, 2048)
 #else
                     #pragma omp for schedule(static)
@@ -1713,9 +1485,7 @@ CKTloadRhsOnly(CKTcircuit *ckt)
                 double * restrict rcb = km->KLUmatrixAxResCapBase;
                 #pragma omp parallel if(nz >= 65536)
                 {
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-                    ngspice_arm64_heal_thread_affinity();
-#endif
+                    ngspice_heal_thread_affinity();
                     if (want_latent) {
                         if (res_base != NULL && cap_unit != NULL) {
                             #pragma omp for schedule(guided, 4096)
@@ -1759,9 +1529,7 @@ CKTloadRhsOnly(CKTcircuit *ckt)
         if (lat_rhs_dc != NULL) {
             #pragma omp parallel if(rhs_len >= 65536)
             {
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-                ngspice_arm64_heal_thread_affinity();
-#endif
+                ngspice_heal_thread_affinity();
                 if (cap_rhs != NULL) {
                     #pragma omp for schedule(guided, 2048)
                     for (int j = 0; j < rhs_len; j++)
@@ -1879,10 +1647,8 @@ CKTloadRhsOnly(CKTcircuit *ckt)
                     }
                     #pragma omp parallel if(n >= 32768)
                     {
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-                        ngspice_arm64_heal_thread_affinity();
-#endif
-#if defined(__aarch64__)
+                        ngspice_heal_thread_affinity();
+#if ARCH_IS_MULTI_CORE_CLASS
                         #pragma omp for schedule(guided, 2048)
 #else
                         #pragma omp for schedule(static)
@@ -1901,10 +1667,8 @@ CKTloadRhsOnly(CKTcircuit *ckt)
                         double * restrict xpr = km->KLUmatrixRhsIncXprev;
                         #pragma omp parallel
                         {
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-                            ngspice_arm64_heal_thread_affinity();
-#endif
-#if defined(__aarch64__)
+                            ngspice_heal_thread_affinity();
+#if ARCH_IS_MULTI_CORE_CLASS
                             #pragma omp for schedule(guided, 256)
 #else
                             #pragma omp for schedule(static)
@@ -2002,14 +1766,10 @@ CKTloadRhsOnly(CKTcircuit *ckt)
     int clamped_tls = (tls_work > 0x7FFFFFFFLL) ? 0x7FFFFFFF : (int)tls_work;
     int eff_tls = 1;
     if (tls_count > 0) {
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-        ngspice_arm64_ensure_big_first();
-#endif
+        ngspice_ensure_big_first();
         ngspice_note_circuit_work(ckt, clamped_tls, (int)nz);
         eff_tls = ngspice_get_circuit_omp_threads(ckt, clamped_tls, 512);
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-        eff_tls = ngspice_arm64_clamp_load_threads(eff_tls, size);
-#endif
+        eff_tls = ngspice_topo_clamp_load_threads(eff_tls, size);
     }
 
 #if NGSPICE_OPT_BSIM4_SIMD
@@ -2033,9 +1793,7 @@ CKTloadRhsOnly(CKTcircuit *ckt)
         int par_error = 0;
         #pragma omp parallel num_threads(eff_tls) reduction(|:par_error)
         {
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-            ngspice_arm64_heal_thread_affinity();
-#endif
+            ngspice_heal_thread_affinity();
             for (int k = 0; k < tls_count; k++) {
                 int di = tls_devs[k];
                 if (ckt_can_direct_stamp_dev(ckt, di)) {
@@ -2071,9 +1829,7 @@ CKTloadRhsOnly(CKTcircuit *ckt)
         int par_error = 0;
         #pragma omp parallel num_threads(eff_tls) reduction(|:par_error)
         {
-#if defined(__aarch64__) && defined(__linux__) && defined(USE_OMP)
-            ngspice_arm64_heal_thread_affinity();
-#endif
+            ngspice_heal_thread_affinity();
             int tid = omp_get_thread_num();
             double * restrict my_rhs = rhs_tls_base + (size_t)tid * rhs_stride;
             memset(my_rhs, 0, rhs_zero_bytes);
@@ -2088,7 +1844,7 @@ CKTloadRhsOnly(CKTcircuit *ckt)
                 if (e) par_error |= e;
             }
             #pragma omp barrier
-#if defined(__aarch64__)
+#if ARCH_IS_MULTI_CORE_CLASS
             #pragma omp for schedule(guided, 16)
 #else
             #pragma omp for schedule(static)

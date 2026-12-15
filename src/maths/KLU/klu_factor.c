@@ -8,11 +8,11 @@
 
 #include <string.h>
 #include "klu_internal.h"
-#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
 #include <omp.h>
 #endif
 
-#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
 static void klu_sort_col_pairs (Int *idx, double *val, Int len, Int *ti, double *tv)
 {
     if (len <= 1) return ;
@@ -128,7 +128,7 @@ static void factor2
         Pinv [k] = EMPTY ;
     }
 #endif
-#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
     #pragma omp parallel for schedule(static) if(n >= 16384)
 #endif
     for (k = 0 ; k < n ; k++)
@@ -177,7 +177,7 @@ static void factor2
     /* factor each block using klu */
     /* ---------------------------------------------------------------------- */
 
-#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
     int fac_max_t = omp_get_max_threads () ;
     if (n >= 16384 && nblocks >= 64 && fac_max_t > 1 && !omp_in_parallel () &&
         !Common->halt_if_singular)
@@ -602,7 +602,7 @@ static void factor2
             /* the local pivot row permutation Pblock is no longer needed */
         }
     }
-#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
 factor_blocks_done: ;
 #endif
     ASSERT (nzoff == Offp [n]) ;
@@ -621,7 +621,7 @@ factor_blocks_done: ;
         Pinv [k] = EMPTY ;
     }
 #endif
-#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
     #pragma omp parallel for schedule(static) if(n >= 16384)
 #endif
     for (k = 0 ; k < n ; k++)
@@ -636,14 +636,14 @@ factor_blocks_done: ;
     /* permute scale factors Rs according to pivotal row order */
     if (scale > 0)
     {
-#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
         #pragma omp parallel for schedule(static) if(n >= 16384)
 #endif
         for (k = 0 ; k < n ; k++)
         {
             REAL (X [k]) = Rs [Pnum [k]] ;
         }
-#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
         #pragma omp parallel for schedule(static) if(n >= 16384)
 #endif
         for (k = 0 ; k < n ; k++)
@@ -656,7 +656,7 @@ factor_blocks_done: ;
     ASSERT (KLU_valid (n, Offp, Offi, Offx)) ;
 
     /* apply the pivot row permutations to the off-diagonal entries */
-#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
     #pragma omp parallel for schedule(static) if(nzoff >= 16384)
 #endif
     for (p = 0 ; p < nzoff ; p++)
@@ -665,7 +665,7 @@ factor_blocks_done: ;
         Offi [p] = Pinv [Offi [p]] ;
     }
 
-#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
     /* Sort (Ui, Ux) and (Li, Lx) in strictly increasing row-index order for
      * large matrices (n >= 2048, lnz+unz >= 100k): improves Lsolve/Usolve/refactor
      * cache locality and places subtree dependencies before monotonic separator
@@ -984,7 +984,7 @@ KLU_numeric *KLU_factor         /* returns NULL if error, or a valid
         /* successful non-singular factorization */
         Common->numerical_rank = n ;
         Common->singular_col = n ;
-#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
         klu_solve_sched_build (Numeric, Symbolic, Common) ;
 #endif
     }

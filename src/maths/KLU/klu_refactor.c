@@ -10,49 +10,32 @@
 
 #include <string.h>
 #include <stdint.h>
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#include "klu_internal.h"
+#include "ngspice/opt_omp.h"
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
 #include <arm_neon.h>
 #endif
-#include "klu_internal.h"
-#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
 #include <omp.h>
-#if defined(__linux__) || defined(__APPLE__)
-#include <sched.h>
-#endif
-#if defined(__x86_64__)
 #define KLU_REFACTOR_SPIN_PAUSE(cnt) do { \
-    __builtin_ia32_pause () ; \
-    if ((++(cnt) & 2047u) == 0u) sched_yield () ; \
+    ++(cnt) ; \
+    ngspice_cpu_relax ((unsigned int)(cnt), 2047u) ; \
 } while (0)
-#elif defined(__aarch64__)
-#define KLU_REFACTOR_SPIN_PAUSE(cnt) do { \
-    __asm__ __volatile__ ("isb" ::: "memory") ; \
-    if ((++(cnt) & 2047u) == 0u) sched_yield () ; \
-} while (0)
-#else
-#define KLU_REFACTOR_SPIN_PAUSE(cnt) do { (void) ++(cnt) ; } while (0)
-#endif
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
 #endif
-#if defined(__aarch64__) && defined(__linux__) && defined(_OPENMP)
-extern void ngspice_arm64_heal_thread_affinity (void) __attribute__((weak)) ;
-#define KLU_REF_HEAL_AFFINITY() do { \
-    if (ngspice_arm64_heal_thread_affinity) ngspice_arm64_heal_thread_affinity () ; \
-} while (0)
-#else
-#define KLU_REF_HEAL_AFFINITY() ((void) 0)
-#endif
+#define KLU_REF_HEAL_AFFINITY() ngspice_heal_thread_affinity ()
 #include "klu_sptrsv.h"
 #include "klu_jit_x64.h"
+#include "klu_dense_tail_host.h"
 
 #if !defined(COMPLEX) && NGSPICE_OPT_GENERAL
 static inline void klu_scatter_sub (double * restrict Xr, const Int * restrict Lir,
                                     const double * restrict Lxr, double ujk, Int llen)
 {
     Int p = 0 ;
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
     /* 12-way unrolled indirect scatter saturates Cortex-X925's 6 FP pipes + 4 load pipes */
     for ( ; p + 11 < llen ; p += 12)
     {
@@ -108,7 +91,7 @@ static inline void klu_scatter_sub (double * restrict Xr, const Int * restrict L
 }
 #endif
 
-#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
 
 static inline uint64_t klu_dbl_bits (double x)
 {
@@ -141,7 +124,7 @@ static inline void klu_scatter_sub_sorted (double * restrict Xr, const Int * res
                                            const double * restrict Lxr, double ujk, Int llen)
 {
     Int p = 0 ;
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
     if (llen >= 2)
     {
         const float64x2_t vu = vdupq_n_f64 (ujk) ;
@@ -318,7 +301,7 @@ static inline void klu_scatter_delta_sorted
 )
 {
     Int p = 0 ;
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
     if (llen >= 2)
     {
         const float64x2_t vun = vdupq_n_f64 (u_new) ;
@@ -479,6 +462,11 @@ typedef struct
     Int n_active_seps ;
     Int pad_cursor [15] ;
     Int next_sep_cursor ;       /* 64B-isolated dynamic wavefront cursor */
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+    KLUDenseTailHandle dense_tail ;
+    Int n_active_pre ;
+    int use_dense_tail ;
+#endif
 } KLUSepSched ;
 
 typedef struct
@@ -546,11 +534,7 @@ static inline void klu_par_spin_lock (void)
 {
     while (__atomic_test_and_set (&g_klu_par_lock, __ATOMIC_ACQUIRE))
     {
-#if defined(__x86_64__)
-        __builtin_ia32_pause () ;
-#elif defined(__aarch64__)
-        __asm__ __volatile__ ("isb" ::: "memory") ;
-#endif
+        ngspice_cpu_relax (0u, 0u) ;
     }
 }
 
@@ -597,6 +581,9 @@ static void klu_par_sched_destroy (KLUParSched *ps)
             free (ps->seps [i].sep_Ux_prev) ;
             free (ps->seps [i].sep_a_off) ;
             free (ps->seps [i].sep_A_prev) ;
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+            klu_dense_tail_free (&ps->seps [i].dense_tail) ;
+#endif
         }
         free (ps->seps) ;
     }
@@ -628,6 +615,10 @@ static void klu_par_invalidate_lx_prev (klu_numeric *Numeric)
         {
             g_klu_par_table [i]->lx_prev_valid = 0 ;
             g_klu_par_table [i]->approx_dirty = 0 ;
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+            for (Int gi = 0 ; gi < g_klu_par_table [i]->n_seps ; gi++)
+                klu_dense_tail_invalidate (&g_klu_par_table [i]->seps [gi].dense_tail) ;
+#endif
             break ;
         }
     }
@@ -948,6 +939,11 @@ static KLUParSched *klu_par_sched_build (KLU_symbolic *Symbolic, KLU_numeric *Nu
                 }
                 ss->sep_up_start [si] = fst ;
             }
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+            (void) klu_dense_tail_build_handle (
+                &ss->dense_tail, LU, Lip, Llen, Uip, Ulen,
+                nk, n_sep, ss->sep_cols, all_sorted, ps->max_threads) ;
+#endif
         }
 
         Int *root_cnt   = (Int *) calloc ((size_t) nk, sizeof (Int)) ;
@@ -1199,6 +1195,10 @@ static KLUParSched *klu_par_sched_get_or_create (KLU_symbolic *Symbolic, KLU_num
         free (found->thr_X) ;
         found->thr_X = new_X ;
         found->max_threads = req_threads ;
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+        for (Int gi = 0 ; gi < found->n_seps ; gi++)
+            klu_dense_tail_resize (&found->seps [gi].dense_tail, req_threads) ;
+#endif
     }
     return found ;
 }
@@ -1538,7 +1538,7 @@ static inline int klu_par_refactor_col
             else if (use_inc)
             {
                 p = 0 ;
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
                 if (li_sorted && llen >= 12)
                 {
                     const float64x2_t vinv = vdupq_n_f64 (inv_ukk) ;
@@ -1630,7 +1630,7 @@ static inline int klu_par_refactor_col
             else
             {
                 p = 0 ;
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
                 if (li_sorted && llen >= 12)
                 {
                     const float64x2_t vinv = vdupq_n_f64 (inv_ukk) ;
@@ -2138,9 +2138,12 @@ static Int klu_refactor_parallel_exec
     int prof = ps->prof_enabled ;
     double t_p0 = prof ? omp_get_wtime () : 0.0 ;
     double t_p1 = 0.0, t_p2 = 0.0, t_p3 = 0.0 ;
+    int shared_dt_approx = 0 ;
+    omp_set_schedule (ngspice_topo_is_hybrid () ? omp_sched_guided : omp_sched_static, 1024) ;
 
     #pragma omp parallel num_threads(eff_threads) \
         reduction(min:min_sing_col) \
+        reduction(|:shared_dt_approx) \
         reduction(+:rcut_cols, valcut_cols, sepskip_cols, delta_cols, delta_up_used, delta_up_tot)
     {
         KLU_REF_HEAL_AFFINITY () ;
@@ -2162,11 +2165,7 @@ static Int klu_refactor_parallel_exec
             double * restrict Offx_csr = (solve_sched != NULL) ? solve_sched->Offx_csr : NULL ;
             Int my_bdirty = 0 ;
 
-#if defined(__aarch64__)
-            #pragma omp for schedule(guided, 1024) nowait
-#else
-            #pragma omp for schedule(static, 1024) nowait
-#endif
+            #pragma omp for schedule(runtime) nowait
             for (Int oldcol = 0 ; oldcol < n ; oldcol++)
             {
                 Int p0 = Ap [oldcol], p1 = Ap [oldcol + 1] ;
@@ -2400,10 +2399,16 @@ static Int klu_refactor_parallel_exec
                             ss->next_sep_cursor = 0 ;
                             ss->n_active_seps = n_sep ;
                         }
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+                        Int sep_lim_1 = klu_dense_tail_active (&ss->dense_tail)
+                            ? ss->dense_tail.meta.si_start : n_sep ;
+#else
+                        Int sep_lim_1 = n_sep ;
+#endif
                         for (;;)
                         {
                             Int si = __atomic_fetch_add (&ss->next_sep_cursor, 1, __ATOMIC_RELAXED) ;
-                            if (si >= n_sep) break ;
+                            if (si >= sep_lim_1) break ;
                             if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED))
                             {
                                 __atomic_store_n (&ss->sep_done [(size_t) si * 16u], cur_epoch, __ATOMIC_RELEASE) ;
@@ -2418,6 +2423,25 @@ static Int klu_refactor_parallel_exec
                                 NULL, NULL, NULL) ;
                         }
                         #pragma omp barrier
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+                        if (klu_dense_tail_active (&ss->dense_tail) &&
+                            !(halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)))
+                        {
+                            int dt_approx = 0 ;
+                            ss->dense_tail.ops->exec_omp (
+                                ss->dense_tail.ctx, tid, eff_threads, k1, nk, LU,
+                                Lip, Llen, Uip, Ulen, ref_blk_col, ref_blk_p, ref_blk_row,
+                                Ai, Az, invRs, scale_pos, Udiag, ref_inv_udiag,
+                                0, 0.0, NULL, NULL, NULL,
+                                NULL, NULL, ss->sep_Ux_prev, ss->sep_ux_off,
+                                ss->sep_A_prev, ss->sep_a_off,
+                                ss->sep_done, cur_epoch, Xr,
+                                halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
+                                &dt_approx) ;
+                            if (dt_approx) shared_dt_approx = 1 ;
+                            if (tid == 0) my_ft2 += ss->dense_tail.meta.S ;
+                        }
+#endif
                     }
                     if (my_ft2 > 0)
                         __atomic_fetch_add (&shared_factored_t2, my_ft2, __ATOMIC_RELAXED) ;
@@ -2669,10 +2693,31 @@ static Int klu_refactor_parallel_exec
                             }
                             ss->n_active_seps = n_act ;
                             ss->next_sep_cursor = 0 ;
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+                            ss->n_active_pre = n_act ;
+                            ss->use_dense_tail = 0 ;
+                            if (klu_dense_tail_active (&ss->dense_tail) && n_act > 0)
+                            {
+                                Int pre = 0 ;
+                                Int si_st = ss->dense_tail.meta.si_start ;
+                                while (pre < n_act && active_seps [pre] < si_st) pre++ ;
+                                if (n_act - pre > 0)
+                                {
+                                    ss->n_active_pre = pre ;
+                                    ss->use_dense_tail = 1 ;
+                                }
+                            }
+#endif
                         }
                         /* Implicit barrier at end of omp single */
 
                         Int n_act = ss->n_active_seps ;
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+                        Int n_act_pre = ss->use_dense_tail ? ss->n_active_pre : n_act ;
+                        int do_dense_tail = ss->use_dense_tail ;
+#else
+                        Int n_act_pre = n_act ;
+#endif
                         if (n_act > 0)
                         {
                             if (use_inc_t2)
@@ -2684,7 +2729,7 @@ static Int klu_refactor_parallel_exec
                                 for (;;)
                                 {
                                     Int idx = __atomic_fetch_add (&ss->next_sep_cursor, 1, __ATOMIC_RELAXED) ;
-                                    if (idx >= n_act) break ;
+                                    if (idx >= n_act_pre) break ;
                                     Int si = ss->active_seps [idx] ;
                                     if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED))
                                     {
@@ -2737,7 +2782,7 @@ static Int klu_refactor_parallel_exec
                                 for (;;)
                                 {
                                     Int idx = __atomic_fetch_add (&ss->next_sep_cursor, 1, __ATOMIC_RELAXED) ;
-                                    if (idx >= n_act) break ;
+                                    if (idx >= n_act_pre) break ;
                                     Int si = ss->active_seps [idx] ;
                                     if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED))
                                     {
@@ -2754,6 +2799,30 @@ static Int klu_refactor_parallel_exec
                                 }
                             }
                             #pragma omp barrier
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+                            if (do_dense_tail && klu_dense_tail_active (&ss->dense_tail) &&
+                                !(halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)))
+                            {
+                                int dt_approx = 0 ;
+                                ss->dense_tail.ops->exec_omp (
+                                    ss->dense_tail.ctx, tid, eff_threads, k1, nk, LU,
+                                    Lip, Llen, Uip, Ulen, ref_blk_col, ref_blk_p, ref_blk_row,
+                                    Ai, Az_eff, invRs, scale_pos, Udiag, ref_inv_udiag,
+                                    (use_inc_t2 && use_rel) ? 1 : 0, lx_rel,
+                                    lx_prev_arr, loff_arr, a_dirty_b,
+                                    col_dirty, lfdr_b, ss->sep_Ux_prev, ss->sep_ux_off,
+                                    ss->sep_A_prev, ss->sep_a_off,
+                                    ss->sep_done, cur_epoch, Xr,
+                                    halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
+                                    &dt_approx) ;
+                                if (dt_approx) shared_dt_approx = 1 ;
+                                if (tid == 0) my_ft2 += ss->dense_tail.meta.S ;
+                            }
+                            else if (tid == 0 && klu_dense_tail_active (&ss->dense_tail))
+                            {
+                                klu_dense_tail_invalidate (&ss->dense_tail) ;
+                            }
+#endif
                         }
                     }
                     if (my_ft2 > 0)
@@ -3001,10 +3070,16 @@ static Int klu_refactor_parallel_exec
                     ss->n_active_seps = n_sep ;
                 }
 
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+                Int sep_lim_3 = klu_dense_tail_active (&ss->dense_tail)
+                    ? ss->dense_tail.meta.si_start : n_sep ;
+#else
+                Int sep_lim_3 = n_sep ;
+#endif
                 for (;;)
                 {
                     Int si = __atomic_fetch_add (&ss->next_sep_cursor, 1, __ATOMIC_RELAXED) ;
-                    if (si >= n_sep) break ;
+                    if (si >= sep_lim_3) break ;
                     if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED))
                     {
                         __atomic_store_n (&ss->sep_done [(size_t) si * 16u], cur_epoch, __ATOMIC_RELEASE) ;
@@ -3019,6 +3094,24 @@ static Int klu_refactor_parallel_exec
                         NULL, NULL, NULL) ;
                 }
                 #pragma omp barrier
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+                if (klu_dense_tail_active (&ss->dense_tail) &&
+                    !(halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)))
+                {
+                    int dt_approx = 0 ;
+                    ss->dense_tail.ops->exec_omp (
+                        ss->dense_tail.ctx, tid, eff_threads, k1, nk, LU,
+                        Lip, Llen, Uip, Ulen, ref_blk_col, ref_blk_p, ref_blk_row,
+                        Ai, Az, invRs, scale_pos, Udiag, ref_inv_udiag,
+                        0, 0.0, NULL, NULL, NULL,
+                        NULL, NULL, ss->sep_Ux_prev, ss->sep_ux_off,
+                        ss->sep_A_prev, ss->sep_a_off,
+                        ss->sep_done, cur_epoch, Xr,
+                        halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
+                        &dt_approx) ;
+                    if (dt_approx) shared_dt_approx = 1 ;
+                }
+#endif
             }
             if (prof && tid == 0) t_p3 = omp_get_wtime () ;
 
@@ -3197,6 +3290,10 @@ static Int klu_refactor_parallel_exec
         Numeric->ref_prev_valid = 0 ;
         ps->lx_prev_valid = 0 ;
         ps->approx_dirty = 0 ;
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+        for (Int gi = 0 ; gi < ps->n_seps ; gi++)
+            klu_dense_tail_invalidate (&ps->seps [gi].dense_tail) ;
+#endif
         if (halt_if_sing)
         {
             Numeric->ref_inv_udiag_valid = 0 ;
@@ -3208,6 +3305,10 @@ static Int klu_refactor_parallel_exec
         Numeric->ref_prev_valid = 0 ;
         ps->lx_prev_valid = 0 ;
         ps->approx_dirty = 0 ;
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+        for (Int gi = 0 ; gi < ps->n_seps ; gi++)
+            klu_dense_tail_invalidate (&ps->seps [gi].dense_tail) ;
+#endif
     }
     else
     {
@@ -3225,8 +3326,10 @@ static Int klu_refactor_parallel_exec
             else if (shared_block_dirty > 0)
                 ps->lx_prev_valid = 0 ;
         }
-        /* KLU-C3: Keep approx_dirty=1 whenever approximate az_rel/lx_rel pruning was used! */
-        if (!use_inc)
+        /* KLU-C3: Keep approx_dirty=1 whenever approximate az_rel/lx_rel or GPU FP32/Ozaki ran! */
+        if (shared_dt_approx)
+            ps->approx_dirty = 1 ;
+        else if (!use_inc)
             ps->approx_dirty = 0 ;
         else if (use_rel)
             ps->approx_dirty = 1 ;
@@ -3240,7 +3343,13 @@ static Int klu_refactor_parallel_exec
     return (TRUE) ;
 }
 
-#endif /* !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP) */
+#elif !defined(COMPLEX) && !defined(DLONG)
+int klu_par_refactor_is_approx (klu_numeric *Numeric)
+{
+    (void) Numeric ;
+    return 0 ;
+}
+#endif /* !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR */
 
 
 /* ========================================================================== */
@@ -3498,13 +3607,12 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
     int have_ref_map = 0 ;
 #endif
 
-#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
     if (!par_disabled && n >= 2048 && scale >= 0 && have_ref_map &&
         (long long) Numeric->lnz + (long long) Numeric->unz >= 100000LL &&
         ((!omp_in_parallel () && g_klu_dd_sub_threads != 1) || g_klu_dd_sub_threads > 1))
     {
         int max_t = (g_klu_dd_sub_threads > 0) ? g_klu_dd_sub_threads : omp_get_max_threads () ;
-#if defined(__aarch64__) && defined(__linux__)
         if (g_klu_dd_sub_threads <= 0 && max_t > 1)
         {
             static int s_klu_max_t_init = 0 ;
@@ -3521,43 +3629,80 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
             }
             else
             {
-                /* N1X big.LITTLE cluster clamp: keep small/medium (n <= 8192) inside
-                 * Cluster-1's 5 X925s (16 MiB L3), and large/SLS (n > 8192) on the
-                 * 10 X925 big cores (avoiding A725 straggler barriers at 15t/20t). */
-                int a64_cap = (n <= 8192) ? 5 : 10 ;
-                if (max_t > a64_cap) max_t = a64_cap ;
+                /* Multi-LLC & hybrid clamp: keep small/medium (n <= 8192) inside a
+                 * single LLC domain when active CPUs span multiple LLCs (incl. big-only
+                 * multi-cluster pins like N1X 15-19,5-9), and clamp large/SLS to big
+                 * cores only on true hybrid CPU sets (homogeneous servers unclamped!). */
+                const OptPlatformTopology *topo = ngspice_get_topo () ;
+                if (n <= 8192 && topo->primary_llc_big_cores > 0 &&
+                    topo->primary_llc_big_cores < topo->total_phys_cores)
+                {
+                    if (max_t > topo->primary_llc_big_cores)
+                        max_t = topo->primary_llc_big_cores ;
+                }
+                else if (topo->is_hybrid && topo->big_core_count > 0)
+                {
+                    if (max_t > topo->big_core_count)
+                        max_t = topo->big_core_count ;
+                }
             }
         }
+        int allow_1t_dt = 0 ;
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+        if (max_t == 1 && n >= 100000 &&
+            (long long) Numeric->lnz + (long long) Numeric->unz >= 5000000LL &&
+            klu_dense_tail_allow_1t_entry ())
+        {
+            allow_1t_dt = 1 ;
+        }
 #endif
-        if (max_t > 1 || (max_t == 1 && use_partial))
+        if (max_t > 1 || (max_t == 1 && (use_partial || allow_1t_dt)))
         {
             KLUParSched *ps = klu_par_sched_get_or_create (Symbolic, Numeric, max_t) ;
             if (ps != NULL && ps->total_work >= 250000LL)
             {
-                int eff_t = 1 ;
-                if (max_t > 1)
+                int run_1t = 1 ;
+                if (max_t == 1 && !use_partial && allow_1t_dt)
                 {
-                    long long w_cap = ps->total_work / 120000LL ;
-                    if (w_cap < 2) w_cap = 2 ;
-                    eff_t = (w_cap < (long long) max_t) ? (int) w_cap : max_t ;
-                    if (n < 100000 && ps->total_work < 500000000LL)
+                    run_1t = 0 ;
+#ifdef KLU_HAVE_DENSE_TAIL_HOST
+                    for (Int gi = 0 ; gi < ps->n_seps ; gi++)
                     {
-                        if (eff_t > 32) eff_t = 32 ;
+                        if (klu_dense_tail_active (&ps->seps [gi].dense_tail))
+                        {
+                            run_1t = 1 ;
+                            break ;
+                        }
                     }
-                    else if (ps->total_work < 100000000LL && eff_t > 32) eff_t = 32 ;
-                    else if (ps->total_work < 2000000000LL && eff_t > 48) eff_t = 48 ;
-                    else if (ps->total_work < 4000000000LL && eff_t > 64) eff_t = 64 ;
-                    else if (eff_t > 128) eff_t = 128 ;
-                }
-                Int par_ret = klu_refactor_parallel_exec (Ap, Ai, Az, Symbolic, Numeric,
-                    Common, ps, eff_t, use_partial, inc_disabled, partial_disabled) ;
-#if defined(KLU_JIT_X64_AVAILABLE)
-                if (par_ret && Common->status == KLU_OK)
-                {
-                    klu_jit_post_std_refactor (Ap, Ai, Ax, Symbolic, Numeric, Common) ;
-                }
 #endif
-                return par_ret ;
+                }
+                if (max_t > 1 || run_1t)
+                {
+                    int eff_t = 1 ;
+                    if (max_t > 1)
+                    {
+                        long long w_cap = ps->total_work / 120000LL ;
+                        if (w_cap < 2) w_cap = 2 ;
+                        eff_t = (w_cap < (long long) max_t) ? (int) w_cap : max_t ;
+                        if (n < 100000 && ps->total_work < 500000000LL)
+                        {
+                            if (eff_t > 32) eff_t = 32 ;
+                        }
+                        else if (ps->total_work < 100000000LL && eff_t > 32) eff_t = 32 ;
+                        else if (ps->total_work < 2000000000LL && eff_t > 48) eff_t = 48 ;
+                        else if (ps->total_work < 4000000000LL && eff_t > 64) eff_t = 64 ;
+                        else if (eff_t > 128) eff_t = 128 ;
+                    }
+                    Int par_ret = klu_refactor_parallel_exec (Ap, Ai, Az, Symbolic, Numeric,
+                        Common, ps, eff_t, use_partial, inc_disabled, partial_disabled) ;
+#if defined(KLU_JIT_X64_AVAILABLE)
+                    if (par_ret && Common->status == KLU_OK)
+                    {
+                        klu_jit_post_std_refactor (Ap, Ai, Ax, Symbolic, Numeric, Common) ;
+                    }
+#endif
+                    return par_ret ;
+                }
             }
         }
     }
@@ -4347,7 +4492,7 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
     }
 #endif
 
-#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
     if (Common->status == KLU_OK)
     {
         klu_solve_sched_update (Numeric) ;

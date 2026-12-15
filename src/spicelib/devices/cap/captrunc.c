@@ -25,7 +25,7 @@ CAPtrunc(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
     int count = model->CAPfastCount;
     int ord = ckt->CKTorder;
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
     if (ckt->CKTterrCacheValid && (ord == 1 || ord == 2 || ord == 3) && count > 0) {
         if ((model->CAPmrStateLazy || CAPmrActiveTruncEnabled()) &&
             model->CAPmrHistValid && !model->CAPmrHasIc && model->CAPmrBuilt)

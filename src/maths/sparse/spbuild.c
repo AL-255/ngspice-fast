@@ -100,7 +100,7 @@ spClear(MatrixPtr Matrix)
     /* Begin `spClear'. */
     assert( IS_SPARSE( Matrix ) );
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
     /* Clear matrix linearly across contiguous element & fill-in slabs. */
     if (Matrix->PreviousMatrixWasComplex || Matrix->Complex)
     {
@@ -184,7 +184,7 @@ spClear(MatrixPtr Matrix)
 
     Matrix->Error = spOKAY;
     Matrix->Factored = NO;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
     Matrix->FlatFactored = 0;
 #endif
     Matrix->SingularCol = 0;
@@ -1231,7 +1231,7 @@ spInitialize(MatrixPtr Matrix, int (*pInit)(RealNumber*, void *InitInfo, int , i
 
     Matrix->Error = spOKAY;
     Matrix->Factored = NO;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
     Matrix->FlatFactored = 0;
 #endif
     Matrix->SingularCol = 0;

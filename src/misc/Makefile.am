@@ -23,6 +23,7 @@ libmisc_la_SOURCES = \
 		tilde.h		\
 		misc_time.c	\
 		misc_time.h	\
+		opt_runtime.c	\
 		wlist.c		\
 		util.c		\
 		util.h

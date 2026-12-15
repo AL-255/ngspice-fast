@@ -10,6 +10,7 @@
 #include "ngspice/ngspice.h"
 #include "ngspice/const.h"
 #include "ngspice/dstring.h"
+#include "ngspice/opt_runtime.h"
 
 #include <setjmp.h>
 #include <signal.h>
@@ -751,6 +752,9 @@ show_help(void)
            "  -p, --pipe                run in I/O pipe mode\n"
            "  -r, --rawfile=FILE        set the rawfile output\n"
            "      --soa-log=FILE        set the outputfile for SOA warnings\n"
+           "      --precompile=FILE     precompile PDK library to binary .nglib cache\n"
+           "      --opt-profile=NAME    select runtime optimization task profile\n"
+           "      --list-opt-profiles   list available --opt-profile presets and exit\n"
            "  -s, --server              run spice as a server process\n"
            "  -t, --term=TERM           set the terminal type\n"
            "  -h, --help                display this help and exit\n"
@@ -947,31 +951,39 @@ int main(int argc, char **argv)
 #endif
 
     const char *precompile_out = NULL;
+    const char *cli_opt_profile = NULL;
 
     /* --- Process command line options --- */
     for (;;) {
-        enum { soa_log = 1001, precompile_opt = 1002 };
+        enum {
+            soa_log = 1001,
+            precompile_opt = 1002,
+            opt_profile_opt = 1003,
+            list_opt_profiles_opt = 1004
+        };
 
         static struct option long_options[] = {
-            {"define",       required_argument, NULL, 'D'},
-            {"help",         no_argument,       NULL, 'h'},
-            {"version",      no_argument,       NULL, 'v'},
-            {"version-full", no_argument,       NULL, 'f'},
-            {"version-small", no_argument,      NULL, 256},
-            {"batch",        no_argument,       NULL, 'b'},
-            {"autorun",      no_argument,       NULL, 'a'},
-            {"circuitfile",  required_argument, NULL, 'c'},
-            {"interactive",  no_argument,       NULL, 'i'},
-            {"no-spiceinit", no_argument,       NULL, 'n'},
-            {"output",       required_argument, NULL, 'o'},
-            {"pipe",         no_argument,       NULL, 'p'},
-            {"completion",   no_argument,       NULL, 'q'},
-            {"rawfile",      required_argument, NULL, 'r'},
-            {"server",       no_argument,       NULL, 's'},
-            {"terminal",     required_argument, NULL, 't'},
-            {"soa-log",      required_argument, NULL, soa_log},
-            {"precompile",   required_argument, NULL, precompile_opt},
-            {NULL,           0,                 NULL, 0}
+            {"define",            required_argument, NULL, 'D'},
+            {"help",              no_argument,       NULL, 'h'},
+            {"version",           no_argument,       NULL, 'v'},
+            {"version-full",      no_argument,       NULL, 'f'},
+            {"version-small",     no_argument,       NULL, 256},
+            {"batch",             no_argument,       NULL, 'b'},
+            {"autorun",           no_argument,       NULL, 'a'},
+            {"circuitfile",       required_argument, NULL, 'c'},
+            {"interactive",       no_argument,       NULL, 'i'},
+            {"no-spiceinit",      no_argument,       NULL, 'n'},
+            {"output",            required_argument, NULL, 'o'},
+            {"pipe",              no_argument,       NULL, 'p'},
+            {"completion",        no_argument,       NULL, 'q'},
+            {"rawfile",           required_argument, NULL, 'r'},
+            {"server",            no_argument,       NULL, 's'},
+            {"terminal",          required_argument, NULL, 't'},
+            {"soa-log",           required_argument, NULL, soa_log},
+            {"precompile",        required_argument, NULL, precompile_opt},
+            {"opt-profile",       required_argument, NULL, opt_profile_opt},
+            {"list-opt-profiles", no_argument,       NULL, list_opt_profiles_opt},
+            {NULL,                0,                 NULL, 0}
         };
 
         int option_index = 0;
@@ -1008,6 +1020,8 @@ int main(int argc, char **argv)
 
         case 'v':       /* Version info */
             com_version(NULL);
+            ngspice_opt_init_from_env();
+            ngspice_opt_print_build_info(stdout);
             sp_shutdown(EXIT_INFO);
             break;
 
@@ -1015,6 +1029,8 @@ int main(int argc, char **argv)
         {
             wordlist wl = { "-f", NULL, NULL };
             com_version(&wl);
+            ngspice_opt_init_from_env();
+            ngspice_opt_print_build_info(stdout);
             sp_shutdown(EXIT_INFO);
         }
         break;
@@ -1113,6 +1129,15 @@ int main(int argc, char **argv)
             ft_batchmode = TRUE;
             break;
 
+        case opt_profile_opt:
+            cli_opt_profile = optarg;
+            break;
+
+        case list_opt_profiles_opt:
+            ngspice_opt_print_profiles(stdout);
+            sp_shutdown(EXIT_INFO);
+            break;
+
         case '?':
             break;
 
@@ -1120,6 +1145,13 @@ int main(int argc, char **argv)
             printf ("?? getopt returned character code 0%o ??\n", c);
         }
     }  /* --- End of command line option processing (While(1)-loop) --- */
+
+    if (cli_opt_profile) {
+        if (ngspice_opt_apply_profile(cli_opt_profile) != 0)
+            sp_shutdown(EXIT_BAD);
+    } else {
+        ngspice_opt_init_from_env();
+    }
 
 
     if (oflag) {   /* -o option has been set */

@@ -20,7 +20,7 @@
 #ifndef _KLU_JIT_ARM64_EMIT_H
 #define _KLU_JIT_ARM64_EMIT_H
 
-#if defined(__aarch64__) && defined(__linux__)
+#if defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__))
 
 /* Logical GP aliases matching x86-64 Tier-A caller code */
 #define GP_RDI 0   /* x0: arg0 (lu_val) */
@@ -907,5 +907,5 @@ static inline void anchor_resolve
     *out_disp = byte_off ;
 }
 
-#endif /* defined(__aarch64__) && defined(__linux__) */
+#endif /* defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__)) */
 #endif /* _KLU_JIT_ARM64_EMIT_H */

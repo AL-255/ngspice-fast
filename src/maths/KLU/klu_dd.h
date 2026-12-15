@@ -32,7 +32,8 @@
 #ifndef NGSPICE_KLU_DD_H
 #define NGSPICE_KLU_DD_H
 
-#if defined(KLU) && defined(USE_OMP) && NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_KLU_DD
+#include "ngspice/opt_omp.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -41,9 +42,10 @@
 #include <stdint.h>
 #include <time.h>
 #include <omp.h>
-#if defined(__AVX512F__)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_AVX512
 #include <immintrin.h>
-#elif defined(__aarch64__) && defined(__ARM_NEON)
+#define KLU_DD_AVX512 1
+#elif NGSPICE_OPT_SIMD && ARCH_HAS_NEON
 #include <arm_neon.h>
 #define KLU_DD_NEON 1
 static inline int dd_neon_all_zero8(float64x2_t v0, float64x2_t v1, float64x2_t v2, float64x2_t v3)
@@ -219,11 +221,7 @@ static inline void
 dd_spin_lock(void)
 {
     while (__atomic_test_and_set(&g_dd_lock, __ATOMIC_ACQUIRE)) {
-#if defined(__x86_64__)
-        __builtin_ia32_pause();
-#elif defined(__aarch64__)
-        __asm__ __volatile__("isb" ::: "memory");
-#endif
+        ngspice_cpu_relax(0u, 0u);
     }
 }
 
@@ -681,7 +679,7 @@ dd_klu_solve_batch_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
     const double * restrict Udiag = (const double *)Num->Udiag;
 
     /* 1. Permute & Row-Scale: X[k] = W[Pnum[k]] / Rs[k] */
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
     if (Rs != NULL) {
         for (int k = 0; k < n_d; k++) {
             __m512d v = _mm512_load_pd(W + (size_t)Pnum[k] * 8ULL);
@@ -738,7 +736,7 @@ dd_klu_solve_batch_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
 
         if (nk == 1) {
             double inv_u = 1.0 / Udiag[k1];
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
             __m512d vx = _mm512_mul_pd(_mm512_load_pd(X + (size_t)k1 * 8ULL), _mm512_set1_pd(inv_u));
             _mm512_store_pd(X + (size_t)k1 * 8ULL, vx);
 #elif defined(KLU_DD_NEON)
@@ -757,7 +755,7 @@ dd_klu_solve_batch_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
 
             /* Lower triangular solve L_b * y = x (column-oriented with AVX-512 zero-skip) */
             for (int j = 0; j < nk; j++) {
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
                 __m512d vxj = _mm512_load_pd(Xb + (size_t)j * 8ULL);
                 if (_mm512_cmp_pd_mask(vxj, v_zero, _CMP_NEQ_OQ) == 0)
                     continue;
@@ -808,7 +806,7 @@ dd_klu_solve_batch_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
 
             /* Upper triangular solve U_b * x = y (backward column-oriented with AVX-512 zero-skip) */
             for (int j = nk - 1; j >= 0; j--) {
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
                 __m512d vxj = _mm512_load_pd(Xb + (size_t)j * 8ULL);
                 if (_mm512_cmp_pd_mask(vxj, v_zero, _CMP_NEQ_OQ) == 0)
                     continue;
@@ -870,7 +868,7 @@ dd_klu_solve_batch_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
         /* Off-diagonal update: X[Offi[p]] -= Offx[p] * X[k] for k in [k1, k2) */
         if (block > 0 && Offp != NULL) {
             for (int k = k1; k < k2; k++) {
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
                 __m512d vxk = _mm512_load_pd(X + (size_t)k * 8ULL);
                 if (_mm512_cmp_pd_mask(vxk, v_zero, _CMP_NEQ_OQ) == 0)
                     continue;
@@ -913,7 +911,7 @@ dd_klu_solve_batch_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
     }
 
     /* 3. Unpermute columns: W[Q[k]] = X[k] */
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
     for (int k = 0; k < n_d; k++) {
         _mm512_store_pd(W + (size_t)Q[k] * 8ULL, _mm512_load_pd(X + (size_t)k * 8ULL));
     }
@@ -952,7 +950,7 @@ dd_dense_lu_avx512(int m, int m_pad, double * restrict A, double * restrict rsca
         double rs = 1.0 / rmax;
         rscale[i] = rs;
         int j = 0;
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
         __m512d vrs = _mm512_set1_pd(rs);
         for (; j + 8 <= m_pad; j += 8)
             _mm512_store_pd(ri + j, _mm512_mul_pd(_mm512_load_pd(ri + j), vrs));
@@ -983,7 +981,7 @@ dd_dense_lu_avx512(int m, int m_pad, double * restrict A, double * restrict rsca
             double *rk = A + (size_t)k * (size_t)m_pad;
             double *rp = A + (size_t)p_row * (size_t)m_pad;
             int j = 0;
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
             for (; j + 8 <= m_pad; j += 8) {
                 __m512d vk = _mm512_load_pd(rk + j);
                 __m512d vp = _mm512_load_pd(rp + j);
@@ -1031,7 +1029,7 @@ dd_dense_lu_avx512(int m, int m_pad, double * restrict A, double * restrict rsca
             if (lik == 0.0) continue;
             double * restrict ri = A + (size_t)i * (size_t)m_pad;
             int j = j_start;
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
             __m512d vlik = _mm512_set1_pd(lik);
             for (; j + 16 <= m; j += 16) {
                 __m512d a0 = _mm512_loadu_pd(ri + j);
@@ -1089,7 +1087,7 @@ dd_dense_solve_avx512(int m, int m_pad, const double * restrict A,
         const double * restrict ri = A + (size_t)i * (size_t)m_pad;
         double sum = 0.0;
         int j = 0;
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
         __m512d vacc = _mm512_setzero_pd();
         for (; j + 8 <= i; j += 8)
             vacc = _mm512_fmadd_pd(_mm512_load_pd(ri + j), _mm512_load_pd(x + j), vacc);
@@ -1120,7 +1118,7 @@ dd_dense_solve_avx512(int m, int m_pad, const double * restrict A,
         const double * restrict ri = A + (size_t)i * (size_t)m_pad;
         double sum = 0.0;
         int j = i + 1;
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
         __m512d vacc = _mm512_setzero_pd();
         for (; j + 8 <= m; j += 8)
             vacc = _mm512_fmadd_pd(_mm512_loadu_pd(ri + j), _mm512_loadu_pd(x + j), vacc);
@@ -1442,7 +1440,7 @@ dd_vec_dot(int m, const double * restrict a, const double * restrict b)
     }
     double sum = 0.0;
     int i = 0;
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
     __m512d acc = _mm512_setzero_pd();
     for (; i + 8 <= m; i += 8)
         acc = _mm512_fmadd_pd(_mm512_load_pd(a + i), _mm512_load_pd(b + i), acc);
@@ -1479,7 +1477,7 @@ dd_vec_axpy(int m, double alpha, const double * restrict x, double * restrict y)
         return;
     }
     int i = 0;
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
     __m512d va = _mm512_set1_pd(alpha);
     for (; i + 8 <= m; i += 8) {
         __m512d vy = _mm512_load_pd(y + i);
@@ -1842,7 +1840,7 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
 
                     for (int ri = 0; ri < s->r_d; ri++) {
                         int p0 = s->Crp[ri], p1 = s->Crp[ri + 1];
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
                         __m512d acc = _mm512_setzero_pd();
                         for (int p = p0; p < p1; p++) {
                             __m512d vw = _mm512_load_pd(s->W_batch + (size_t)s->Ccj[p] * 8ULL);
@@ -1889,7 +1887,7 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                     for (int p = s->Bp[ci]; p < s->Bp[ci + 1]; p++) {
                         double bv = s->Bx[p];
                         double *dst = s->W_batch + (size_t)s->Bi[p] * 8ULL;
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
                         _mm512_store_pd(dst, _mm512_fmadd_pd(_mm512_set1_pd(bv), _mm512_load_pd(zp), _mm512_load_pd(dst)));
 #elif defined(KLU_DD_NEON)
                         float64x2_t vb = vdupq_n_f64(bv);
@@ -1904,7 +1902,7 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                 }
                 dd_sub_solve_batch(s, 8, s->W_batch);
                 for (int ri = 0; ri < s->r_d; ri++) {
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
                     __m512d acc = _mm512_setzero_pd();
                     for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++)
                         acc = _mm512_fmadd_pd(_mm512_set1_pd(s->Cx[p]), _mm512_load_pd(s->W_batch + (size_t)s->Ccj[p] * 8ULL), acc);
@@ -1948,7 +1946,7 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                     for (int p = s->Bp[ci]; p < s->Bp[ci + 1]; p++) {
                         double bv = s->Bx[p];
                         double *dst = s->W_batch + (size_t)s->Bi[p] * 8ULL;
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
                         _mm512_store_pd(dst, _mm512_fmadd_pd(_mm512_set1_pd(bv), _mm512_load_pd(zp), _mm512_load_pd(dst)));
 #elif defined(KLU_DD_NEON)
                         float64x2_t vb = vdupq_n_f64(bv);
@@ -1964,7 +1962,7 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                 dd_sub_solve_batch(s, 8, s->W_batch);
                 for (int ri = 0; ri < s->r_d; ri++) {
                     const double *zp = zb + (size_t)s->c_sep_rows[ri] * 8ULL;
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
                     __m512d acc = _mm512_setzero_pd();
                     for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++)
                         acc = _mm512_fmadd_pd(_mm512_set1_pd(s->Cx[p]), _mm512_load_pd(s->W_batch + (size_t)s->Ccj[p] * 8ULL), acc);
@@ -2106,7 +2104,7 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                     int gr = s->c_sep_rows[ri];
                     double *dp = dst_b + (size_t)gr * 8ULL;
                     const double *sp = src_b + (size_t)ri * 8ULL;
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
                     _mm512_store_pd(dp, _mm512_add_pd(_mm512_load_pd(dp), _mm512_load_pd(sp)));
 #elif defined(KLU_DD_NEON)
                     vst1q_f64(dp + 0, vaddq_f64(vld1q_f64(dp + 0), vld1q_f64(sp + 0)));
@@ -2550,7 +2548,7 @@ dd_solve_ctx(KLUDDContext *ctx, double * restrict x)
                 const double * restrict wr = s->Wd_cache + (size_t)i * (size_t)s->m_d_pad;
                 double dot = 0.0;
                 int ci = 0;
-#if defined(__AVX512F__)
+#if defined(KLU_DD_AVX512)
                 __m512d vacc = _mm512_setzero_pd();
                 for (; ci + 8 <= s->m_d_pad; ci += 8)
                     vacc = _mm512_fmadd_pd(_mm512_load_pd(wr + ci), _mm512_loadu_pd(x_s_loc + ci), vacc);
@@ -3104,5 +3102,13 @@ klu_dd_is_active(KLUmatrix *km)
     return (ctx != NULL && ctx->active) ? 1 : 0;
 }
 
-#endif /* KLU && USE_OMP && NGSPICE_OPT_GENERAL */
+#else /* !NGSPICE_OPT_KLU_DD */
+
+static inline int  klu_dd_is_active(KLUmatrix *km) { (void)km; return 0; }
+static inline int  klu_dd_build_and_factor(KLUmatrix *km) { (void)km; return 0; }
+static inline int  klu_dd_refactor(KLUmatrix *km) { (void)km; return 0; }
+static inline int  klu_dd_solve(KLUmatrix *km, int n, double *rhs) { (void)km; (void)n; (void)rhs; return 0; }
+static inline void klu_dd_destroy(KLUmatrix *km) { (void)km; }
+
+#endif /* NGSPICE_OPT_KLU_DD */
 #endif /* NGSPICE_KLU_DD_H */

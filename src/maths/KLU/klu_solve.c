@@ -16,6 +16,20 @@
 #include "klu_sptrsv.c"
 #endif
 
+#if !defined(COMPLEX) && NGSPICE_OPT_GENERAL
+#include <stdlib.h>
+static inline int klu_use_strict_ieee_div (void)
+{
+    static int cached = -1 ;
+    if (__builtin_expect (cached < 0, 0))
+    {
+        const char *e = getenv ("NGSPICE_STRICT_IEEE_DIV") ;
+        cached = (e != NULL && e [0] != '\0' && e [0] != '0') ? 1 : 0 ;
+    }
+    return cached ;
+}
+#endif
+
 Int KLU_solve
 (
     /* inputs, not modified */
@@ -97,7 +111,7 @@ Int KLU_solve
 
     ASSERT (KLU_valid (n, Offp, Offi, Offx)) ;
 
-#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
     if (nrhs == 1)
     {
         KLUSolveSched *sched = klu_solve_sched_get (Numeric) ;
@@ -234,8 +248,9 @@ Int KLU_solve
             {
 
                 case 1:
-#if !defined(COMPLEX) && NGSPICE_OPT_GENERAL && !NGSPICE_OPT_APPLE
-                    if (Numeric->ref_prev_valid && Numeric->ref_inv_rs_perm != NULL)
+#if !defined(COMPLEX) && NGSPICE_OPT_GENERAL && !ARCH_ARM64_ANY
+                    if (!klu_use_strict_ieee_div () &&
+                        Numeric->ref_prev_valid && Numeric->ref_inv_rs_perm != NULL)
                     {
                         const Int * restrict Pnr = Pnum ;
                         const double * restrict iRs = Numeric->ref_inv_rs_perm ;
@@ -316,8 +331,9 @@ Int KLU_solve
                 {
 
                     case 1:
-#if !defined(COMPLEX) && NGSPICE_OPT_GENERAL && !NGSPICE_OPT_APPLE
-                        if (Numeric->ref_inv_udiag_valid && Numeric->ref_inv_udiag != NULL)
+#if !defined(COMPLEX) && NGSPICE_OPT_GENERAL && !ARCH_ARM64_ANY
+                        if (!klu_use_strict_ieee_div () &&
+                            Numeric->ref_inv_udiag_valid && Numeric->ref_inv_udiag != NULL)
                             X [k1] *= Numeric->ref_inv_udiag [k1] ;
                         else
 #endif
@@ -346,7 +362,7 @@ Int KLU_solve
             }
             else
             {
-#if !defined(COMPLEX) && NGSPICE_OPT_APPLE
+#if !defined(COMPLEX) && NGSPICE_OPT_GENERAL && ARCH_ARM64_ANY
                 if (nr == 1)
                 {
                     /* Inlined real L + U triangular solve for nrhs=1 (strict IEEE-754 division) */
@@ -412,7 +428,8 @@ Int KLU_solve
                 KLU_lsolve_finite (nk, Lip + k1, Llen + k1, LUbx [block], nr,
                         X + nr*k1, lu_finite) ;
 #if !defined(COMPLEX) && NGSPICE_OPT_GENERAL
-                if (nr == 1 && Numeric->ref_inv_udiag_valid && Numeric->ref_inv_udiag != NULL)
+                if (nr == 1 && !klu_use_strict_ieee_div () &&
+                    Numeric->ref_inv_udiag_valid && Numeric->ref_inv_udiag != NULL)
                     KLU_usolve_inv (nk, Uip + k1, Ulen + k1, LUbx [block],
                             Numeric->ref_inv_udiag + k1, X + k1) ;
                 else

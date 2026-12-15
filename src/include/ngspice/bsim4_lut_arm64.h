@@ -21,9 +21,10 @@
 
 #include "ngspice/opt_config.h"
 
-#if NGSPICE_OPT_APPLE
+#if NGSPICE_OPT_BSIM4_LUT && NGSPICE_OPT_SIMD && ARCH_HAS_NEON
 
 #include "ngspice/bsim4_apple_core.h"
+#include "ngspice/bsim4_ckt_compat.h"
 #include "../../spicelib/devices/vsrc/vsrcdefs.h"
 #include "../../spicelib/devices/isrc/isrcdefs.h"
 #include <stdlib.h>
@@ -90,13 +91,7 @@ b4a_lut_free(void *p)
     free(lut);
 }
 
-#if NGSPICE_OPT_GENERAL
-extern const void    *g_exp_rail_ckt;
-extern int            g_exp_rail_len;
-extern double         g_exp_rail_vdd;
-extern unsigned char *g_exp_rail_flags;
-extern unsigned char *exp_rail_flags_ensure(const void *ckt, int len, double vdd);
-#endif
+/* Rail flags decoupled via bsim4_ckt_compat.h (B4_RAIL_ENSURE) */
 
 /* Discover constant DC supply rail nodes: rail_kind[u] = 1 (0V ground/VSS), 2 (VDD >= 1.2V),
  * 3 (non-rail DC bias / Isource node), 0 (other).
@@ -194,9 +189,8 @@ b4a_lut_discover_rails(CKTcircuit *ckt, uint8_t **rail_kind_out, int *single_sup
             free(rk);
         int is_single = (vss_min >= -1.0e-6);
         if (single_supply_out) *single_supply_out = is_single;
-#if NGSPICE_OPT_GENERAL
         if (is_single) {
-            unsigned char *rfl = exp_rail_flags_ensure((const void *)ckt, N + 1, vdd_max);
+            unsigned char *rfl = B4_RAIL_ENSURE(ckt, N + 1, vdd_max);
             if (rfl) {
                 for (int u = 1; u <= N; u++) {
                     if (vterm[u])
@@ -204,7 +198,6 @@ b4a_lut_discover_rails(CKTcircuit *ckt, uint8_t **rail_kind_out, int *single_sup
                 }
             }
         }
-#endif
     } else {
         free(rk);
         vdd_max = 0.0;
@@ -2780,5 +2773,5 @@ b4a_lut_eval_batch_rhs_only(
 }
 
 #endif /* B4_ARM64_LUT_TYPES_DEFINED */
-#endif /* NGSPICE_OPT_APPLE */
+#endif /* NGSPICE_OPT_BSIM4_LUT && NGSPICE_OPT_SIMD && ARCH_HAS_NEON */
 #endif /* NGSPICE_BSIM4_LUT_ARM64_H */

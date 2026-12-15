@@ -9,7 +9,7 @@ Author: 1985 Thomas L. Quarles
 #include "ngspice/cktdefs.h"
 #include "ngspice/ifsim.h"
 #include "ngspice/complex.h"
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
 #include "ngspice/inpptree.h"
 #endif
 
@@ -61,7 +61,7 @@ typedef struct sASRCinstance {
     BindElement **ASRCposBinding ;
 #endif
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
     double *ASRCaffDerivs;     /* Cached affine derivatives d(f)/d(v_i) */
     double ASRCaffC0;          /* Cached affine offset f(0) */
     double ASRCaffTemp;        /* CKTtemp when affine cache was computed */
@@ -122,7 +122,7 @@ enum {
 extern double *asrc_vals, *asrc_derivs;
 extern int asrc_nvals;
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
 static inline int
 asrc_node_uses_private(const INPparseNode *p)
 {

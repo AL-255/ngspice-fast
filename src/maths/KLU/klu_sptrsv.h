@@ -9,9 +9,17 @@
 #if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
 #include <omp.h>
 #include <stdint.h>
+
+/* Thread-local sub-domain thread budget override for Domain Decomposition:
+ *   0 = default (normal top-level KLU behavior)
+ *   1 = force serial KLU inside 1-thread DD domain (skip KLUSolveSched build)
+ *  >1 = allow nested parallel KLU_refactor + 1-CCD SpTRSV with this thread budget
+ * Defined in klusmp.c so klu_sptrsv (NGSPICE_OPT_KLU_PAR) and klu_dd
+ * (NGSPICE_OPT_KLU_DD) compile and link independently. */
+extern __thread int g_klu_dd_sub_threads ;
 #endif
 
-#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_KLU_PAR
 
 typedef struct
 {
@@ -95,12 +103,6 @@ KLUSolveSched *klu_solve_sched_get (klu_numeric *Numeric) ;
 Int klu_solve_parallel_exec (KLU_symbolic *Symbolic, KLU_numeric *Numeric,
                              double *Bz, Int d, KLU_common *Common, KLUSolveSched *sched) ;
 
-/* Thread-local sub-domain thread budget override for Domain Decomposition:
- *   0 = default (normal top-level KLU behavior)
- *   1 = force serial KLU inside 1-thread DD domain (skip KLUSolveSched build)
- *  >1 = allow nested parallel KLU_refactor + 1-CCD SpTRSV with this thread budget */
-extern __thread int g_klu_dd_sub_threads ;
-
-#endif /* !COMPLEX && !DLONG && NGSPICE_OPT_GENERAL && USE_OMP */
+#endif /* !COMPLEX && !DLONG && NGSPICE_OPT_KLU_PAR */
 
 #endif /* _KLU_SPTRSV_H */

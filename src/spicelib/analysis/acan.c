@@ -10,13 +10,13 @@ Modified 2001: AlansFixes
 #include "ngspice/acdefs.h"
 #include "ngspice/devdefs.h"
 #include "ngspice/sperror.h"
-#if defined(KLU) && NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_AC_BATCH && NGSPICE_OPT_GENERAL
 #include "ngspice/trandefs.h"
 #include <stdint.h>
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_OPT_SIMD && ARCH_HAS_AVX512
 #include <immintrin.h>
 #define NGSPICE_AC_BATCH_SIMD 1
-#elif NGSPICE_OPT_APPLE && defined(__aarch64__) && defined(__ARM_NEON)
+#elif NGSPICE_OPT_SIMD && ARCH_HAS_NEON
 #include <arm_neon.h>
 #define NGSPICE_AC_BATCH_SIMD 1
 #else
@@ -78,9 +78,9 @@ do { \
 } while(0)
 #endif
 
-#if defined(KLU) && NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_AC_BATCH && NGSPICE_OPT_GENERAL
 #if NGSPICE_AC_BATCH_SIMD
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_OPT_SIMD && ARCH_HAS_AVX512
 typedef __m512d ac_v8d;
 #else
 typedef struct __attribute__((aligned(64))) {
@@ -250,7 +250,7 @@ ac_ws_ensure_lu(int lnz, int unz, int nzoff)
 }
 
 
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_OPT_SIMD && ARCH_HAS_AVX512
 static inline ac_v8d ac_v8_zero(void) { return _mm512_setzero_pd(); }
 static inline ac_v8d ac_v8_set1(double x) { return _mm512_set1_pd(x); }
 static inline ac_v8d ac_v8_loadu(const double *p) { return _mm512_loadu_pd(p); }
@@ -604,7 +604,7 @@ ac_accum_probe_v8(CKTcircuit *ckt, int is_first_freq, int nlanes,
         memcpy(out_re, r8_s, (size_t)nlanes * sizeof(double));
         memcpy(out_im, i8_s, (size_t)nlanes * sizeof(double));
     }
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_OPT_SIMD && ARCH_HAS_AVX512
     __m512d sq = _mm512_fmadd_pd(vr, vr, _mm512_mul_pd(vi, vi));
     __mmask8 norm = _mm512_cmp_pd_mask(sq, _mm512_set1_pd(1.0e-260), _CMP_GE_OQ) &
                     _mm512_cmp_pd_mask(sq, _mm512_set1_pd(1.0e+260), _CMP_LE_OQ);
@@ -942,7 +942,7 @@ ac_solve_batch16_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
                         CKTcircuit *ckt, int is_first_freq, int nlanes,
                         double *out_mags, double *out_re, double *out_im)
 {
-#if !NGSPICE_OPT_ZEN4
+#if !(NGSPICE_OPT_SIMD && ARCH_HAS_AVX512)
     int nl0 = (nlanes >= 8) ? 8 : nlanes;
     int nl1 = (nlanes > 8) ? (nlanes - 8) : 0;
     double saved_r0 = ckt->CKTprobeRes0;
@@ -2146,7 +2146,13 @@ ac_try_linear_fast_sweep(CKTcircuit *ckt, ACAN *job, double start_freq,
     return 1;
 }
 
-#endif /* defined(KLU) && NGSPICE_OPT_GENERAL */
+#elif NGSPICE_OPT_GENERAL
+void
+ACan_invalidate_ckt_caches(uint64_t uid)
+{
+    NG_IGNORE(uid);
+}
+#endif /* NGSPICE_OPT_AC_BATCH && NGSPICE_OPT_GENERAL */
 
 
 int
@@ -2468,7 +2474,7 @@ ACan(CKTcircuit* ckt, int restart)
     }
 #endif
 
-#if defined(KLU) && NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_AC_BATCH && NGSPICE_OPT_GENERAL
     {
         int fast_err = 0;
         if (ac_try_linear_fast_sweep(ckt, job, freq, freqTol, acPlot, &fast_err)) {

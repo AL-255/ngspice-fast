@@ -15,6 +15,7 @@ Author: 1985 Wayne A. Christopher, U. C. Berkeley CAD Group
 #include "ngspice/fteext.h"
 #if NGSPICE_OPT_GENERAL
 #include "ngspice/const.h"
+#include "ngspice/sperror.h"
 #include "ngspice/cktdefs.h"
 #include "ngspice/acdefs.h"
 #include "ngspice/trandefs.h"
@@ -2525,7 +2526,7 @@ doblock(struct control *bl, int *num)
         break;
 
     case CO_FOREACH:
-#if defined(__linux__) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if NGSPICE_OPT_PAR_FOREACH && NGSPICE_OPT_GENERAL && defined(__linux__) && defined(USE_OMP)
         if (control_try_parallel_foreach(bl))
             break;
 #endif

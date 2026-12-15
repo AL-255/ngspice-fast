@@ -2,12 +2,12 @@
 #include <limits.h>
 #include <math.h>
 
+#include "ngspice/ngspice.h"
 #include "ngspice/bool.h"
 #include "ngspice/opt_config.h"
 #include "ngspice/cpextern.h"
 #include "ngspice/dvec.h"
 #include "ngspice/fteext.h"
-#include "ngspice/ngspice.h"
 #include "ngspice/stringskip.h"
 
 #include "com_display.h"

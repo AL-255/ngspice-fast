@@ -23,6 +23,8 @@
 
 
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_omp.h"
+#include "ngspice/bsim4_ckt_compat.h"
 #include "ngspice/cktdefs.h"
 #include "bsim4v6def.h"
 #include "ngspice/trandefs.h"
@@ -123,7 +125,7 @@ void BSIM4v6LoadRhsMat(GENmodel *inModel, CKTcircuit *ckt);
 
 static inline int BSIM4v6polyDepletion(double phi, double ngate,double epsgate, double coxe, double Vgs, double *Vgs_eff, double *dVgs_eff_dVg);
 
-#if NGSPICE_OPT_ZEN4
+#if defined(USE_OMP) && NGSPICE_OPT_SIMD && ARCH_HAS_AVX512
 #define B4P(x) BSIM4v6##x
 #define B4_IS_V6 1
 #include "ngspice/bsim4_avx512_glue.h"
@@ -131,7 +133,7 @@ static inline int BSIM4v6polyDepletion(double phi, double ngate,double epsgate, 
 #undef B4_IS_V6
 #define exp(x) b4_s_exp(x)
 #define log(x) b4_s_log(x)
-#elif NGSPICE_OPT_APPLE
+#elif defined(USE_OMP) && NGSPICE_OPT_SIMD && ARCH_HAS_NEON
 #define B4P(x) BSIM4v6##x
 #define B4_IS_V6 1
 #define B4_APPLE_DEFINE_KERNEL 1
@@ -228,23 +230,25 @@ BSIM4v6kluPrep(GENmodel *inModel, CKTcircuit *ckt)
         head->BSIM4v6KluNz = nz;
     }
 #if NGSPICE_OPT_BSIM4_SIMD
-    if (head->BSIM4v6AvxJobEpoch != ckt->CKTjobEpoch) {
+    if (head->BSIM4v6AvxJobEpoch != B4_CKT_JOB_EPOCH(ckt)) {
         BSIM4v6latentUnfreezeAll(head, ckt, km);
         head->BSIM4v6AvxDynValid = 0;
-        head->BSIM4v6AvxJobEpoch = ckt->CKTjobEpoch;
+        head->BSIM4v6AvxJobEpoch = B4_CKT_JOB_EPOCH(ckt);
     }
     if (head->BSIM4v6KluAll4Term &&
         (BSIM4v6isAvxEligibleTran(ckt) || BSIM4v6isAvxEligibleDcOp(ckt))) {
         BSIM4v6ensureAvxPack(head, ckt);
         BSIM4v6syncAvxDynFromInst(head);
         BSIM4v6latentSync(head, ckt, km);
-#if NGSPICE_OPT_ZEN4 && defined(USE_OMP)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_AVX512 && defined(USE_OMP)
         if (omp_get_max_threads() > 1 && head->BSIM4v6AvxBuilt && head->BSIM4v6AvxBlockCount > 0) {
-            if (ckt->CKTexpFast) {
+#if NGSPICE_OPT_BSIM4_LUT
+            if (B4_CKT_EXP_FAST(ckt)) {
                 const BSIM4Avx512Block *blks = (const BSIM4Avx512Block *)head->BSIM4v6AvxBlocks;
                 if (blks[0].lutSet)
                     b4_lut_prepare_all_geoms2d((BSIM4AvxLutSet *)blks[0].lutSet, ckt->CKTgmin);
             }
+#endif
             if (head->BSIM4v6AvxFallbackCount == 0) {
                 int rlen = (int)km->KLUmatrixNrhs + 1;
                 if (rlen < ckt->CKTmaxEqNum + 1) rlen = ckt->CKTmaxEqNum + 1;
@@ -253,11 +257,15 @@ BSIM4v6kluPrep(GENmodel *inModel, CKTcircuit *ckt)
                     BSIM4v6ensureDirectStamp(head, ckt, (int)nz, rlen);
             }
         }
-#elif NGSPICE_OPT_APPLE && defined(USE_OMP)
+#elif NGSPICE_OPT_SIMD && ARCH_HAS_NEON && defined(USE_OMP)
         if (head->BSIM4v6AvxBuilt && head->BSIM4v6AvxBlockCount > 0) {
             BSIM4ApplePack *pack = (BSIM4ApplePack *)head->BSIM4v6AvxBlocks;
-            if (pack && ckt->CKTexpFast && pack->lutSet)
+#if NGSPICE_OPT_BSIM4_LUT
+            if (pack && B4_CKT_EXP_FAST(ckt) && pack->lutSet)
                 b4a_lut_prepare_all_geoms2d((BSIM4Arm64LutSet *)pack->lutSet, ckt->CKTgmin);
+#else
+            (void)pack;
+#endif
             if (omp_get_max_threads() > 1 && head->BSIM4v6AvxFallbackCount == 0) {
                 int rlen = (int)km->KLUmatrixNrhs + 1;
                 if (rlen < ckt->CKTmaxEqNum + 1) rlen = ckt->CKTmaxEqNum + 1;
@@ -285,7 +293,7 @@ BSIM4v6kluPrep(GENmodel *inModel, CKTcircuit *ckt)
 int
 BSIM4v6canDirectStamp(GENmodel *inModel, CKTcircuit *ckt)
 {
-#if NGSPICE_OPT_ZEN4 && defined(USE_OMP)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_AVX512 && defined(USE_OMP)
     BSIM4v6model *head = (BSIM4v6model *)inModel;
     if (!head || !head->BSIM4v6AvxBuilt || head->BSIM4v6AvxFallbackCount > 0)
         return 0;
@@ -293,7 +301,7 @@ BSIM4v6canDirectStamp(GENmodel *inModel, CKTcircuit *ckt)
         return 0;
     return (BSIM4v6g_direct_tbl.blocks_key == (const BSIM4Avx512Block *)head->BSIM4v6AvxBlocks &&
             BSIM4v6g_direct_tbl.ax_slot != NULL && BSIM4v6g_direct_tbl.rhs_slot != NULL) ? 1 : 0;
-#elif NGSPICE_OPT_APPLE && defined(USE_OMP)
+#elif NGSPICE_OPT_SIMD && ARCH_HAS_NEON && defined(USE_OMP)
     BSIM4v6model *head = (BSIM4v6model *)inModel;
     if (!head || !head->BSIM4v6AvxBuilt || head->BSIM4v6AvxFallbackCount > 0)
         return 0;
@@ -316,7 +324,7 @@ BSIM4v6loadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_
     int count = head->BSIM4v6InstCount;
     int error = 0;
 
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_OPT_SIMD && ARCH_HAS_AVX512
     int is_dc_avx = BSIM4v6isAvxEligibleDcOp(ckt);
     if (head->BSIM4v6AvxBuilt && (BSIM4v6isAvxEligibleTran(ckt) || is_dc_avx)) {
         const BSIM4Avx512Block *blocks = (const BSIM4Avx512Block *)head->BSIM4v6AvxBlocks;
@@ -428,7 +436,7 @@ BSIM4v6loadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_
         }
         return error;
     }
-#elif NGSPICE_OPT_APPLE
+#elif NGSPICE_OPT_SIMD && ARCH_HAS_NEON
     int is_dc_apple = BSIM4v6isAvxEligibleDcOp(ckt);
     if (head->BSIM4v6AvxBuilt && (BSIM4v6isAvxEligibleTran(ckt) || is_dc_apple)) {
         const BSIM4ApplePack *pack = (const BSIM4ApplePack *)head->BSIM4v6AvxBlocks;
@@ -567,15 +575,9 @@ CKTcircuit *ckt)
 
     ngspice_note_circuit_work(ckt, count, 0);
     int eff = ngspice_get_circuit_omp_threads(ckt, count, 512);
-#if defined(__aarch64__) && defined(__linux__)
-    {
-        extern void ngspice_arm64_ensure_big_first(void);
-        extern int  ngspice_arm64_clamp_load_threads(int nt, int n_eqns);
-        if (eff > 1)
-            ngspice_arm64_ensure_big_first();
-        eff = ngspice_arm64_clamp_load_threads(eff, ckt->CKTmaxEqNum);
-    }
-#endif
+    if (eff > 1)
+        ngspice_ensure_big_first();
+    eff = ngspice_topo_clamp_load_threads(eff, ckt->CKTmaxEqNum);
 
     if (ckt->CKTmode & MODEINITSMSIG) {
 #if NGSPICE_OPT_BSIM4_SIMD
@@ -598,7 +600,7 @@ CKTcircuit *ckt)
         return error;
     }
 
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_OPT_SIMD && ARCH_HAS_AVX512
     {
         int is_dc_avx = BSIM4v6isAvxEligibleDcOp(ckt);
         if (BSIM4v6isAvxEligibleTran(ckt) || is_dc_avx) {
@@ -671,11 +673,11 @@ CKTcircuit *ckt)
         }
     }
     model->BSIM4v6AvxDynValid = 0;
-#elif NGSPICE_OPT_APPLE
+#elif NGSPICE_OPT_SIMD && ARCH_HAS_NEON
     {
-        if (model->BSIM4v6AvxJobEpoch != ckt->CKTjobEpoch) {
+        if (model->BSIM4v6AvxJobEpoch != B4_CKT_JOB_EPOCH(ckt)) {
             model->BSIM4v6AvxDynValid = 0;
-            model->BSIM4v6AvxJobEpoch = ckt->CKTjobEpoch;
+            model->BSIM4v6AvxJobEpoch = B4_CKT_JOB_EPOCH(ckt);
         }
         int is_dc_apple = BSIM4v6isAvxEligibleDcOp(ckt);
         if (BSIM4v6isAvxEligibleTran(ckt) || is_dc_apple) {

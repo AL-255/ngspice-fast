@@ -39,7 +39,7 @@ CKTop (CKTcircuit *ckt, long int firstmode, long int continuemode,
         SetAnalyse("op", 0);
 #endif
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_PVT_VM && NGSPICE_OPT_GENERAL
     if (ckt->CKThasWarmDcOp && !ckt->CKTnoOpIter &&
         (firstmode & MODEDCOP) && !(firstmode & MODEUIC) &&
         !ckt->CKThadNodeset && !ckt->CKTsenInfo && ckt->CKTmatrix)
@@ -134,11 +134,11 @@ CKTop (CKTcircuit *ckt, long int firstmode, long int continuemode,
         ckt->enh->conv_debug.last_NIiter_call =
             (ckt->CKTnumGminSteps <= 0) && (ckt->CKTnumSrcSteps <= 0);
 #endif
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_PVT_VM && NGSPICE_OPT_GENERAL
         int cold_op_lim = iterlim;
-        int cold_cap = ckt->CKTexpFast ? 18 : 24;
+        int cold_cap = (NGSPICE_OPT_EXP_FAST && ckt->CKTexpFast) ? 18 : 24;
         int use_exact_cap = 0;
-        if ((ckt->CKTprobeOnlyMode || ckt->CKTfromStash || ckt->CKTexpFast) &&
+        if ((ckt->CKTprobeOnlyMode || ckt->CKTfromStash || (NGSPICE_OPT_EXP_FAST && ckt->CKTexpFast)) &&
             (firstmode & MODEDCOP) && !(firstmode & MODEUIC) &&
             ckt->CKTnumGminSteps >= 1 && !ckt->CKTsenInfo &&
             ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 950 && cold_op_lim > cold_cap)

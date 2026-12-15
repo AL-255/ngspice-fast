@@ -183,7 +183,7 @@ spMNA_Preorder(MatrixPtr Matrix)
 
     /* Begin `spMNA_Preorder'. */
     assert( IS_VALID(Matrix) && !Matrix->Factored );
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
     Matrix->FlatValid = 0;
     Matrix->FlatFactored = 0;
 #endif

@@ -18,7 +18,7 @@
 #ifndef NGSPICE_BSIM4_AVX512_FP32_H
 #define NGSPICE_BSIM4_AVX512_FP32_H
 
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_OPT_SIMD && ARCH_HAS_AVX512
 
 typedef float v16f __attribute__((vector_size(64), aligned(64)));
 typedef float v8f  __attribute__((vector_size(32), aligned(32)));
@@ -2770,5 +2770,5 @@ bsim4_avx512_eval_pair16_f32_rhs_only(
     }
 }
 
-#endif /* NGSPICE_OPT_ZEN4 */
+#endif /* NGSPICE_OPT_SIMD && ARCH_HAS_AVX512 */
 #endif /* NGSPICE_BSIM4_AVX512_FP32_H */

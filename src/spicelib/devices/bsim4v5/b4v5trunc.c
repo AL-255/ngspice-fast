@@ -9,6 +9,7 @@
  **********/
 
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_omp.h"
 #include "ngspice/cktdefs.h"
 #include "bsim4v5def.h"
 #include "ngspice/sperror.h"
@@ -129,7 +130,7 @@ BSIM4v5instance *here;
     int max_t = omp_get_max_threads();
 #endif
 
-#if NGSPICE_OPT_BSIM4_SIMD && !defined(STEPDEBUG)
+#if defined(USE_OMP) && NGSPICE_OPT_BSIM4_SIMD && !defined(STEPDEBUG)
     {
         int avx_tr = BSIM4v5truncAvx(inModel, ckt, timeStep);
         if (avx_tr == 0)
@@ -143,12 +144,7 @@ BSIM4v5instance *here;
         double minStep = *timeStep;
         int cap = (InstCount < 65536) ? 8 : ((InstCount < 262144) ? 16 : 32);
         int eff = (max_t < cap) ? max_t : cap;
-#if defined(__aarch64__) && defined(__linux__)
-        {
-            extern int ngspice_arm64_clamp_load_threads(int nt, int n_eqns);
-            eff = ngspice_arm64_clamp_load_threads(eff, ckt->CKTmaxEqNum);
-        }
-#endif
+        eff = ngspice_topo_clamp_load_threads(eff, ckt->CKTmaxEqNum);
         int idx;
         if (ckt->CKTterrCacheValid && (ckt->CKTorder >= 1 && ckt->CKTorder <= 3)) {
             const double * restrict s0 = ckt->CKTstate0;
@@ -169,7 +165,7 @@ BSIM4v5instance *here;
             const int ord = ckt->CKTorder;
 
             if (eff > 1 && InstCount >= 4096) {
-#if defined(__aarch64__) && defined(__linux__)
+#if ARCH_IS_MULTI_CORE_CLASS
 #pragma omp parallel for schedule(guided, 256) num_threads(eff) reduction(min:minStep)
 #else
 #pragma omp parallel for schedule(static, 256) num_threads(eff) reduction(min:minStep)
@@ -188,7 +184,7 @@ BSIM4v5instance *here;
             }
         } else {
             if (eff > 1 && InstCount >= 4096) {
-#if defined(__aarch64__) && defined(__linux__)
+#if ARCH_IS_MULTI_CORE_CLASS
 #pragma omp parallel for schedule(guided, 256) num_threads(eff) reduction(min:minStep)
 #else
 #pragma omp parallel for schedule(static, 256) num_threads(eff) reduction(min:minStep)

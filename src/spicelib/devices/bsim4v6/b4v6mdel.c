@@ -28,12 +28,12 @@ BSIM4v6mDelete(GENmodel *gen_model)
 #ifdef KLU
     FREE(model->BSIM4v6KluOffArr);
 #endif
-#if NGSPICE_OPT_APPLE
+#if defined(USE_OMP) && NGSPICE_OPT_SIMD && ARCH_HAS_NEON
     BSIM4v6freeApplePack(model);
     FREE(model->BSIM4v6AvxFallbackIdx);
     model->BSIM4v6AvxBuilt = 0;
     model->BSIM4v6AvxFallbackCount = 0;
-#elif NGSPICE_OPT_ZEN4
+#elif defined(USE_OMP) && NGSPICE_OPT_SIMD && ARCH_HAS_AVX512
     free(model->BSIM4v6AvxBlocks);
     model->BSIM4v6AvxBlocks = NULL;
     free(model->BSIM4v6AvxDyn);

@@ -21,7 +21,7 @@ ASRCparam(int param, IFvalue *value, GENinstance *fast, IFvalue *select)
     case ASRC_VOLTAGE:
         here->ASRCtype = ASRC_VOLTAGE;
         here->ASRCtree = value->tValue;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
         here->ASRCisAffine = 0;
         here->ASRCaffValid = 0;
         here->ASRCevalValid = 0;
@@ -31,7 +31,7 @@ ASRCparam(int param, IFvalue *value, GENinstance *fast, IFvalue *select)
     case ASRC_CURRENT:
         here->ASRCtype = ASRC_CURRENT;
         here->ASRCtree = value->tValue;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
         here->ASRCisAffine = 0;
         here->ASRCaffValid = 0;
         here->ASRCevalValid = 0;
@@ -70,7 +70,7 @@ ASRCparam(int param, IFvalue *value, GENinstance *fast, IFvalue *select)
         return(E_BADPARM);
     }
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
     here->ASRCevalValid = 0;
 #endif
 

@@ -17,7 +17,7 @@ ASRCdelete(GENinstance *gen_inst)
 
     INPfreeTree(inst->ASRCtree);
     FREE(inst->ASRCacValues);
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
     FREE(inst->ASRCaffDerivs);
 #endif
     FREE(inst->ASRCposPtr);

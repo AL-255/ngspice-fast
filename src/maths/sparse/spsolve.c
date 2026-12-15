@@ -145,7 +145,7 @@ spSolve(MatrixPtr Matrix, RealVector RHS, RealVector Solution,
     Intermediate = Matrix->Intermediate;
     Size = Matrix->Size;
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
     if (Matrix->FlatValid && Matrix->FlatFactored)
     {
         const int * restrict colStart = Matrix->FlatColStart;
@@ -467,7 +467,7 @@ spSolveTransposed(MatrixPtr Matrix, RealVector RHS, RealVector Solution,
 
     /* Begin `spSolveTransposed'. */
     assert( IS_VALID(Matrix) && IS_FACTORED(Matrix) );
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
     if (Matrix->FlatFactored)
         spcSyncFlatToElems(Matrix);
 #endif

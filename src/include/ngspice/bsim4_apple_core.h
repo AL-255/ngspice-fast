@@ -18,7 +18,7 @@
 
 #include "ngspice/opt_config.h"
 
-#if NGSPICE_OPT_APPLE
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
 
 #include <arm_neon.h>
 #include <math.h>
@@ -26,7 +26,7 @@
 #include <string.h>
 
 #ifndef B4A_W
-#if defined(__APPLE__) && defined(__clang__)
+#if ARCH_HAS_4X128_PIPES && !ARCH_HAS_6X128_PIPES && (!ARCH_HAS_2X128_PIPES || ARCH_OS_APPLE)
 #define B4A_W 4
 #else
 #define B4A_W 2
@@ -202,7 +202,7 @@ static const b4a_log_entry_t b4a_log_tab[128] = {
 /* and log (zero-div 128-entry L1 table, <=1 ULP)                            */
 /* ========================================================================= */
 static inline float64x2_t b4a_exp2(float64x2_t x) {
-#if defined(__ARM_FEATURE_SVE)
+#if ARCH_HAS_SVE_FEXPA
     /* Hardware SVE FEXPA (64-entry 2^(j/64) ROM + degree-5 poly, <=1 ULP):
      * 1.62 cyc/FP64-lane on Cortex-X925 (2.25x faster than deg-13 poly),
      * 3.90 cyc/lane on Cortex-A725, 2.54x smaller code, 0 spills at 6x128b!
@@ -4348,5 +4348,5 @@ bsim4_apple_eval_batch_rhs_only(
 
 #endif /* B4_APPLE_DEFINE_KERNEL */
 
-#endif /* NGSPICE_OPT_APPLE */
+#endif /* NGSPICE_OPT_SIMD && ARCH_HAS_NEON */
 #endif /* NGSPICE_BSIM4_APPLE_CORE_H */

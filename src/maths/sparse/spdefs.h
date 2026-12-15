@@ -788,7 +788,7 @@ struct  MatrixFrame
     int                          FillinsRemaining;
     struct FillinListNodeStruct *FirstFillinListNode;
     struct FillinListNodeStruct *LastFillinListNode;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
     int                          FlatValid;
     int                          FlatFactored;
     int                          FlatSize;
@@ -818,7 +818,7 @@ extern void spcCreateInternalVectors( MatrixPtr );
 extern void spcLinkRows( MatrixPtr );
 extern void spcColExchange( MatrixPtr, int, int );
 extern void spcRowExchange( MatrixPtr, int, int );
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
 extern void spcSyncFlatToElems( MatrixPtr );
 #endif
 

@@ -64,7 +64,7 @@ ASRCload(GENmodel *inModel, CKTcircuit *ckt)
              * Get the function and its derivatives evaluated
              */
             i = here->ASRCtree->numVars;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
             if (here->ASRCisAffine) {
                 int nvars = i;
                 if (!here->ASRCaffValid ||
@@ -156,7 +156,7 @@ ASRCload(GENmodel *inModel, CKTcircuit *ckt)
             for (i = 0; i < nvars_nl; i++)
                 asrc_vals[i] = ckt->CKTrhsOld[here->ASRCvars[i]];
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
             int hit_eval_cache = 0;
             if (nvars_nl <= 8 && here->ASRCevalValid && !here->ASRCevalHasPriv &&
                 !(ckt->CKTmode & MODEINITSMSIG) &&
@@ -185,7 +185,7 @@ ASRCload(GENmodel *inModel, CKTcircuit *ckt)
                     fprintf(stderr, "    in line %s\n\n", here->gen.GENname);
                     return(E_BADPARM);
                 }
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
                 if (nvars_nl <= 8 && !here->ASRCevalHasPriv && isfinite(rhs)) {
                     int all_fin = 1;
                     for (i = 0; i < nvars_nl; i++) {
@@ -277,7 +277,7 @@ ASRCloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs
 #endif
             int nvars = here->ASRCtree->numVars;
             double val = 0.0;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
             if (here->ASRCisAffine && here->ASRCaffValid &&
                 (!here->ASRCaffHasTemp || here->ASRCaffTemp == ckt->CKTtemp) &&
                 here->ASRCaffGmin == ckt->CKTgmin)
@@ -297,7 +297,7 @@ ASRCloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs
                 }
                 for (int i = 0; i < nvars; i++)
                     asrc_vals[i] = xold[here->ASRCvars[i]];
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
                 int hit_eval_cache = 0;
                 if (nvars <= 8 && here->ASRCevalValid && !here->ASRCevalHasPriv &&
                     here->ASRCevalTemp == ckt->CKTtemp &&
@@ -324,7 +324,7 @@ ASRCloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs
                     {
                         return (-1);
                     }
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
                     if (nvars <= 8 && !here->ASRCevalHasPriv && isfinite(val)) {
                         int all_fin = 1;
                         for (int i = 0; i < nvars; i++) {

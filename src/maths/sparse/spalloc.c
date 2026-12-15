@@ -196,7 +196,7 @@ spCreate(int Size, int Complex, int *pError)
     Matrix->RecordsRemaining = 0;
     Matrix->ElementsRemaining = 0;
     Matrix->FillinsRemaining = 0;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
     Matrix->FlatValid = 0;
     Matrix->FlatFactored = 0;
     Matrix->FlatSize = 0;
@@ -699,7 +699,7 @@ spDestroy(MatrixPtr Matrix)
     SP_FREE( Matrix->DoCmplxDirect );
     SP_FREE( Matrix->DoRealDirect );
     SP_FREE( Matrix->Intermediate );
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_SPARSE_FLAT
     free( Matrix->FlatColStart );
     free( Matrix->FlatDiagIdx );
     free( Matrix->FlatRow );

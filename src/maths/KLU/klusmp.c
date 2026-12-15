@@ -34,7 +34,11 @@ extern double logb(double);
 #endif
 #ifdef USE_OMP
 #include <omp.h>
+/* Owned by klusmp.c so klu_sptrsv (NGSPICE_OPT_KLU_PAR) and klu_dd
+ * (NGSPICE_OPT_KLU_DD) compile and link completely independently. */
+__thread int g_klu_dd_sub_threads = 0 ;
 #endif
+#include "ngspice/opt_omp.h"
 #include "klu_dd.h"
 
 static int
@@ -158,17 +162,10 @@ klu_sort_bind_range (BindElement * restrict arr, BindElement * restrict tmp, siz
 }
 
 #ifdef USE_OMP
-#if defined(__aarch64__) && defined(__linux__) && defined(_OPENMP)
-extern void ngspice_arm64_heal_thread_affinity (void) __attribute__((weak)) ;
-#define KLU_SMP_HEAL_AFFINITY() do { \
-    if (ngspice_arm64_heal_thread_affinity) ngspice_arm64_heal_thread_affinity () ; \
-} while (0)
-#else
-#define KLU_SMP_HEAL_AFFINITY() ((void) 0)
-#endif
-#if defined(__aarch64__) && defined(__linux__)
+#define KLU_SMP_HEAL_AFFINITY() ngspice_heal_thread_affinity ()
+
 static inline int
-klu_arm64_clamp_threads (int t, int default_cap)
+klu_topo_clamp_threads (int t, int prefer_llc)
 {
     static int s_init = 0 ;
     static int s_env  = 0 ;
@@ -178,10 +175,21 @@ klu_arm64_clamp_threads (int t, int default_cap)
         s_env  = (ev && ev [0]) ? atoi (ev) : 0 ;
         s_init = 1 ;
     }
-    int cap = (s_env > 0) ? s_env : default_cap ;
+    if (s_env > 0)
+        return (t > s_env) ? s_env : t ;
+    const OptPlatformTopology *topo = ngspice_get_topo () ;
+    if (prefer_llc)
+    {
+        int llc_cap = (topo->primary_llc_big_cores > 0) ? topo->primary_llc_big_cores : 1 ;
+        if (llc_cap < topo->total_phys_cores && t > llc_cap)
+            return llc_cap ;
+        return t ;
+    }
+    if (!topo->is_hybrid)
+        return t ;
+    int cap = (topo->big_core_count > 0) ? topo->big_core_count : 1 ;
     return (t > cap) ? cap : t ;
 }
-#endif
 #endif
 
 static void
@@ -828,7 +836,7 @@ SMPluFac (SMPmatrix *Matrix, double PivTol, double Gmin)
         }
 #endif
 
-#if defined(KLU) && defined(USE_OMP) && NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_KLU_DD
         if (klu_dd_is_active (Matrix->SMPkluMatrix)) {
             if (klu_dd_refactor (Matrix->SMPkluMatrix))
                 return 0 ;
@@ -1025,7 +1033,7 @@ SMPreorder (SMPmatrix *Matrix, double PivTol, double PivRel, double Gmin)
             klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
         }
 
-#if defined(KLU) && defined(USE_OMP) && NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_KLU_DD
         if (klu_dd_build_and_factor (Matrix->SMPkluMatrix)) {
             return 0 ;
         }
@@ -1223,8 +1231,10 @@ SMPcSolve (SMPmatrix *Matrix, double RHS[], double iRHS[], double Spare[], doubl
  * SMPsolve()
  */
 
-#if NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if NGSPICE_OPT_KLU_PAR
 extern int klu_par_refactor_is_approx (klu_numeric *Numeric) ;
+#endif
+#if NGSPICE_OPT_GENERAL && defined(USE_OMP)
 static int klu_ir_solve_compressed (KLUmatrix *km, double *x_vec, double *r_ext) ;
 #endif
 
@@ -1303,32 +1313,38 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
             int slv_t = omp_get_max_threads () ;
             int slv_cap = (n >= 100000u) ? 64 : 16 ;
             if (slv_t > slv_cap) slv_t = slv_cap ;
-#if defined(__aarch64__) && defined(__linux__)
-            /* Match klu_sptrsv's 5-core Cluster-1 X925 team (16 MiB L3) to eliminate
-             * cross-cluster RHS/X ping-pong and A725 wake/park overhead on every solve! */
-            slv_t = klu_arm64_clamp_threads (slv_t, 5) ;
-#endif
-#if defined(__aarch64__)
-            #pragma omp parallel num_threads(slv_t) if(n >= 8192 && slv_t > 1)
+            slv_t = klu_topo_clamp_threads (slv_t, 1) ;
+            if (n >= 8192 && slv_t > 1)
             {
-                KLU_SMP_HEAL_AFFINITY () ;
-                #pragma omp for schedule(guided, 1024)
-                for (i = 0 ; i < n ; i++) {
-                    unsigned int idx = map [i + 1] ;
-                    if (idx != 0) {
-                        inter [i] = RHS [idx] ;
+                int use_guided = ngspice_topo_is_hybrid () ;
+                #pragma omp parallel num_threads(slv_t)
+                {
+                    KLU_SMP_HEAL_AFFINITY () ;
+                    if (use_guided)
+                    {
+                        #pragma omp for schedule(guided, 1024)
+                        for (i = 0 ; i < n ; i++) {
+                            unsigned int idx = map [i + 1] ;
+                            if (idx != 0) inter [i] = RHS [idx] ;
+                        }
+                    }
+                    else
+                    {
+                        #pragma omp for schedule(static)
+                        for (i = 0 ; i < n ; i++) {
+                            unsigned int idx = map [i + 1] ;
+                            if (idx != 0) inter [i] = RHS [idx] ;
+                        }
                     }
                 }
             }
-#else
-            #pragma omp parallel for num_threads(slv_t) schedule(static) if(n >= 8192 && slv_t > 1)
-            for (i = 0 ; i < n ; i++) {
-                unsigned int idx = map [i + 1] ;
-                if (idx != 0) {
-                    inter [i] = RHS [idx] ;
+            else
+            {
+                for (i = 0 ; i < n ; i++) {
+                    unsigned int idx = map [i + 1] ;
+                    if (idx != 0) inter [i] = RHS [idx] ;
                 }
             }
-#endif
 #else
             for (i = 0 ; i < n ; i++) {
                 unsigned int idx = map [i + 1] ;
@@ -1372,26 +1388,30 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
 #ifdef USE_OMP
             if (n >= 8192 && slv_t > 1 && !omp_in_parallel ())
             {
+                int use_guided = ngspice_topo_is_hybrid () ;
                 #pragma omp parallel num_threads(slv_t)
                 {
                     KLU_SMP_HEAL_AFFINITY () ;
-#if defined(__aarch64__)
-                    #pragma omp for schedule(guided, 2048)
-#else
-                    #pragma omp for schedule(static)
-#endif
-                    for (unsigned int k = 0 ; k < nrhs_len ; k++) {
-                        RHS [k] = 0.0 ;
+                    if (use_guided)
+                    {
+                        #pragma omp for schedule(guided, 2048)
+                        for (unsigned int k = 0 ; k < nrhs_len ; k++)
+                            RHS [k] = 0.0 ;
+                        #pragma omp for schedule(guided, 1024)
+                        for (unsigned int k = 0 ; k < n ; k++) {
+                            unsigned int idx = map [k + 1] ;
+                            if (idx != 0) RHS [idx] = inter [k] ;
+                        }
                     }
-#if defined(__aarch64__)
-                    #pragma omp for schedule(guided, 1024)
-#else
-                    #pragma omp for schedule(static)
-#endif
-                    for (unsigned int k = 0 ; k < n ; k++) {
-                        unsigned int idx = map [k + 1] ;
-                        if (idx != 0) {
-                            RHS [idx] = inter [k] ;
+                    else
+                    {
+                        #pragma omp for schedule(static)
+                        for (unsigned int k = 0 ; k < nrhs_len ; k++)
+                            RHS [k] = 0.0 ;
+                        #pragma omp for schedule(static)
+                        for (unsigned int k = 0 ; k < n ; k++) {
+                            unsigned int idx = map [k + 1] ;
+                            if (idx != 0) RHS [idx] = inter [k] ;
                         }
                     }
                 }
@@ -1706,8 +1726,13 @@ klu_ir_solve_compressed (KLUmatrix *km, double *x_vec, double *r_ext)
     }
 
     /* KLU-C3: Run 1-step IR whenever approximate incremental refactor was used (e.g. N >= 32,768)! */
+#if NGSPICE_OPT_KLU_PAR
     if (ir_disabled || km->KLUmatrixIsComplex || omp_in_parallel () ||
         !klu_par_refactor_is_approx (km->KLUmatrixNumeric))
+#else
+    (void) ir_disabled ;
+    if (1)
+#endif
     {
         return klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
                           x_vec, km->KLUmatrixCommon) ;
@@ -1723,9 +1748,7 @@ klu_ir_solve_compressed (KLUmatrix *km, double *x_vec, double *r_ext)
     int ir_t = omp_get_max_threads () ;
     int ir_cap = (ir_t > 64 && cc->n_bands >= 64) ? 64 : 32 ;
     if (ir_t > ir_cap) ir_t = ir_cap ;
-#if defined(__aarch64__) && defined(__linux__)
-    ir_t = klu_arm64_clamp_threads (ir_t, (n <= 8192u) ? 5 : 10) ;
-#endif
+    ir_t = klu_topo_clamp_threads (ir_t, (n <= 8192u) ? 1 : 0) ;
     if (ir_t < 1) ir_t = 1 ;
 
     double * restrict b_sv = cc->b_save ;
@@ -1788,33 +1811,51 @@ klu_ir_solve_compressed (KLUmatrix *km, double *x_vec, double *r_ext)
     {
         double max_x0 = 0.0, max_dx = 0.0 ;
         int bad_ir = 0 ;
-#if defined(__aarch64__)
-        #pragma omp parallel for num_threads(ir_t) schedule(guided, 2048) \
-            reduction(max:max_x0, max_dx) reduction(|:bad_ir)
-#else
-        #pragma omp parallel for num_threads(ir_t) schedule(static) \
-            reduction(max:max_x0, max_dx) reduction(|:bad_ir)
-#endif
-        for (unsigned int k = 0 ; k < n ; k++)
+        int use_guided = ngspice_topo_is_hybrid () ;
+        #pragma omp parallel num_threads(ir_t) reduction(max:max_x0, max_dx) reduction(|:bad_ir)
         {
-            double ax0 = fabs (x_vec [k]) ;
-            double adx = fabs (r_buf [k]) ;
-            if (!(adx < 1.0e50)) bad_ir = 1 ;
+            KLU_SMP_HEAL_AFFINITY () ;
+            if (use_guided)
+            {
+                #pragma omp for schedule(guided, 2048)
+                for (unsigned int k = 0 ; k < n ; k++)
+                {
+                    double ax0 = fabs (x_vec [k]) ;
+                    double adx = fabs (r_buf [k]) ;
+                    if (!(adx < 1.0e50)) bad_ir = 1 ;
+                    else { if (ax0 > max_x0) max_x0 = ax0 ; if (adx > max_dx) max_dx = adx ; }
+                }
+            }
             else
             {
-                if (ax0 > max_x0) max_x0 = ax0 ;
-                if (adx > max_dx) max_dx = adx ;
+                #pragma omp for schedule(static)
+                for (unsigned int k = 0 ; k < n ; k++)
+                {
+                    double ax0 = fabs (x_vec [k]) ;
+                    double adx = fabs (r_buf [k]) ;
+                    if (!(adx < 1.0e50)) bad_ir = 1 ;
+                    else { if (ax0 > max_x0) max_x0 = ax0 ; if (adx > max_dx) max_dx = adx ; }
+                }
             }
         }
         if (!bad_ir && max_dx <= 0.5 * max_x0 + 1.0e-12)
         {
-#if defined(__aarch64__)
-            #pragma omp parallel for num_threads(ir_t) schedule(guided, 2048)
-#else
-            #pragma omp parallel for num_threads(ir_t) schedule(static)
-#endif
-            for (unsigned int k = 0 ; k < n ; k++)
-                x_vec [k] += r_buf [k] ;
+            #pragma omp parallel num_threads(ir_t)
+            {
+                KLU_SMP_HEAL_AFFINITY () ;
+                if (use_guided)
+                {
+                    #pragma omp for schedule(guided, 2048)
+                    for (unsigned int k = 0 ; k < n ; k++)
+                        x_vec [k] += r_buf [k] ;
+                }
+                else
+                {
+                    #pragma omp for schedule(static)
+                    for (unsigned int k = 0 ; k < n ; k++)
+                        x_vec [k] += r_buf [k] ;
+                }
+            }
             if (cc->prof_enabled) cc->ir_applied++ ;
         }
     }
@@ -1889,9 +1930,7 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
                 int chord_cap = (max_t > 64 && cc->n_bands >= 64) ? 64 : 32 ;
                 if (chord_t > chord_cap) chord_t = chord_cap ;
             }
-#if defined(__aarch64__) && defined(__linux__)
-            chord_t = klu_arm64_clamp_threads (chord_t, (n <= 8192u) ? 5 : 10) ;
-#endif
+            chord_t = klu_topo_clamp_threads (chord_t, (n <= 8192u) ? 1 : 0) ;
 
             if (km->KLUmatrixIdentityMap < 0)
             {
@@ -1912,30 +1951,44 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
             int nbands = cc->n_bands ;
             double t_c0 = cc->prof_enabled ? omp_get_wtime () : 0.0 ;
 
+            int use_guided_ch = ngspice_topo_is_hybrid () ;
             #pragma omp parallel num_threads(chord_t)
             {
                 KLU_SMP_HEAL_AFFINITY () ;
                 if (is_id)
                 {
-#if defined(__aarch64__)
-                    #pragma omp for schedule(guided, 2048)
-#else
-                    #pragma omp for schedule(static)
-#endif
-                    for (unsigned int k = 0 ; k < n ; k++)
-                        xc [k] = Xold [k + 1] ;
+                    if (use_guided_ch)
+                    {
+                        #pragma omp for schedule(guided, 2048)
+                        for (unsigned int k = 0 ; k < n ; k++)
+                            xc [k] = Xold [k + 1] ;
+                    }
+                    else
+                    {
+                        #pragma omp for schedule(static)
+                        for (unsigned int k = 0 ; k < n ; k++)
+                            xc [k] = Xold [k + 1] ;
+                    }
                 }
                 else
                 {
-#if defined(__aarch64__)
-                    #pragma omp for schedule(guided, 2048)
-#else
-                    #pragma omp for schedule(static)
-#endif
-                    for (unsigned int k = 0 ; k < n ; k++)
+                    if (use_guided_ch)
                     {
-                        unsigned int idx = map [k + 1] ;
-                        xc [k] = idx ? Xold [idx] : 0.0 ;
+                        #pragma omp for schedule(guided, 2048)
+                        for (unsigned int k = 0 ; k < n ; k++)
+                        {
+                            unsigned int idx = map [k + 1] ;
+                            xc [k] = idx ? Xold [idx] : 0.0 ;
+                        }
+                    }
+                    else
+                    {
+                        #pragma omp for schedule(static)
+                        for (unsigned int k = 0 ; k < n ; k++)
+                        {
+                            unsigned int idx = map [k + 1] ;
+                            xc [k] = idx ? Xold [idx] : 0.0 ;
+                        }
                     }
                 }
 
@@ -2025,31 +2078,30 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
 
             double max_dx = 0.0 ;
             int bad_val = 0 ;
-#if defined(__aarch64__)
             #pragma omp parallel num_threads(chord_t) reduction(max:max_dx) reduction(|:bad_val)
             {
                 KLU_SMP_HEAL_AFFINITY () ;
-                #pragma omp for schedule(guided, 2048)
-                for (unsigned int k = 0 ; k < n ; k++)
+                if (use_guided_ch)
                 {
-                    double a = fabs (r [k]) ;
-                    if (!(a < 1.0e100))
-                        bad_val = 1 ;
-                    else if (a > max_dx)
-                        max_dx = a ;
+                    #pragma omp for schedule(guided, 2048)
+                    for (unsigned int k = 0 ; k < n ; k++)
+                    {
+                        double a = fabs (r [k]) ;
+                        if (!(a < 1.0e100)) bad_val = 1 ;
+                        else if (a > max_dx) max_dx = a ;
+                    }
+                }
+                else
+                {
+                    #pragma omp for schedule(static)
+                    for (unsigned int k = 0 ; k < n ; k++)
+                    {
+                        double a = fabs (r [k]) ;
+                        if (!(a < 1.0e100)) bad_val = 1 ;
+                        else if (a > max_dx) max_dx = a ;
+                    }
                 }
             }
-#else
-            #pragma omp parallel for num_threads(chord_t) schedule(static) reduction(max:max_dx) reduction(|:bad_val)
-            for (unsigned int k = 0 ; k < n ; k++)
-            {
-                double a = fabs (r [k]) ;
-                if (!(a < 1.0e100))
-                    bad_val = 1 ;
-                else if (a > max_dx)
-                    max_dx = a ;
-            }
-#endif
             if (cc->prof_enabled)
             {
                 double t_c2 = omp_get_wtime () ;
@@ -2296,25 +2348,27 @@ SMPkluChordCommit (SMPmatrix *Matrix, double RHS[], const double Xold[])
     {
         int commit_cap = (n >= 100000u) ? 64 : 16 ;
         int commit_t = (max_t > commit_cap) ? commit_cap : max_t ;
-#if defined(__aarch64__) && defined(__linux__)
-        commit_t = klu_arm64_clamp_threads (commit_t, (n <= 8192u) ? 5 : 10) ;
-#endif
+        commit_t = klu_topo_clamp_threads (commit_t, (n <= 8192u) ? 1 : 0) ;
+        int use_guided_cm = ngspice_topo_is_hybrid () ;
         if (km->KLUmatrixIdentityMap == 1)
         {
             RHS [0] = 0.0 ;
-#if defined(__aarch64__)
             #pragma omp parallel num_threads(commit_t)
             {
                 KLU_SMP_HEAL_AFFINITY () ;
-                #pragma omp for schedule(guided, 2048)
-                for (j = 0 ; j < n ; j++)
-                    RHS [j + 1] = Xold [j + 1] + dx [j] ;
+                if (use_guided_cm)
+                {
+                    #pragma omp for schedule(guided, 2048)
+                    for (j = 0 ; j < n ; j++)
+                        RHS [j + 1] = Xold [j + 1] + dx [j] ;
+                }
+                else
+                {
+                    #pragma omp for schedule(static)
+                    for (j = 0 ; j < n ; j++)
+                        RHS [j + 1] = Xold [j + 1] + dx [j] ;
+                }
             }
-#else
-            #pragma omp parallel for num_threads(commit_t) schedule(static)
-            for (j = 0 ; j < n ; j++)
-                RHS [j + 1] = Xold [j + 1] + dx [j] ;
-#endif
             if (km->KLUmatrixNrhs > n + 1)
                 memset (RHS + n + 1, 0, (size_t) (km->KLUmatrixNrhs - (n + 1)) * sizeof (double)) ;
             return ;
@@ -2325,23 +2379,29 @@ SMPkluChordCommit (SMPmatrix *Matrix, double RHS[], const double Xold[])
             #pragma omp parallel num_threads(commit_t)
             {
                 KLU_SMP_HEAL_AFFINITY () ;
-#if defined(__aarch64__)
-                #pragma omp for schedule(guided, 2048)
-#else
-                #pragma omp for schedule(static)
-#endif
-                for (unsigned int k = 0 ; k < nrhs_len ; k++)
-                    RHS [k] = 0.0 ;
-#if defined(__aarch64__)
-                #pragma omp for schedule(guided, 1024)
-#else
-                #pragma omp for schedule(static)
-#endif
-                for (unsigned int k = 0 ; k < n ; k++)
+                if (use_guided_cm)
                 {
-                    unsigned int idx = map [k + 1] ;
-                    if (idx != 0)
-                        RHS [idx] = Xold [idx] + dx [k] ;
+                    #pragma omp for schedule(guided, 2048)
+                    for (unsigned int k = 0 ; k < nrhs_len ; k++)
+                        RHS [k] = 0.0 ;
+                    #pragma omp for schedule(guided, 1024)
+                    for (unsigned int k = 0 ; k < n ; k++)
+                    {
+                        unsigned int idx = map [k + 1] ;
+                        if (idx != 0) RHS [idx] = Xold [idx] + dx [k] ;
+                    }
+                }
+                else
+                {
+                    #pragma omp for schedule(static)
+                    for (unsigned int k = 0 ; k < nrhs_len ; k++)
+                        RHS [k] = 0.0 ;
+                    #pragma omp for schedule(static)
+                    for (unsigned int k = 0 ; k < n ; k++)
+                    {
+                        unsigned int idx = map [k + 1] ;
+                        if (idx != 0) RHS [idx] = Xold [idx] + dx [k] ;
+                    }
                 }
             }
             return ;
@@ -5032,26 +5092,35 @@ LoadGmin_CSC (double **diag, unsigned int n, double Gmin)
         int gmin_t = omp_get_max_threads () ;
         int gmin_cap = (n >= 100000u) ? 64 : 16 ;
         if (gmin_t > gmin_cap) gmin_t = gmin_cap ;
-#if defined(__aarch64__) && defined(__linux__)
-        gmin_t = klu_arm64_clamp_threads (gmin_t, 10) ;
-        #pragma omp parallel num_threads(gmin_t) if(n >= 16384 && gmin_t > 1)
+        gmin_t = klu_topo_clamp_threads (gmin_t, 0) ;
+        if (n >= 16384 && gmin_t > 1)
         {
-            KLU_SMP_HEAL_AFFINITY () ;
-            #pragma omp for schedule(guided, 2048)
-            for (i = 0 ; i < n ; i++) {
-                if (diag [i] != NULL) {
-                    *(diag [i]) += Gmin ;
+            int use_guided_gm = ngspice_topo_is_hybrid () ;
+            #pragma omp parallel num_threads(gmin_t)
+            {
+                KLU_SMP_HEAL_AFFINITY () ;
+                if (use_guided_gm)
+                {
+                    #pragma omp for schedule(guided, 2048)
+                    for (i = 0 ; i < n ; i++) {
+                        if (diag [i] != NULL) *(diag [i]) += Gmin ;
+                    }
+                }
+                else
+                {
+                    #pragma omp for schedule(static)
+                    for (i = 0 ; i < n ; i++) {
+                        if (diag [i] != NULL) *(diag [i]) += Gmin ;
+                    }
                 }
             }
         }
-#else
-        #pragma omp parallel for num_threads(gmin_t) schedule(static) if(n >= 16384 && gmin_t > 1)
-        for (i = 0 ; i < n ; i++) {
-            if (diag [i] != NULL) {
-                *(diag [i]) += Gmin ;
+        else
+        {
+            for (i = 0 ; i < n ; i++) {
+                if (diag [i] != NULL) *(diag [i]) += Gmin ;
             }
         }
-#endif
 #else
         for (i = 0 ; i < n ; i++) {
             if (diag [i] != NULL) {

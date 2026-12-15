@@ -8,6 +8,7 @@ Modified: 2000 AlansFixes
 #define ngspice_OPTDEFS_H
 
 #include <stddef.h>
+#include "ngspice/opt_config.h"
 
     /* structure used to describe the statistics to be collected */
 
@@ -136,7 +137,10 @@ enum {
     OPT_LTEABSTOL,
     OPT_LTETRTOL,
     OPT_NEWTRUNC,
+#if NGSPICE_OPT_EXP_FAST
     OPT_EXP_FAST,
+#endif
+    OPT_OPT_PROFILE,
 };
 
 #ifdef XSPICE

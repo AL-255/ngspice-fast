@@ -11,13 +11,14 @@ Author: 1985 Thomas L. Quarles
  */
 
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_omp.h"
 #include "ngspice/cktdefs.h"
 #include "ngspice/smpdefs.h"
 #include <limits.h>
 #ifdef USE_OMP
 #include <omp.h>
 #endif
-#if NGSPICE_OPT_APPLE
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
 #include <arm_neon.h>
 #endif
 
@@ -71,6 +72,7 @@ NIconvTest(CKTcircuit *ckt)
         const unsigned char * restrict rflags_dig = NULL;
         double dig_reltol = reltol;
         double dig_volttol = voltTol;
+#if NGSPICE_OPT_EXP_FAST
         if (ckt->CKTexpFast && (ckt->CKTmode & MODETRAN) && (ckt->CKTmode & MODEUIC)) {
             if (ckt->CKTag[0] > 0.0) {
                 double cap_itol = 2.5e-11 * ckt->CKTag[0] * voltTol;
@@ -101,6 +103,7 @@ NIconvTest(CKTcircuit *ckt)
                 }
             }
         }
+#endif
 
         int sub_only = (ckt->CKTmrSubActive && ckt->CKTmrFastNodes && ckt->CKTmrSubNFast > 0);
         int n_loop = sub_only ? ckt->CKTmrSubNFast : size;
@@ -116,10 +119,10 @@ NIconvTest(CKTcircuit *ckt)
         }
         if (eff_threads > 1) {
             int first_fail = INT_MAX;
+            int use_guided = (ngspice_topo_is_hybrid() && eff_threads > ngspice_topo_big_core_count());
             #pragma omp parallel num_threads(eff_threads)
             {
-#if defined(__aarch64__) && defined(__linux__)
-                if (eff_threads > 10) {
+                if (use_guided) {
                     #pragma omp for schedule(guided, 256)
                     for (int li = 0; li < size; li++) {
                         if (li >= __atomic_load_n(&first_fail, __ATOMIC_RELAXED))
@@ -142,9 +145,7 @@ NIconvTest(CKTcircuit *ckt)
                             }
                         }
                     }
-                } else
-#endif
-                {
+                } else {
                     #pragma omp for schedule(static, 256)
                     for (int li = 0; li < size; li++) {
                         if (li >= __atomic_load_n(&first_fail, __ATOMIC_RELAXED))
@@ -191,7 +192,7 @@ NIconvTest(CKTcircuit *ckt)
 #endif
         {
             int li_start = 0;
-#if NGSPICE_OPT_APPLE
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
             if (!sub_only) {
                 const float64x2_t vrel = vdupq_n_f64(reltol);
                 const float64x2_t vvt  = vdupq_n_f64(voltTol);

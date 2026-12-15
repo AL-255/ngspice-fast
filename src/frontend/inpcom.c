@@ -2631,7 +2631,7 @@ static struct inp_read_t inp_read(FILE* fp, int call_depth, const char* dir_name
     /* Native Spectre (.scs) compatibility translation */
     char **spe_lines = NULL;
     size_t spe_idx = 0, spe_nlines = 0;
-    if (!intfile && !comfile && fp && inp_spectre_should_translate(fp, file_name)) {
+    if (NGSPICE_OPT_SPECTRE && !intfile && !comfile && fp && inp_spectre_should_translate(fp, file_name)) {
         spe_lines = inp_spectre_translate_fp(fp, dir_name, file_name, (call_depth == 0), &spe_nlines);
     }
     /* First read in all lines & put them in the struct cc */
@@ -3432,7 +3432,7 @@ inc_have_newcard:;
             NgIncCacheEntry *ce = local_pdk[pi].ce;
             struct card *anc = local_pdk[pi].anchor;
             const struct NgDeckIndex *ngidx = NULL;
-            bool skip_nglib_for_msd = (want_msd_7t && ce->resolved_path &&
+            bool skip_nglib_for_msd = (NGSPICE_OPT_MSD_LIBERTY && want_msd_7t && ce->resolved_path &&
                                        strstr(ce->resolved_path, "gf180mcu_fd_sc_mcu7t5v0") != NULL);
 
             if (!top_has_param && !skip_nglib_for_msd && !ce->precomp_failed && ce->precomp_blob_path &&
@@ -4898,8 +4898,12 @@ void comment_out_unused_subckt_models(struct card *start_card)
     int i = 0, fence;
     bool processing_subckt = FALSE, remove_subckt = FALSE, has_models = FALSE;
     bool has_xm_inlined = FALSE;
+#if NGSPICE_OPT_MSD_LIBERTY && NGSPICE_OPT_GENERAL
     const char *ef_env = getenv("NGSPICE_EXP_FAST");
     bool want_msd_lib = inp_query_cp_exp_fast(ef_env && atoi(ef_env) != 0);
+#else
+    bool want_msd_lib = FALSE;
+#endif
     int skip_control = 0, nested_subckt = 0, scan_ctrl = 0;
 
     used_subckts = nlist_allocate(100);
@@ -4913,8 +4917,10 @@ void comment_out_unused_subckt_models(struct card *start_card)
             has_models = TRUE;
         if (ciprefix(".cmodel", ls_c))
             has_models = TRUE;
+#if NGSPICE_OPT_MSD_LIBERTY && NGSPICE_OPT_GENERAL
         if (*ls_c != '*')
             inp_check_exp_fast_line(ls_c, scan_ctrl > 0, &want_msd_lib);
+#endif
         if (!has_xm_inlined &&
             ((strncasecmp(ls_c, "xm_", 3) == 0 && ls_c[3] >= '0' && ls_c[3] <= '9') ||
              (strncasecmp(ls_c, "m.m_", 4) == 0 && ls_c[4] >= '0' && ls_c[4] <= '9')))

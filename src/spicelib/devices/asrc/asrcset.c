@@ -70,7 +70,7 @@ int ASRCsetup(SMPmatrix *matrix, GENmodel *inModel, CKTcircuit *ckt,
             here->ASRCvars = TMALLOC(int, here->ASRCtree->numVars);
             here->ASRCacValues = TMALLOC(double, here->ASRCtree->numVars + 1);
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
             {
                 int has_temp = 0;
                 FREE(here->ASRCaffDerivs);
@@ -163,7 +163,7 @@ ASRCunsetup(GENmodel *inModel, CKTcircuit *ckt)
             FREE(here->ASRCposPtr);
             FREE(here->ASRCvars);
             FREE(here->ASRCacValues);
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
             FREE(here->ASRCaffDerivs);
             here->ASRCisAffine = 0;
             here->ASRCaffValid = 0;

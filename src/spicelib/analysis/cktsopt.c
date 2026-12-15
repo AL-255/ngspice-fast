@@ -17,6 +17,7 @@ Modified: 2000 AlansFixes
 #include "ngspice/ifsim.h"
 #include "ngspice/cktdefs.h"
 #include "ngspice/sperror.h"
+#include "ngspice/opt_runtime.h"
 
 #include "analysis.h"
 
@@ -205,14 +206,31 @@ CKTsetOpt(CKTcircuit *ckt, JOB *anal, int opt, IFvalue *val)
             "    compilation with preprocessor flag 'PREDICTOR' is required.\n");
 #endif
         break;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_EXP_FAST
     case OPT_EXP_FAST:
+#  if NGSPICE_OPT_GENERAL
         if (task)
             task->TSKexpFast = val->iValue;
         if (ckt)
             ckt->CKTexpFast = val->iValue;
+#  endif
         break;
 #endif
+    case OPT_OPT_PROFILE:
+        if (val && val->sValue) {
+            if (ngspice_opt_apply_profile(val->sValue) != 0)
+                return E_BADPARM;
+#if NGSPICE_OPT_GENERAL && NGSPICE_OPT_EXP_FAST
+            {
+                const ngspice_opt_cfg_t *ocfg = ngspice_opt_get_cfg();
+                if (task)
+                    task->TSKexpFast = ocfg->exp_fast;
+                if (ckt)
+                    ckt->CKTexpFast = ocfg->exp_fast;
+            }
+#endif
+        }
+        break;
 /* gtri - begin - wbk - add new options */
 #ifdef XSPICE
     case OPT_EVT_MAX_OP_ALTER:
@@ -257,10 +275,6 @@ CKTsetOpt(CKTcircuit *ckt, JOB *anal, int opt, IFvalue *val)
         else {
           fprintf(stderr, "WARNING - Rshunt option too small.  Ignored.\n");
         }
-        break;
-#else
-    case OPT_ENH_RSHUNT:
-        fprintf(stderr, "WARNING - Option Rshunt available only with XSPICE enabled.\n");
         break;
 #endif
 /* gtri - end - wbk - add new options */
@@ -389,7 +403,10 @@ static IFparm OPTtbl[] = {
  { "lteabstol", OPT_LTEABSTOL,IF_SET | IF_REAL,"Absolute error tolerence" },
  { "ltetrtol", OPT_LTETRTOL,IF_SET | IF_REAL,"Truncation error overestimation factor" },
  { "newtrunc", OPT_NEWTRUNC,IF_SET | IF_FLAG,"voltage controlled truncation" },
- { "exp_fast", OPT_EXP_FAST,IF_SET | IF_INTEGER,"Experimental fast mixed-signal mode" }
+#if NGSPICE_OPT_EXP_FAST
+ { "exp_fast", OPT_EXP_FAST,IF_SET | IF_INTEGER,"Experimental fast mixed-signal mode" },
+#endif
+ { "opt_profile", OPT_OPT_PROFILE,IF_SET | IF_STRING,"Runtime optimization task profile" }
 
 };
 

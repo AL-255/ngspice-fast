@@ -6,9 +6,10 @@
  *   B4P(name) -> BSIM4v5##name  or  BSIM4v6##name
  *   B4_IS_V6  -> 0 or 1
  */
-#if NGSPICE_OPT_ZEN4
+#if NGSPICE_OPT_SIMD && ARCH_HAS_AVX512
 
 #include "ngspice/bsim4_avx512_core.h"
+#include "ngspice/bsim4_ckt_compat.h"
 #include "ngspice/bsim4_lut_avx512.h"
 #ifdef USE_OMP
 extern int ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work);
@@ -53,6 +54,9 @@ B4P(freeAvxLatent)(void *p)
 static inline int
 B4P(mrLatentEnabled)(void)
 {
+#if !NGSPICE_OPT_BSIM4_MRLATENT
+    return 0;
+#else
     static int init = 0, en = 1;
     if (!init) {
         en = 1;
@@ -66,6 +70,7 @@ B4P(mrLatentEnabled)(void)
         init = 1;
     }
     return en;
+#endif
 }
 
 static inline double
@@ -83,14 +88,14 @@ B4P(mrLatentVtol)(const CKTcircuit *ckt, int is_digital_blk)
     }
     if (has_ov) return ov;
     double vt = ckt->CKTvoltTol;
-    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
-    if (is_digital_blk && ckt->CKTexpFast) {
+    const int is_msd_med = (B4_CKT_EXP_FAST(ckt) != 0 && B4_CKT_ADEV_FLAG(ckt) != 0 && ckt->CKTmaxEqNum >= 700);
+    if (is_digital_blk && B4_CKT_EXP_FAST(ckt)) {
         if (ckt->CKTmaxEqNum >= 10000)
             return 1.0e-4;
         if (ckt->CKTreltol <= 3.0e-3 &&
             ((ckt->CKTmode & MODEUIC) || (ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10)) &&
             (ckt->CKTmaxEqNum >= 950 || is_msd_med ||
-             ((ckt->CKTmode & MODEUIC) && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))
+             ((ckt->CKTmode & MODEUIC) && B4_CKT_ADEV_FLAG(ckt) != 0 && ckt->CKTmaxEqNum >= 150)))
         {
             static int s_dv_init = 0;
             static double s_dv_cap = 1.65e-4;
@@ -108,7 +113,7 @@ B4P(mrLatentVtol)(const CKTcircuit *ckt, int is_digital_blk)
         double vdig = (ckt->CKTmaxEqNum >= 1500 || is_msd_med) ? 2.5e-5 : 1.0e-5;
         return (vt < vdig && !(ckt->CKTmaxEqNum >= 1500 || is_msd_med)) ? vt : vdig;
     }
-    if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+    if (B4_CKT_EXP_FAST(ckt) != 0 && !(ckt->CKTmode & MODEUIC) &&
         ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3)
         return 4.5e-5;
     double vcap = (ckt->CKTmaxEqNum >= 10000) ? 1.0e-4 : 1.0e-5;
@@ -148,13 +153,13 @@ B4P(mrLatentStreakReq)(const CKTcircuit *ckt, int is_digital_blk)
         init = 1;
     }
     if (has_ov) return req;
-    if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+    if (B4_CKT_EXP_FAST(ckt) != 0 && !(ckt->CKTmode & MODEUIC) &&
         ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3)
         return (ckt->CKTmaxEqNum >= 3000) ? 2 : 1;
-    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
-    if (is_digital_blk && ckt->CKTexpFast && ckt->CKTreltol <= 3.0e-3 &&
+    const int is_msd_med = (B4_CKT_EXP_FAST(ckt) != 0 && B4_CKT_ADEV_FLAG(ckt) != 0 && ckt->CKTmaxEqNum >= 700);
+    if (is_digital_blk && B4_CKT_EXP_FAST(ckt) && ckt->CKTreltol <= 3.0e-3 &&
         (ckt->CKTmaxEqNum >= 1100 || is_msd_med || ((ckt->CKTmode & MODEUIC) &&
-         (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))))
+         (ckt->CKTmaxEqNum >= 950 || (B4_CKT_ADEV_FLAG(ckt) != 0 && ckt->CKTmaxEqNum >= 150)))))
     {
         if (ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10 &&
             (ckt->CKTmaxEqNum >= 1150 || is_msd_med) && ckt->CKTmaxEqNum < 10000)
@@ -274,7 +279,7 @@ B4P(isAvxEligibleTran)(CKTcircuit *ckt)
 {
     static int disabled = -1;
     if (disabled < 0)
-        disabled = (getenv("NGSPICE_NO_AVX512") != NULL) ? 1 : 0;
+        disabled = b4_env_simd_disabled();
     if (disabled)
         return 0;
 
@@ -295,7 +300,7 @@ B4P(isAvxEligibleDcOp)(CKTcircuit *ckt)
 {
     static int disabled = -1;
     if (disabled < 0)
-        disabled = (getenv("NGSPICE_NO_AVX512") != NULL) ? 1 : 0;
+        disabled = b4_env_simd_disabled();
     if (disabled)
         return 0;
 
@@ -352,8 +357,9 @@ B4P(isAnalogInstName)(const char *name)
 static void
 B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
 {
-    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
-    const int want_f32 = (ckt->CKTexpFast != 0 && (ckt->CKTmaxEqNum >= 1150 || is_msd_med));
+    const int is_msd_med = (B4_CKT_EXP_FAST(ckt) != 0 && B4_CKT_ADEV_FLAG(ckt) != 0 && ckt->CKTmaxEqNum >= 700);
+    const int want_f32 = (NGSPICE_OPT_BSIM4_FP32 && B4_CKT_EXP_FAST(ckt) != 0 &&
+                          !b4_env_fp32_disabled() && (ckt->CKTmaxEqNum >= 1150 || is_msd_med));
     double *ax = NULL;
     unsigned int nz = 0;
 #ifdef KLU
@@ -441,7 +447,7 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
     int nDigGeoms = 0;
     int nDigInsts = 0;
     double lut_vdd = 0.0;
-    if (ckt->CKTexpFast != 0 && nElig > 32) {
+    if (NGSPICE_OPT_BSIM4_LUT && B4_CKT_EXP_FAST(ckt) != 0 && !b4_env_lut_disabled() && nElig > 32) {
         instGeomId = (int16_t *)malloc((size_t)count * sizeof(int16_t));
         instIsDig  = (uint8_t *)calloc((size_t)count, sizeof(uint8_t));
         instSymLut = (uint8_t *)calloc((size_t)count, sizeof(uint8_t));
@@ -450,30 +456,30 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                 instGeomId[idx] = -1;
         }
     }
-    if (ckt->CKTexpFast != 0 && instGeomId && nElig > 32) {
+    if (NGSPICE_OPT_BSIM4_LUT && B4_CKT_EXP_FAST(ckt) != 0 && instGeomId && nElig > 32) {
         uint8_t *rail_kind = NULL;
         int is_single_supply = 0;
         lut_vdd = b4_lut_discover_rails(ckt, &rail_kind, &is_single_supply);
         if (rail_kind && lut_vdd >= 1.2) {
-#if NGSPICE_OPT_GENERAL
-            if (is_single_supply && g_exp_rail_ckt == (const void *)ckt && g_exp_rail_flags != NULL) {
-                unsigned char *rfl = g_exp_rail_flags;
-                int max_u = g_exp_rail_len - 1;
-                for (int ei = 0; ei < nElig; ei++) {
-                    B4P(instance) *h = InstArray[eligIdx[ei]];
-                    B4P(model) *m = B4P(modPtr)(h);
-                    int bn = h->B4P(bNodePrime);
-                    int want_rk = (m->B4P(type) > 0) ? 1 : 2;
-                    if (bn < 0 || bn > ckt->CKTmaxEqNum || rail_kind[bn] != want_rk)
-                        continue;
-                    unsigned char bit_r = (want_rk == 1) ? 1u : 2u;
-                    int dn = h->B4P(dNodePrime);
-                    int sn = h->B4P(sNodePrime);
-                    if (dn > 0 && dn <= max_u) rfl[dn] |= bit_r;
-                    if (sn > 0 && sn <= max_u) rfl[sn] |= bit_r;
+            {
+                unsigned char *rfl = B4_RAIL_FLAGS(ckt);
+                if (is_single_supply && rfl != NULL) {
+                    int max_u = B4_RAIL_LEN(ckt) - 1;
+                    for (int ei = 0; ei < nElig; ei++) {
+                        B4P(instance) *h = InstArray[eligIdx[ei]];
+                        B4P(model) *m = B4P(modPtr)(h);
+                        int bn = h->B4P(bNodePrime);
+                        int want_rk = (m->B4P(type) > 0) ? 1 : 2;
+                        if (bn < 0 || bn > ckt->CKTmaxEqNum || rail_kind[bn] != want_rk)
+                            continue;
+                        unsigned char bit_r = (want_rk == 1) ? 1u : 2u;
+                        int dn = h->B4P(dNodePrime);
+                        int sn = h->B4P(sNodePrime);
+                        if (dn > 0 && dn <= max_u) rfl[dn] |= bit_r;
+                        if (sn > 0 && sn <= max_u) rfl[sn] |= bit_r;
+                    }
                 }
             }
-#endif
             const int nmax_eq = ckt->CKTmaxEqNum;
             uint8_t *node_mos_types = (uint8_t *)calloc((size_t)(nmax_eq + 1), sizeof(uint8_t));
             uint8_t *inst_dig_cand  = (uint8_t *)calloc((size_t)count, sizeof(uint8_t));
@@ -528,10 +534,10 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                     if (e_pl && *e_pl)
                         pex_lut_min_n = atoi(e_pl);
                 }
-                const int is_sc_lut_skip = (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+                const int is_sc_lut_skip = (B4_CKT_EXP_FAST(ckt) != 0 && !(ckt->CKTmode & MODEUIC) &&
                                             ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 &&
                                             ckt->CKTreltol <= 3.0e-3);
-                const int allow_pex_lut = (ckt->CKTexpFast != 0 && !is_sc_lut_skip &&
+                const int allow_pex_lut = (B4_CKT_EXP_FAST(ckt) != 0 && !is_sc_lut_skip &&
                                            (ckt->CKTmaxEqNum >= pex_lut_min_n || is_msd_med));
                 int hmask = hcap - 1;
                 int hused = 0;
@@ -590,7 +596,7 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                         continue;
                     if (!has_cmos_comp && has_nonzero_ad_as)
                         continue;
-                    if (ckt->CKTexpFast != 0 && !is_pex_db_lut)
+                    if (B4_CKT_EXP_FAST(ckt) != 0 && !is_pex_db_lut)
                         inst_dig_cand[idx] = (uint8_t)((!has_nonzero_ad_as && sym_jct) ? 2 : 1);
                     if (instSymLut && sym_jct)
                         instSymLut[idx] = 1;
@@ -671,17 +677,13 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
         free(rail_kind);
     }
 
-    if (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
+    if (B4_CKT_EXP_FAST(ckt) != 0 && (ckt->CKTmode & MODEUIC) &&
         ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
-         (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)))
+         (B4_CKT_ADEV_FLAG(ckt) != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)))
     {
-        extern const void    *g_exp_rail_ckt;
-        extern int            g_exp_rail_len;
-        extern unsigned char *g_exp_rail_flags;
-        if (g_exp_rail_ckt == (const void *)ckt && g_exp_rail_flags &&
-            g_exp_rail_len > ckt->CKTmaxEqNum)
+        unsigned char *rfl = B4_RAIL_FLAGS(ckt);
+        if (rfl && B4_RAIL_LEN(ckt) > ckt->CKTmaxEqNum)
         {
-            unsigned char *rfl = g_exp_rail_flags;
             int nmax_r = ckt->CKTmaxEqNum;
             for (int idx = 0; idx < count; idx++) {
                 B4P(instance) *h = InstArray[idx];
@@ -704,11 +706,11 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
         int tiny_ckt = (ckt->CKTmaxEqNum < 500);
         B4P(sort_inst_arr)     = InstArray;
         B4P(sort_legacy_small) = tiny_ckt;
-        B4P(sort_is_dig)       = (!tiny_ckt && ckt->CKTexpFast != 0 && nDigInsts > 0) ? instIsDig : NULL;
+        B4P(sort_is_dig)       = (!tiny_ckt && B4_CKT_EXP_FAST(ckt) != 0 && nDigInsts > 0) ? instIsDig : NULL;
         B4P(sort_geom_id)      = (!tiny_ckt && nDigGeoms > 0) ? instGeomId : NULL;
-        B4P(sort_exp_fast)     = (!tiny_ckt && ckt->CKTexpFast != 0);
+        B4P(sort_exp_fast)     = (!tiny_ckt && B4_CKT_EXP_FAST(ckt) != 0);
         B4P(sort_by_name)      = (!tiny_ckt && getenv("NGSPICE_NO_MR_PACK") == NULL);
-        B4P(sort_by_topo)      = ((!tiny_ckt && ckt->CKTexpFast != 0 &&
+        B4P(sort_by_topo)      = ((!tiny_ckt && B4_CKT_EXP_FAST(ckt) != 0 &&
                                    !(ckt->CKTmode & MODEUIC) && ckt->CKTmaxStep >= 5.0e-9 &&
                                    ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3) ||
                                   getenv("NGSPICE_TOPO_SORT") != NULL);
@@ -1314,7 +1316,7 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
         }
         if ((ckt->CKTmode & MODEUIC) &&
             ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
-             (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 &&
+             (B4_CKT_EXP_FAST(ckt) != 0 && B4_CKT_ADEV_FLAG(ckt) != 0 &&
               ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)) &&
             blk->has_trap_tunnel)
             all_dig = 0;
@@ -1418,7 +1420,7 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
     }
 
     /* Prepare lazy-populated Hermite LUT descriptors for digital standard-cell geometries */
-    if (ckt->CKTexpFast && nDigGeoms > 0 && nBlocks > 0 && lut_vdd >= 1.2) {
+    if (NGSPICE_OPT_BSIM4_LUT && !b4_env_lut_disabled() && B4_CKT_EXP_FAST(ckt) && nDigGeoms > 0 && nBlocks > 0 && lut_vdd >= 1.2) {
         BSIM4AvxLutSet *lut = (BSIM4AvxLutSet *)calloc(1, sizeof(BSIM4AvxLutSet));
         BSIM4Avx512Block *pblks = NULL;
         if (lut && posix_memalign((void **)&pblks, 64, (size_t)nDigGeoms * sizeof(BSIM4Avx512Block)) == 0) {
@@ -1602,7 +1604,7 @@ B4P(avxBypassTol)(const CKTcircuit *ckt)
     }
     if (mode == 1) return -1.0;
     if (mode == 2) return override_tol;
-    if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+    if (B4_CKT_EXP_FAST(ckt) != 0 && !(ckt->CKTmode & MODEUIC) &&
         ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3)
         return 9.0e-5;
     double vt = ckt->CKTvoltTol;
@@ -2545,7 +2547,7 @@ B4P(evalAvxBlock)(
         int ez_step = 0, ez_base = 0;
         if (B4P(blockCacheMatch)(dyn, vds_r, vgs_r, vbs_r, vtol,
                                  ckt->CKTreltol, ckt->CKTabstol, ag0,
-                                 ckt->CKTexpFast ? ((ckt->CKTmaxEqNum >= 1500 && ckt->CKTmaxEqNum < 15000) ? 2 : 1) : 0,
+                                 B4_CKT_EXP_FAST(ckt) ? ((ckt->CKTmaxEqNum >= 1500 && ckt->CKTmaxEqNum < 15000) ? 2 : 1) : 0,
                                  active_mask, &ez_step, &ez_base)) {
             if (!ez_step) {
                 bsim4_avx512_l1_sync_state(dyn, vds_r, vgs_r, vbs_r, ag0, s0);
@@ -2601,7 +2603,7 @@ B4P(evalAvxBlock)(
 #ifndef PREDICTOR
     if (is_pred) {
 #if NGSPICE_OPT_GENERAL
-        if (ckt->CKTtaPredActive) {
+        if (B4_CKT_TA_PRED_ACTIVE(ckt)) {
             for (int lane = 0; lane < nact; lane++) {
                 int st = dyn->stateBase[lane];
                 double s1_vds = s1[st + 3], s1_vgs = s1[st + 2], s1_vbs = s1[st + 1];
@@ -2732,7 +2734,7 @@ B4P(evalAvxBlock)(
         int ez_step = 0, ez_base = 0;
         if (B4P(blockCacheMatch)(dyn, vds, vgs, vbs, vtol,
                                  ckt->CKTreltol, ckt->CKTabstol, ag0,
-                                 ckt->CKTexpFast ? ((ckt->CKTmaxEqNum >= 1500 && ckt->CKTmaxEqNum < 15000) ? 2 : 1) : 0,
+                                 B4_CKT_EXP_FAST(ckt) ? ((ckt->CKTmaxEqNum >= 1500 && ckt->CKTmaxEqNum < 15000) ? 2 : 1) : 0,
                                  active_mask, &ez_step, &ez_base)) {
             bsim4_avx512_integrate_and_assemble(blk, dyn, vds, vgs, vbs, !(ez_step && ez_base), same_step,
                                                 ag0, ag1, ag2, ag3,
@@ -2750,7 +2752,7 @@ B4P(evalAvxBlock)(
     }
 
     /* Tier 2 (exp_fast): evaluate rail-tied z=0 digital standard-cell block via zero-gather 2D Hermite LUT */
-    if (!dc_only && !need_aos && ckt->CKTexpFast && blk->m_lut_elig && blk->lutSet) {
+    if (!dc_only && !need_aos && B4_CKT_EXP_FAST(ckt) && blk->m_lut_elig && blk->lutSet) {
         if (b4_lut2d_eval_block((BSIM4AvxLutSet *)blk->lutSet, blk, dyn, vds, vgs, vbs,
                                 ckt->CKTgmin, same_step, ag0, ag1, ag2, ag3,
                                 is_gear3, is_gear2, is_trap2, s0, s1, s2, s3)) {
@@ -3744,7 +3746,7 @@ B4P(latentUnfreezeAll)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 B4P(stampFrozenDelta)(&blocks[bi], &dyn[bi], km, ag0, -1.0);
             if (ckt->CKTmode & MODETRAN)
                 B4P(syncFrozenStateOnWake)(&dyn[bi], ckt, sync_s0);
-            B4P(clearStaleReanchorOnWake)(&dyn[bi], (ckt->CKTexpFast && dyn[bi].is_digital_blk) ? vtol_dig : vtol_ana);
+            B4P(clearStaleReanchorOnWake)(&dyn[bi], (B4_CKT_EXP_FAST(ckt) && dyn[bi].is_digital_blk) ? vtol_dig : vtol_ana);
             dyn[bi].latent_frozen = 0;
             dyn[bi].latent_streak = 0;
             dyn[bi].stamp_valid = 0;
@@ -3891,7 +3893,7 @@ static void
 B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
 {
     int lat_en = B4P(mrLatentEnabled)();
-    int cf_active = ckt->CKTmrSubActive;
+    int cf_active = B4_CKT_MR_SUB_ACTIVE(ckt);
     BSIM4AvxLatentState *lat_cur = (BSIM4AvxLatentState *)head->B4P(AvxLatent);
 
     /* Restore slow unfrozen BSIM4 blocks' states when returning from a compound-fast micro-burst */
@@ -3906,7 +3908,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
             if (!lat_cur->cfIsFastBlk[bi] && !dyn[bi].latent_frozen && dyn[bi].phys_valid) {
                 if (ckt->CKTmode & MODETRAN)
                     B4P(syncFrozenStateOnWake)(&dyn[bi], ckt, sync_s0);
-                B4P(clearStaleReanchorOnWake)(&dyn[bi], (ckt->CKTexpFast && dyn[bi].is_digital_blk) ? cf_vtol_dig : cf_vtol_ana);
+                B4P(clearStaleReanchorOnWake)(&dyn[bi], (B4_CKT_EXP_FAST(ckt) && dyn[bi].is_digital_blk) ? cf_vtol_dig : cf_vtol_ana);
                 dyn[bi].last_time = -1.0;
             }
         }
@@ -3916,7 +3918,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
 
     if (!lat_en && !cf_active)
         return;
-    if (ckt->CKTexpFast != 0 && !cf_active && !(ckt->CKTmode & MODEUIC) &&
+    if (B4_CKT_EXP_FAST(ckt) != 0 && !cf_active && !(ckt->CKTmode & MODEUIC) &&
         ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3 &&
         getenv("NGSPICE_MR_LATENT") == NULL)
     {
@@ -4001,7 +4003,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
             int uniq[32];
             int woke_any = 0;
 
-            int sub_only = (cf_active && ckt->CKTmrFastNodes && ckt->CKTmrSubNFast > 0);
+            int sub_only = (cf_active && B4_CKT_MR_FAST_NODES(ckt) && B4_CKT_MR_SUB_NFAST(ckt) > 0);
             if (!sub_only && wtol != NULL) {
                 const __m512i v_abs_mask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
                 int u = 1;
@@ -4032,7 +4034,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                                         wtol[uk] = 1.0e30;
                                 }
                                 B4P(syncFrozenStateOnWake)(d, ckt, !is_pred);
-                                B4P(clearStaleReanchorOnWake)(d, (ckt->CKTexpFast && d->is_digital_blk) ? vtol_dig : vtol_ana);
+                                B4P(clearStaleReanchorOnWake)(d, (B4_CKT_EXP_FAST(ckt) && d->is_digital_blk) ? vtol_dig : vtol_ana);
                                 d->latent_frozen = 0;
                                 d->latent_streak = 0;
                                 d->stamp_valid = 0;
@@ -4066,7 +4068,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                                 wtol[uk] = 1.0e30;
                         }
                         B4P(syncFrozenStateOnWake)(d, ckt, !is_pred);
-                        B4P(clearStaleReanchorOnWake)(d, (ckt->CKTexpFast && d->is_digital_blk) ? vtol_dig : vtol_ana);
+                        B4P(clearStaleReanchorOnWake)(d, (B4_CKT_EXP_FAST(ckt) && d->is_digital_blk) ? vtol_dig : vtol_ana);
                         d->latent_frozen = 0;
                         d->latent_streak = 0;
                         d->stamp_valid = 0;
@@ -4081,9 +4083,9 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                     }
                 }
             } else {
-                int n_loop = sub_only ? ckt->CKTmrSubNFast : (N - 1);
+                int n_loop = sub_only ? B4_CKT_MR_SUB_NFAST(ckt) : (N - 1);
                 for (int li = 0; li < n_loop; li++) {
-                    int node = sub_only ? ckt->CKTmrFastNodes[li] : (li + 1);
+                    int node = sub_only ? B4_CKT_MR_FAST_NODES(ckt)[li] : (li + 1);
                     if (node <= 0 || node >= N || fcnt[node] == 0) continue;
                     double vnow = rhsOld[node];
                     double hw = is_ana_node[node] ? half_wake_ana : half_wake_dig;
@@ -4102,7 +4104,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                                 wtol[uk] = 1.0e30;
                         }
                         B4P(syncFrozenStateOnWake)(d, ckt, !is_pred);
-                        B4P(clearStaleReanchorOnWake)(d, (ckt->CKTexpFast && d->is_digital_blk) ? vtol_dig : vtol_ana);
+                        B4P(clearStaleReanchorOnWake)(d, (B4_CKT_EXP_FAST(ckt) && d->is_digital_blk) ? vtol_dig : vtol_ana);
                         d->latent_frozen = 0;
                         d->latent_streak = 0;
                         d->stamp_valid = 0;
@@ -4135,9 +4137,9 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
         /* 2. Freeze pass: only on full-circuit steps (not during compound-fast micro-bursts) */
         if (!cf_active && acc > lat->lastAccepted && acc >= 3 && is_pred) {
             const double * restrict v_acc =
-                (ckt->CKTtaPredActive && ckt->CKTtaSol[0]) ? ckt->CKTtaSol[0] : rhsOld;
+                (B4_CKT_TA_PRED_ACTIVE(ckt) && B4_CKT_TA_SOL(ckt, 0)) ? B4_CKT_TA_SOL(ckt, 0) : rhsOld;
             const double * restrict v_prev =
-                (ckt->CKTtaPredActive && ckt->CKTtaSol[0] && ckt->CKTtaSol[1]) ? ckt->CKTtaSol[1] : NULL;
+                (B4_CKT_TA_PRED_ACTIVE(ckt) && B4_CKT_TA_SOL(ckt, 0) && B4_CKT_TA_SOL(ckt, 1)) ? B4_CKT_TA_SOL(ckt, 1) : NULL;
             int prev_acc = lat->lastAccepted;
             int delta_acc = (prev_acc >= 0) ? (acc - prev_acc) : 1;
             if (delta_acc < 1) delta_acc = 1;
@@ -4156,12 +4158,12 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
             double reltol = ckt->CKTreltol;
             double abstol = ckt->CKTabstol;
             double icap_floor_ana = B4P(mrLatentItol)(ckt);
-            const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
+            const int is_msd_med = (B4_CKT_EXP_FAST(ckt) != 0 && B4_CKT_ADEV_FLAG(ckt) != 0 && ckt->CKTmaxEqNum >= 700);
             double dig_mult = (ckt->CKTmaxEqNum >= 1500 || is_msd_med) ? 15.0 : 5.0;
-            double icap_floor_dig = ckt->CKTexpFast ? MAX(icap_floor_ana, dig_mult * abstol) : icap_floor_ana;
-            if (ckt->CKTexpFast && ckt->CKTreltol <= 3.0e-3 &&
+            double icap_floor_dig = B4_CKT_EXP_FAST(ckt) ? MAX(icap_floor_ana, dig_mult * abstol) : icap_floor_ana;
+            if (B4_CKT_EXP_FAST(ckt) && ckt->CKTreltol <= 3.0e-3 &&
                 (ckt->CKTmaxEqNum >= 1100 || is_msd_med || ((ckt->CKTmode & MODEUIC) &&
-                 (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))) &&
+                 (ckt->CKTmaxEqNum >= 950 || (B4_CKT_ADEV_FLAG(ckt) != 0 && ckt->CKTmaxEqNum >= 150)))) &&
                 ckt->CKTmaxEqNum < 10000)
             {
                 static int s_dit_init = 0;
@@ -4187,14 +4189,14 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                     lat->statFailValid++;
                     continue;
                 }
-                int is_dig = (ckt->CKTexpFast != 0) ? (int)d->is_digital_blk : 0;
-                const int is_sub500p_ms = (ckt->CKTexpFast != 0 &&
+                int is_dig = (B4_CKT_EXP_FAST(ckt) != 0) ? (int)d->is_digital_blk : 0;
+                const int is_sub500p_ms = (B4_CKT_EXP_FAST(ckt) != 0 &&
                                            ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10 &&
                                            (ckt->CKTmaxEqNum >= 1150 || is_msd_med) && ckt->CKTmaxEqNum < 10000);
-                const int can_reanchor = (ckt->CKTexpFast != 0 && d->is_digital_blk != 0 &&
+                const int can_reanchor = (B4_CKT_EXP_FAST(ckt) != 0 && d->is_digital_blk != 0 &&
                                           (ckt->CKTmaxEqNum >= 6000 || is_sub500p_ms ||
                                            ((ckt->CKTmode & MODEUIC) &&
-                                            (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))));
+                                            (ckt->CKTmaxEqNum >= 950 || (B4_CKT_ADEV_FLAG(ckt) != 0 && ckt->CKTmaxEqNum >= 150)))));
                 double vtol_b = is_dig ? vtol_dig : vtol_ana;
                 int streak_req = is_dig ? streak_req_dig : streak_req_ana;
                 double icap_floor = is_dig ? icap_floor_dig : icap_floor_ana;
@@ -4208,7 +4210,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                               (is_sub500p_ms ||
                                ((ckt->CKTmode & MODEUIC) &&
                                 ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
-                                 (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150))))) ? 2 : 0;
+                                 (B4_CKT_ADEV_FLAG(ckt) != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150))))) ? 2 : 0;
                 if (!B4P(blockCacheMatch)(d, vds_r, vgs_r, vbs_r, vtol_b, reltol, abstol,
                                           ag0, lat_ef, active_mask, &ez_s, &ez_b)) {
                     d->latent_streak = 0;
@@ -4388,12 +4390,12 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
     }
 
 build_cf_list:
-    if (cf_active && ckt->CKTmrFastNodes && ckt->CKTmrSubNFast > 0 &&
-        lat->cfEpoch != ckt->CKTmrSubEpoch)
+    if (cf_active && B4_CKT_MR_FAST_NODES(ckt) && B4_CKT_MR_SUB_NFAST(ckt) > 0 &&
+        lat->cfEpoch != B4_CKT_MR_SUB_EPOCH(ckt))
     {
         memset(lat->cfIsFastBlk, 0, (size_t)nBlocks);
-        const int * restrict fn = ckt->CKTmrFastNodes;
-        int nF = ckt->CKTmrSubNFast;
+        const int * restrict fn = B4_CKT_MR_FAST_NODES(ckt);
+        int nF = B4_CKT_MR_SUB_NFAST(ckt);
         const int * restrict nbptr = lat->nodeBlkPtr;
         const int * restrict nbidx = lat->nodeBlkIdx;
         int n_fast_blk = 0;
@@ -4418,7 +4420,7 @@ build_cf_list:
             }
         }
         lat->cfNFast = n_fast_blk;
-        lat->cfEpoch = ckt->CKTmrSubEpoch;
+        lat->cfEpoch = B4_CKT_MR_SUB_EPOCH(ckt);
         if (n_fast_blk < nBlocks - lat->nFrozen)
             lat->cfNeedsSync = 1;
     }
@@ -4454,18 +4456,18 @@ B4P(evalAvxRangeListEx)(
                 if (v >= 0 && v <= 7) compact_max_ov = v;
             }
         }
-        if (getenv("NGSPICE_NO_BSIM4_FP32") != NULL)
+        if (b4_env_fp32_disabled())
             f32_allow = 0;
         compact_init = 1;
     }
-    const int is_sc_coarse = (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+    const int is_sc_coarse = (B4_CKT_EXP_FAST(ckt) != 0 && !(ckt->CKTmode & MODEUIC) &&
                               ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 &&
                               ckt->CKTreltol <= 3.0e-3);
-    const int is_uic_ms = (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
+    const int is_uic_ms = (B4_CKT_EXP_FAST(ckt) != 0 && (ckt->CKTmode & MODEUIC) &&
                            ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
-                            (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)));
-    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
-    const int is_sub500p_compact = (ckt->CKTexpFast != 0 &&
+                            (B4_CKT_ADEV_FLAG(ckt) != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)));
+    const int is_msd_med = (B4_CKT_EXP_FAST(ckt) != 0 && B4_CKT_ADEV_FLAG(ckt) != 0 && ckt->CKTmaxEqNum >= 700);
+    const int is_sub500p_compact = (B4_CKT_EXP_FAST(ckt) != 0 &&
                                     ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10 &&
                                     (ckt->CKTmaxEqNum >= 1150 || is_msd_med));
     const int compact_max = (compact_max_ov >= 0) ? compact_max_ov : (is_sc_coarse ? 3 : ((nBlocks > 200 || is_uic_ms || is_sub500p_compact) ? 5 : 3));
@@ -4504,7 +4506,7 @@ B4P(evalAvxRangeListEx)(
             f32_dig_only = 0;
     }
     const int eff_f32_it = (f32_max_it_ov > 0) ? f32_max_it_ov : (is_sc_coarse ? 12 : 4);
-    const int use_f32x16 = (!dc_only && !need_aos && ckt->CKTexpFast != 0 &&
+    const int use_f32x16 = (NGSPICE_OPT_BSIM4_FP32 && !dc_only && !need_aos && B4_CKT_EXP_FAST(ckt) != 0 &&
                             (ckt->CKTmaxEqNum >= 1150 || is_msd_med) && nBlocks >= 16 && f32_allow && blocks != NULL &&
                             B4P(AvxF32ReadyBlocks) == blocks &&
                             s_step_iter < eff_f32_it && ckt->CKTag[0] <= 1.5e12);
@@ -4552,7 +4554,7 @@ B4P(evalAvxRangeListEx)(
     const double ag3 = ckt->CKTag[3];
     const double reltol = ckt->CKTreltol;
     const double abstol = ckt->CKTabstol;
-    const int exp_fast_mode = ckt->CKTexpFast ? (((ckt->CKTmaxEqNum >= 1150 || is_msd_med || is_uic_ms) && nBlocks < 1024) ? 2 : 1) : 0;
+    const int exp_fast_mode = B4_CKT_EXP_FAST(ckt) ? (((ckt->CKTmaxEqNum >= 1150 || is_msd_med || is_uic_ms) && nBlocks < 1024) ? 2 : 1) : 0;
     const double xfact = is_pred ? (ckt->CKTdelta / ckt->CKTdeltaOld[1]) : 0.0;
     const double one_p_xf = 1.0 + xfact;
 
@@ -4561,7 +4563,7 @@ B4P(evalAvxRangeListEx)(
     q[1].len = 0; q[1].hist_mask = 0; q[1].delta_mask = 0;
     B4P(Lut2dQueue) qlut;
     qlut.len = 0; qlut.hist_mask = 0; qlut.delta_mask = 0;
-    BSIM4AvxLutSet *lut_set = (ckt->CKTexpFast && nBlocks > 0)
+    BSIM4AvxLutSet *lut_set = (B4_CKT_EXP_FAST(ckt) && nBlocks > 0)
                             ? (BSIM4AvxLutSet *)blocks[0].lutSet : NULL;
     B4P(CompactQueue16) q16[2];
     q16[0].len = 0; q16[0].hist_mask = 0; q16[0].delta_mask = 0;
@@ -4644,7 +4646,7 @@ B4P(evalAvxRangeListEx)(
 #ifndef PREDICTOR
             if (is_pred) {
 #if NGSPICE_OPT_GENERAL
-                if (ckt->CKTtaPredActive) {
+                if (B4_CKT_TA_PRED_ACTIVE(ckt)) {
                     if (d->stamp_valid && d->last_s0 == s1 && d->last_s1 == s2 &&
                         fabs((ckt->CKTtime - ckt->CKTdelta) - d->last_time) <= 0.25 * ckt->CKTdelta) {
                         /* Zero-state-chase predictor: s1[st+1..3] == d->last_v*, and every
@@ -6033,7 +6035,7 @@ B4P(evalAvxRangeListRhsOnly)(
     if (!ro_compact_init) {
         if (getenv("NGSPICE_NO_LANE_COMPACT") != NULL)
             ro_compact_max = 0;
-        if (getenv("NGSPICE_NO_FP32_BSIM4") != NULL)
+        if (b4_env_fp32_disabled())
             ro_f32_allow = 0;
         const char *ef = getenv("NGSPICE_SC_FP32_ITERS");
         ro_f32_max_it_ov = (ef && *ef) ? atoi(ef) : 0;
@@ -6058,12 +6060,12 @@ B4P(evalAvxRangeListRhsOnly)(
     const double ag2 = ckt->CKTag[2];
     const double ag3 = ckt->CKTag[3];
     const double vtol = B4P(avxBypassTol)(ckt);
-    const double ro_dv_cap_dig = (ckt->CKTexpFast && ckt->CKTreltol <= 2.0e-3) ? 2.0e-3 : 1.0e-3;
+    const double ro_dv_cap_dig = (B4_CKT_EXP_FAST(ckt) && ckt->CKTreltol <= 2.0e-3) ? 2.0e-3 : 1.0e-3;
     const double ro_dv_cap_ana = 1.0e-3;
     const double reltol = ckt->CKTreltol;
     const double abstol = ckt->CKTabstol;
-    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
-    const int exp_fast_mode = ckt->CKTexpFast ? (((ckt->CKTmaxEqNum >= 1150 || is_msd_med) && nBlocks < 1024) ? 2 : 1) : 0;
+    const int is_msd_med = (B4_CKT_EXP_FAST(ckt) != 0 && B4_CKT_ADEV_FLAG(ckt) != 0 && ckt->CKTmaxEqNum >= 700);
+    const int exp_fast_mode = B4_CKT_EXP_FAST(ckt) ? (((ckt->CKTmaxEqNum >= 1150 || is_msd_med) && nBlocks < 1024) ? 2 : 1) : 0;
     const double xfact = is_pred ? (ckt->CKTdelta / ckt->CKTdeltaOld[1]) : 0.0;
     const double one_p_xf = 1.0 + xfact;
 
@@ -6084,11 +6086,11 @@ B4P(evalAvxRangeListRhsOnly)(
             s_ro_iter++;
         }
     }
-    const int is_sc_coarse = (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+    const int is_sc_coarse = (B4_CKT_EXP_FAST(ckt) != 0 && !(ckt->CKTmode & MODEUIC) &&
                               ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 &&
                               ckt->CKTreltol <= 3.0e-3);
     const int eff_f32_it = (ro_f32_max_it_ov > 0) ? ro_f32_max_it_ov : (is_sc_coarse ? 12 : 4);
-    const int use_f32x16 = (ckt->CKTexpFast != 0 && (ckt->CKTmaxEqNum >= 1150 || is_msd_med) && nBlocks >= 16 &&
+    const int use_f32x16 = (NGSPICE_OPT_BSIM4_FP32 && B4_CKT_EXP_FAST(ckt) != 0 && (ckt->CKTmaxEqNum >= 1150 || is_msd_med) && nBlocks >= 16 &&
                             ro_f32_allow && blocks != NULL &&
                             B4P(AvxF32ReadyBlocks) == blocks &&
                             s_ro_iter < eff_f32_it && ag0 <= 1.5e12);
@@ -6114,7 +6116,7 @@ B4P(evalAvxRangeListRhsOnly)(
     pend[1].bi = -1;
     B4P(Lut2dQueue) qlut;
     qlut.len = 0; qlut.hist_mask = 0;
-    BSIM4AvxLutSet *lut_set = (ckt->CKTexpFast && nBlocks > 0)
+    BSIM4AvxLutSet *lut_set = (B4_CKT_EXP_FAST(ckt) && nBlocks > 0)
                             ? (BSIM4AvxLutSet *)blocks[0].lutSet : NULL;
     BSIM4Avx512Block sblk;
     BSIM4Avx512Dyn sdyn;
@@ -6198,7 +6200,7 @@ B4P(evalAvxRangeListRhsOnly)(
             vbs = vbs_raw;
         } else
 #ifndef PREDICTOR
-        if (is_pred && !ckt->CKTtaPredActive) {
+        if (is_pred && !B4_CKT_TA_PRED_ACTIVE(ckt)) {
             double ptol = ckt->CKTvoltTol;
             for (int lane = 0; lane < nact; lane++) {
                 int st = d->stateBase[lane];
@@ -6833,7 +6835,7 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
     const BSIM4AvxLatentState *lat = (const BSIM4AvxLatentState *)head->B4P(AvxLatent);
     const int *act_list = NULL;
     int n_iter = nBlocks;
-    if (ckt->CKTmrSubActive && lat && lat->cfEpoch == ckt->CKTmrSubEpoch) {
+    if (B4_CKT_MR_SUB_ACTIVE(ckt) && lat && lat->cfEpoch == B4_CKT_MR_SUB_EPOCH(ckt)) {
         act_list = lat->cfFastList;
         n_iter = lat->cfNFast;
     } else if (lat && lat->nFrozen > 0) {
@@ -7378,7 +7380,7 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
         const int *act_list = NULL;
         int n_iter = nBlocks;
         int sub_mode = 0;
-        if (ckt->CKTmrSubActive && lat && lat->cfEpoch == ckt->CKTmrSubEpoch) {
+        if (B4_CKT_MR_SUB_ACTIVE(ckt) && lat && lat->cfEpoch == B4_CKT_MR_SUB_EPOCH(ckt)) {
             act_list = lat->cfFastList;
             n_iter = lat->cfNFast;
             sub_mode = 1;
@@ -7599,4 +7601,4 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
     return 0;
 }
 
-#endif /* NGSPICE_OPT_ZEN4 */
+#endif /* NGSPICE_OPT_SIMD && ARCH_HAS_AVX512 */

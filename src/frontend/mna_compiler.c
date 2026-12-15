@@ -853,9 +853,16 @@ mna_detect_exp_fast(const struct card *options,
                     const struct card *com_options,
                     const wordlist *controls)
 {
+#if !NGSPICE_OPT_EXP_FAST
+    NG_IGNORE(options);
+    NG_IGNORE(com_options);
+    NG_IGNORE(controls);
+    return 0;
+#else
     double csh = 0.0, rtol = 1e-3;
     int savec = 0;
     return detect_exp_fast_and_opts(options, com_options, controls, &csh, &rtol, &savec);
+#endif
 }
 
 static void
@@ -1654,6 +1661,14 @@ mna_compile_expanded_deck(struct card *deck_head,
                           const wordlist *wl_first,
                           const wordlist *controls)
 {
+#if !NGSPICE_OPT_MNA_COMPILER
+    NG_IGNORE(deck_head);
+    NG_IGNORE(options);
+    NG_IGNORE(com_options);
+    NG_IGNORE(wl_first);
+    NG_IGNORE(controls);
+    return;
+#else
     if (!deck_head || !deck_head->nextcard || ft_ngdebug)
         return;
 
@@ -2993,4 +3008,5 @@ mna_compile_expanded_deck(struct card *deck_head,
     strset_free(&altered_devs);
     strmap_free(&cap_mod_by_body);
     strmap_free(&cap_mod_canon);
+#endif /* NGSPICE_OPT_MNA_COMPILER */
 }

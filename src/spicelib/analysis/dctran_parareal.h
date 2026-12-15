@@ -13,7 +13,7 @@
  *      converges contiguous slices from the front (j_conv) and locks their exact fine waveforms.
  *   4. Replays concatenated fine waveforms transparently through CKTdump() -> OUTpData().
  */
-#if defined(__linux__) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if NGSPICE_OPT_PARAREAL && NGSPICE_OPT_GENERAL && defined(__linux__) && defined(USE_OMP)
 
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -225,10 +225,12 @@ parareal_load_state(CKTcircuit *ckt, const double *rhs, const double *st0,
     ckt->CKTag[0]     = 0.0;
     ckt->CKTag[1]     = 0.0;
     ckt->CKTjobEpoch++;
+#ifdef KLU
     if (ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix) {
         ckt->CKTmatrix->SMPkluMatrix->KLUmatrixStep0Valid = 0;
         ckt->CKTmatrix->SMPkluMatrix->KLUmatrixResCapValid = 0;
     }
+#endif
 }
 
 static int

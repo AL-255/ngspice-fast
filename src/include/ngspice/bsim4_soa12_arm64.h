@@ -25,7 +25,7 @@
 
 #include "ngspice/bsim4_apple_core.h"
 
-#if NGSPICE_OPT_APPLE
+#if NGSPICE_OPT_SIMD && ARCH_HAS_6X128_PIPES
 
 #define B4S_MAX_V 12
 #define B4S_MAX_W 24
@@ -1747,5 +1747,5 @@ bsim4_soa12_eval_batch_rhs_only(
 
 #endif /* B4_APPLE_DEFINE_KERNEL */
 
-#endif /* NGSPICE_OPT_APPLE */
+#endif /* NGSPICE_OPT_SIMD && ARCH_HAS_6X128_PIPES */
 #endif /* NGSPICE_BSIM4_SOA12_ARM64_H */

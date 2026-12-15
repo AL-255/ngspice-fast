@@ -13,6 +13,8 @@ noinst_HEADERS = \
     klu_sptrsv.c \
     klu_dd.h \
     klu_dd_methods.h \
+    klu_dense_tail_host.h \
+    klu_apple_sme2.h \
     klu_jit_x64.h \
     klu_jit_arm64_emit.h
 

@@ -21,6 +21,9 @@ Modified: 2023 XSPICE breakpoint fix for shared ngspice by Vyacheslav Shevchuk
 #include "ngspice/sperror.h"
 #include "ngspice/fteext.h"
 #include "ngspice/missing_math.h"
+#ifdef USE_OMP
+#include <omp.h>
+#endif
 #if NGSPICE_OPT_GENERAL
 #include <stdint.h>
 #include <time.h>
@@ -1205,6 +1208,12 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
     ckt->CKTag[0] = ckt->CKTag[1] = 0.0;
     return 1;
 }
+#else
+void
+DCtran_invalidate_ckt_caches(uint64_t uid)
+{
+    NG_IGNORE(uid);
+}
 #endif
 
 static void
@@ -1356,6 +1365,10 @@ ta_has_inductor_or_resonator(CKTcircuit *ckt)
 static int
 ta_is_exp_fast(const CKTcircuit *ckt)
 {
+#if !NGSPICE_OPT_EXP_FAST
+    NG_IGNORE(ckt);
+    return 0;
+#else
     if (ckt && ckt->CKTexpFast > 0)
         return ckt->CKTexpFast;
     const char *e = getenv("NGSPICE_EXP_FAST");
@@ -1368,6 +1381,7 @@ ta_is_exp_fast(const CKTcircuit *ckt)
     if (cp_getvar("exp_fast", CP_BOOL, &bv, 0) && bv)
         return 1;
     return 0;
+#endif
 }
 
 const void    *g_exp_rail_ckt   = NULL;
@@ -2186,6 +2200,7 @@ tran_ckpt_save(CKTcircuit *ckt, const char *out_path, int rot_ord,
 #endif
     int nvsrc = ckpt_count_vsrc(ckt);
     int nisrc = ckpt_count_isrc(ckt);
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
     int cap_code = CKTtypelook("Capacitor");
     CAPmodel *cap_head = (cap_code >= 0) ? (CAPmodel *)ckt->CKThead[cap_code] : NULL;
     int cap_mr_present = (cap_head && cap_head->CAPmrBuilt && cap_head->CAPmrN > 1 &&
@@ -2194,6 +2209,9 @@ tran_ckpt_save(CKTcircuit *ckt, const char *out_path, int rot_ord,
                           cap_head->CAPmrQnode[0] && cap_head->CAPmrQnode[1] &&
                           cap_head->CAPmrQnode[2] &&
                           cap_head->CAPmrInodePrev && cap_head->CAPmrDvdtPrev) ? 1 : 0;
+#else
+    int cap_mr_present = 0;
+#endif
     int ta_cnt = (ckt->CKTtaSolCount > 0 && ckt->CKTtaSol[0] && ckt->CKTtaSolSize >= size + 1)
                  ? ckt->CKTtaSolCount : 0;
 
@@ -2223,6 +2241,7 @@ tran_ckpt_save(CKTcircuit *ckt, const char *out_path, int rot_ord,
     hdr.uic_hold_steps = loc->uic_hold_steps;
     hdr.uic_nc_cooldown = loc->uic_nc_cooldown;
     hdr.cap_mr_present  = cap_mr_present;
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
     if (cap_mr_present) {
         hdr.cap_mr_n              = cap_head->CAPmrN;
         hdr.cap_mr_hist_valid     = cap_head->CAPmrHistValid;
@@ -2230,6 +2249,7 @@ tran_ckpt_save(CKTcircuit *ckt, const char *out_path, int rot_ord,
         hdr.cap_mr_incr_age       = cap_head->CAPmrIncrAge;
         hdr.cap_mr_accepted_steps = cap_head->CAPmrAcceptedSteps;
     }
+#endif
 
     hdr.ckt_time       = ckt->CKTtime;
     hdr.ckt_delta      = ckt->CKTdelta;
@@ -2331,6 +2351,7 @@ tran_ckpt_save(CKTcircuit *ckt, const char *out_path, int rot_ord,
             FREE(ib);
         }
     }
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
     if (ok && cap_mr_present) {
         size_t cap_bytes = (size_t)(hdr.cap_mr_n + 1) * sizeof(double);
         for (int k = 0; ok && k < 4; k++)
@@ -2340,6 +2361,7 @@ tran_ckpt_save(CKTcircuit *ckt, const char *out_path, int rot_ord,
         if (ok) ok = ckpt_write_all(fp, cap_head->CAPmrInodePrev, cap_bytes);
         if (ok) ok = ckpt_write_all(fp, cap_head->CAPmrDvdtPrev, cap_bytes);
     }
+#endif
 
     uint64_t footer = TRAN_CKPT_FOOTER;
     if (ok) ok = ckpt_write_all(fp, &footer, sizeof(footer));
@@ -2623,6 +2645,7 @@ tran_ckpt_load(CKTcircuit *ckt, const char *in_path, int rot_ord,
     }
 
     {
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
         int cap_code = CKTtypelook("Capacitor");
         CAPmodel *cap_head = (cap_code >= 0) ? (CAPmodel *)ckt->CKThead[cap_code] : NULL;
         if (cap_head) {
@@ -2647,6 +2670,7 @@ tran_ckpt_load(CKTcircuit *ckt, const char *in_path, int rot_ord,
                 }
             }
         }
+#endif
         FREE(cap_buf);
     }
 
@@ -3019,7 +3043,7 @@ mr_cf_exit_burst(CKTcircuit *ckt)
 #endif
 
 
-#if defined(__linux__) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if NGSPICE_OPT_PARAREAL && NGSPICE_OPT_GENERAL && defined(__linux__) && defined(USE_OMP)
 int DCtran(CKTcircuit *ckt, int restart);
 #include "dctran_parareal.h"
 #endif
@@ -3058,16 +3082,16 @@ DCtran(CKTcircuit *ckt,
     double newdelta;
     double *temp;
 #if NGSPICE_OPT_GENERAL
-    int ta_pred_mode = ta_get_env_int("NGSPICE_TA_PRED", -1);
-    int ta_ctrl_mode = ta_get_env_int("NGSPICE_TA_CTRL", 0);
-    int ta_pi_mode   = ta_get_env_int("NGSPICE_TA_PI", ta_ctrl_mode ? 2 : 0);
-    double ta_db_hi  = ta_get_env_double("NGSPICE_TA_DB", ta_ctrl_mode ? 1.35 : 0.0);
+    int ta_pred_mode = NGSPICE_OPT_FAST_TRAN ? ta_get_env_int("NGSPICE_TA_PRED", -1) : 0;
+    int ta_ctrl_mode = NGSPICE_OPT_FAST_TRAN ? ta_get_env_int("NGSPICE_TA_CTRL", 0) : 0;
+    int ta_pi_mode   = NGSPICE_OPT_FAST_TRAN ? ta_get_env_int("NGSPICE_TA_PI", ta_ctrl_mode ? 2 : 0) : 0;
+    double ta_db_hi  = NGSPICE_OPT_FAST_TRAN ? ta_get_env_double("NGSPICE_TA_DB", ta_ctrl_mode ? 1.35 : 0.0) : 0.0;
     if (ta_db_hi > 0.0 && ta_db_hi <= 1.0)
         ta_db_hi = 1.35; /* NGSPICE_TA_DB=1 -> default 1.35 */
-    int ta_nl_mode   = ta_get_env_int("NGSPICE_TA_NL", ta_ctrl_mode ? 1 : 0);
-    int ta_bkpt_mode = ta_get_env_int("NGSPICE_TA_BKPT", -1);
-    int ta_ord3_mode = ta_get_env_int("NGSPICE_TA_ORD3", 0);
-    int zr_ctrl_en   = !ta_get_env_int("NGSPICE_NO_ZR_CTRL", 0);
+    int ta_nl_mode   = NGSPICE_OPT_FAST_TRAN ? ta_get_env_int("NGSPICE_TA_NL", ta_ctrl_mode ? 1 : 0) : 0;
+    int ta_bkpt_mode = NGSPICE_OPT_FAST_TRAN ? ta_get_env_int("NGSPICE_TA_BKPT", -1) : 0;
+    int ta_ord3_mode = NGSPICE_OPT_FAST_TRAN ? ta_get_env_int("NGSPICE_TA_ORD3", 0) : 0;
+    int zr_ctrl_en   = NGSPICE_OPT_FAST_TRAN ? !ta_get_env_int("NGSPICE_NO_ZR_CTRL", 0) : 0;
     int zr_active    = 0;
     int zr_vlsi      = 0;
     int zr_hold_steps = 0;
@@ -3234,7 +3258,7 @@ DCtran(CKTcircuit *ckt,
     int probe_only_tran = 0;
     int probe_tran_has_pt = 0;
 #endif
-#if defined(__linux__) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if NGSPICE_OPT_PARAREAL && NGSPICE_OPT_GENERAL && defined(__linux__) && defined(USE_OMP)
     if (!g_pr.active && (restart || ckt->CKTtime == 0)) {
 #else
     if(restart || ckt->CKTtime == 0) {
@@ -3665,7 +3689,7 @@ DCtran(CKTcircuit *ckt,
             base_max_step = ckt->CKTmaxStep;
             eff_max_step  = base_max_step;
         }
-#if defined(__linux__) && defined(USE_OMP)
+#if NGSPICE_OPT_PARAREAL && defined(__linux__) && defined(USE_OMP)
         if (!probe_only_tran && parareal_eligible(ckt, job)) {
             int pr_rc = dctran_run_parareal(ckt, job);
             if (pr_rc == OK) {
@@ -3711,7 +3735,7 @@ DCtran(CKTcircuit *ckt,
 #endif
         if(ckt->CKTminBreak == 0)
             ckt->CKTminBreak = ckt->CKTmaxStep * 5e-5;
-#if defined(__linux__) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if NGSPICE_OPT_PARAREAL && NGSPICE_OPT_GENERAL && defined(__linux__) && defined(USE_OMP)
         if (g_pr.active) {
             firsttime = (g_pr.t_start == 0.0) ? 1 : 0;
             delta = g_pr.init_delta;
@@ -3871,7 +3895,7 @@ DCtran(CKTcircuit *ckt,
             }
             ckt->CKTprobeRes1 = pv;
         } else {
-#if defined(__linux__) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if NGSPICE_OPT_PARAREAL && NGSPICE_OPT_GENERAL && defined(__linux__) && defined(USE_OMP)
             if (g_pr.active)
                 parareal_on_accepted_point(ckt, ckt->CKTmaxEqNum, ckt->CKTnumStates);
             else
@@ -3901,7 +3925,7 @@ DCtran(CKTcircuit *ckt,
         flag_autostop = check_autostop("tran");
     /* If CKTtime and CKTfinalTime are almost equal, then finish */
     if (flag_autostop || AlmostEqualUlps(ckt->CKTtime, ckt->CKTfinalTime, 100)) {
-#if defined(__linux__) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#if NGSPICE_OPT_PARAREAL && NGSPICE_OPT_GENERAL && defined(__linux__) && defined(USE_OMP)
         if (g_pr.active) {
             if (!g_pr.is_coarse) {
                 if (g_pr.out_rhs)
@@ -4083,7 +4107,10 @@ resume:
      * (under exp_fast with L-stable Gear-2 on mixed-signal circuits N >= 500,
      * keep order 2 across XSPICE dac_bridge temporary breakpoints to avoid
      * injecting first-order Backward-Euler phase damping into analog oscillators). */
-    if ( !(is_exp_fast && ckt->CKTintegrateMethod == GEAR && ckt->CKTmaxEqNum >= 500) &&
+    if (
+#if NGSPICE_OPT_GENERAL
+         !(is_exp_fast && ckt->CKTintegrateMethod == GEAR && ckt->CKTmaxEqNum >= 500) &&
+#endif
          AlmostEqualUlps( ckt->CKTtime, g_mif_info.breakpoint.last, 100 ) ) {
         ckt->CKTorder = 1;
 #if NGSPICE_OPT_GENERAL
@@ -4335,7 +4362,11 @@ resume:
 
             /* If any instances have forced an earlier
                next analog time, cut the delta */
+#if NGSPICE_OPT_GENERAL
             if(!ckt->CKTexpFast && ckt->CKTbreaks[0] < g_mif_info.breakpoint.current)
+#else
+            if(ckt->CKTbreaks[0] < g_mif_info.breakpoint.current)
+#endif
                 if(ckt->CKTbreaks[0] > ckt->CKTtime + ckt->CKTminBreak)
                     g_mif_info.breakpoint.current = ckt->CKTbreaks[0];
             if(g_mif_info.breakpoint.current < ckt->CKTtime + ckt->CKTdelta) {
@@ -4630,15 +4661,23 @@ resume:
 
         ckt->CKTstat->STATtimePts ++;
         ckt->CKTmode = (ckt->CKTmode&MODEUIC)|MODETRAN | MODEINITPRED;
+#if NGSPICE_OPT_GENERAL
         if(firsttime && (!uic_large_stabilize || converged == 0) &&
            ckt->CKTstate1 && ckt->CKTstate2 && ckt->CKTstate3) {
+#else
+        if(firsttime && ckt->CKTstate1 && ckt->CKTstate2 && ckt->CKTstate3) {
+#endif
 #ifdef USE_OMP
             int max_t = omp_get_max_threads();
             int eff = (max_t < 16) ? max_t : 16;
             if (eff > 1 && ckt->CKTnumStates >= 65536) {
                 double * restrict s2 = ckt->CKTstate2;
                 double * restrict s3 = ckt->CKTstate3;
+#if NGSPICE_OPT_GENERAL
                 double * restrict s4 = (ta_eff_maxord >= 3) ? ckt->CKTstate4 : NULL;
+#else
+                double * restrict s4 = (ckt->CKTmaxOrder >= 3) ? ckt->CKTstate4 : NULL;
+#endif
                 const double * restrict s1 = ckt->CKTstate1;
                 int ns = ckt->CKTnumStates;
                 #pragma omp parallel for schedule(static) num_threads(eff)
@@ -4823,7 +4862,7 @@ resume:
                  and reduce delta accordingly, thenm redo the step, to bound the error. */
             if (firsttime) {
                 UIC_INIT_CLEANUP();
-#if defined(XSPICE)
+#if defined(XSPICE) && NGSPICE_OPT_GENERAL
                 if (ckt->CKTexpFast && ckt->evt->counts.num_hybrids > 0) {
                     g_mif_info.circuit.evt_step = ckt->CKTtime;
                     EVTcall_hybrids(ckt);

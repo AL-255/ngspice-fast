@@ -16,6 +16,7 @@ noinst_HEADERS = \
 	bsim4_lut_arm64.h \
 	bsim4_soa12_arm64.h \
 	bsim4_soa12_stages.h \
+	bsim4_ckt_compat.h \
     btf.h \
 	carddefs.h	\
 	ciderinp.h	\
@@ -109,6 +110,9 @@ noinst_HEADERS = \
 	opdefs.h	\
 	optdefs.h	\
 	opt_config.h	\
+	opt_topology.h	\
+	opt_omp.h	\
+	opt_runtime.h	\
 	optndefs.h	\
 	osdiitf.h       \
 	outpdefs.h	\

@@ -72,7 +72,7 @@ CAPask(CKTcircuit *ckt, GENinstance *inst, int which, IFvalue *value,
                 if (ckt->CKTmode & MODETRANOP) {
                     value->rValue = 0;
                 } else {
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
                     CAPmodel *head = (CAPmodel *)ckt->CKThead[here->gen.GENmodPtr->GENmodType];
                     if (head && head->CAPmrStateLazy && head->CAPmrHistValid && head->CAPmrDvdtPrev) {
                         value->rValue = here->CAPcapac *
@@ -99,7 +99,7 @@ CAPask(CKTcircuit *ckt, GENinstance *inst, int which, IFvalue *value,
                     value->rValue = 0;
                 } else {
                     double icap;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
                     CAPmodel *head = (CAPmodel *)ckt->CKThead[here->gen.GENmodPtr->GENmodType];
                     if (head && head->CAPmrStateLazy && head->CAPmrHistValid && head->CAPmrDvdtPrev) {
                         icap = here->CAPcapac *

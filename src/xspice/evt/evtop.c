@@ -116,6 +116,7 @@ int EVTop(
     /* Alternate between event-driven and analog solutions until */
     /* there are no changed event-driven outputs */
 
+#if NGSPICE_OPT_GENERAL && NGSPICE_OPT_EXP_FAST
     if (ckt->CKTexpFast) {
         /* Solve analog DCOP first so adc_bridge inputs reflect true t=0 biases
          * (e.g. phi_s=VDD gating off asynchronous SAR ring oscillators) before
@@ -169,6 +170,7 @@ int EVTop(
             }
         }
     }
+#endif
 
     firstime = MIF_TRUE;
     for(;;) {

@@ -14,6 +14,7 @@ Modified: 2001 AlansFixes
  */
 
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_omp.h"
 #include "ngspice/trandefs.h"
 #include "ngspice/cktdefs.h"
 #include "ngspice/smpdefs.h"
@@ -25,7 +26,7 @@ Modified: 2001 AlansFixes
 #ifdef USE_OMP
 #include <omp.h>
 #endif
-#if NGSPICE_OPT_APPLE && defined(__aarch64__) && defined(__ARM_NEON)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
 #include <arm_neon.h>
 #endif
 #endif
@@ -145,7 +146,7 @@ ni_save_super_lu_x(const CKTcircuit *ckt)
     s_super_lu_valid = (s_super_lu_uid != 0) ? 1 : 0;
 }
 
-#if NGSPICE_OPT_APPLE && defined(__aarch64__) && defined(__ARM_NEON)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
 /* 12-wide (6x128-bit) NEON max |a[k] - b[k]| over [start, end), skipping non-voltage nodes when isVolt != NULL.
  * Uses 6 independent accumulators to saturate Cortex-X925's 6 unified FP/ASIMD pipes.
  * Uses vmaxq_f64 (IEEE-754 NaN-propagating) so !isfinite(mx) catches both NaN and +/-Inf. */
@@ -254,8 +255,7 @@ ni_max_drift_from_lu(const CKTcircuit *ckt)
     int max_t = omp_get_max_threads();
     int eff = (max_t < 16) ? max_t : 16;
     if (eff > 1 && nmax >= 16384 && !omp_in_parallel()) {
-#if defined(__aarch64__) && defined(__linux__)
-        if (eff > 10) {
+        if (ngspice_topo_is_hybrid() && eff > ngspice_topo_big_core_count()) {
             #pragma omp parallel for schedule(guided, 2048) num_threads(eff) reduction(max:mx)
             for (int k = 1; k < nmax; k++) {
                 if (isVolt && !isVolt[k]) continue;
@@ -264,7 +264,6 @@ ni_max_drift_from_lu(const CKTcircuit *ckt)
             }
             return mx;
         }
-#endif
         #pragma omp parallel for schedule(static) num_threads(eff) reduction(max:mx)
         for (int k = 1; k < nmax; k++) {
             if (isVolt && !isVolt[k]) continue;
@@ -274,7 +273,7 @@ ni_max_drift_from_lu(const CKTcircuit *ckt)
         return mx;
     }
 #endif
-#if NGSPICE_OPT_APPLE && defined(__aarch64__) && defined(__ARM_NEON)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
     return ni_max_abs_diff_neon(ro, lx, isVolt, 1, nmax, NULL);
 #else
     for (int k = 1; k < nmax; k++) {
@@ -350,8 +349,7 @@ ni_max_ckt_drift_from_lu(const CKTcircuit *ckt)
     int max_t = omp_get_max_threads();
     int eff = (max_t < 16) ? max_t : 16;
     if (eff > 1 && nmax >= 16384 && !omp_in_parallel()) {
-#if defined(__aarch64__) && defined(__linux__)
-        if (eff > 10) {
+        if (ngspice_topo_is_hybrid() && eff > ngspice_topo_big_core_count()) {
             #pragma omp parallel for schedule(guided, 2048) num_threads(eff) reduction(max:mx)
             for (int k = 1; k < nmax; k++) {
                 if (isVolt && !isVolt[k]) continue;
@@ -360,7 +358,6 @@ ni_max_ckt_drift_from_lu(const CKTcircuit *ckt)
             }
             return mx;
         }
-#endif
         #pragma omp parallel for schedule(static) num_threads(eff) reduction(max:mx)
         for (int k = 1; k < nmax; k++) {
             if (isVolt && !isVolt[k]) continue;
@@ -370,7 +367,7 @@ ni_max_ckt_drift_from_lu(const CKTcircuit *ckt)
         return mx;
     }
 #endif
-#if NGSPICE_OPT_APPLE && defined(__aarch64__) && defined(__ARM_NEON)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
     return ni_max_abs_diff_neon(ro, lx, isVolt, 1, nmax, NULL);
 #else
     for (int k = 1; k < nmax; k++) {
@@ -756,8 +753,11 @@ NIiter(CKTcircuit *ckt, int maxIter)
 #endif
         {
 
-#if defined(KLU) && NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_GENERAL
             int used_chord = 0;
+            (void)used_chord;
+#endif
+#if defined(KLU) && NGSPICE_OPT_GENERAL
             int reordered_this_iter = 0;
             /*
              * Pre-Load Delta-Form RHS-Only Chord Fast-Path:
@@ -1556,8 +1556,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                         int max_t = omp_get_max_threads();
                         int eff = (max_t < 16) ? max_t : 16;
                         if (eff > 1) {
-#if defined(__aarch64__) && defined(__linux__)
-                            if (eff > 10) {
+                            if (ngspice_topo_is_hybrid() && eff > ngspice_topo_big_core_count()) {
                                 #pragma omp parallel for schedule(guided, 2048) num_threads(eff) reduction(max:mx) reduction(|:has_nonfinite)
                                 for (int k = 1; k < nmax; k++) {
                                     if (isVolt && !isVolt[k]) continue;
@@ -1565,9 +1564,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                                     if (!isfinite(d)) has_nonfinite = 1;
                                     else if (d > mx) mx = d;
                                 }
-                            } else
-#endif
-                            {
+                            } else {
                                 #pragma omp parallel for schedule(static) num_threads(eff) reduction(max:mx) reduction(|:has_nonfinite)
                                 for (int k = 1; k < nmax; k++) {
                                     if (isVolt && !isVolt[k]) continue;
@@ -1577,7 +1574,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                                 }
                             }
                         } else {
-#if NGSPICE_OPT_APPLE && defined(__aarch64__) && defined(__ARM_NEON)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
                             mx = ni_max_abs_diff_neon(rn, ro, isVolt, 1, nmax, &has_nonfinite);
 #else
                             for (int k = 1; k < nmax; k++) {
@@ -1591,7 +1588,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                     } else
 #endif
                     {
-#if NGSPICE_OPT_APPLE && defined(__aarch64__) && defined(__ARM_NEON)
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
                         mx = ni_max_abs_diff_neon(rn, ro, isVolt, 1, nmax, &has_nonfinite);
 #else
                         for (int k = 1; k < nmax; k++) {
@@ -1650,7 +1647,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
             ckt->CKTrhsSpare[0] = 0;
             ckt->CKTrhsOld[0] = 0;
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_GENERAL && NGSPICE_OPT_EXP_FAST
             /* Prevent spurious linear-tangent Newton overshoot on rail-bulk CMOS nodes from
              * forward-biasing substrate/N-well PN diodes (> vcrit ~ 0.65V) into 26mV/iter pnjlim lockup.
              * Setting CKTnoncon > 0 whenever clamped guarantees exact unclamped KCL at convergence! */
@@ -1732,8 +1729,11 @@ NIiter(CKTcircuit *ckt, int maxIter)
             if (ckt->CKTnoncon != 0 && ckt->CKTexpFast &&
                 (ckt->CKTmode & MODETRAN) && (ckt->CKTmode & MODEUIC) &&
                 !(ckt->CKTmode & (MODEINITTRAN | MODEINITJCT | MODEINITFIX)) &&
-                ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1200) ||
-                 (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1200)) &&
+                ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1200)
+#ifdef XSPICE
+                 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1200)
+#endif
+                ) &&
                 iterno >= 13)
             {
                 const int nmax_d = ckt->CKTmaxEqNum;

@@ -35,7 +35,7 @@ extern int BSIM4v6bindCSCComplexToReal (GENmodel*, CKTcircuit*) ;
 extern int BSIM4v6kluPrep (GENmodel*, CKTcircuit*) ;
 extern int BSIM4v6loadKluPar (GENmodel*, CKTcircuit*, double*, double*) ;
 #endif
-#if NGSPICE_OPT_BSIM4_SIMD
+#if defined(USE_OMP) && NGSPICE_OPT_BSIM4_SIMD
 extern int BSIM4v6convTestAvx(GENmodel*, CKTcircuit*);
 extern int BSIM4v6truncAvx(GENmodel*, CKTcircuit*, double*);
 extern void BSIM4v6freeAvxLatent(void*);
@@ -43,7 +43,7 @@ extern int BSIM4v6canStep0Delta(GENmodel*, CKTcircuit*);
 extern int BSIM4v6loadKluParStep0Delta(GENmodel*, CKTcircuit*, double*, double*, int*);
 extern void BSIM4v6restampAvxStep0(GENmodel*, CKTcircuit*, double*, double*);
 extern int BSIM4v6AvxNeedAosSync;
-#if NGSPICE_OPT_APPLE
+#if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
 struct sBSIM4v6model;
 extern void BSIM4v6freeApplePack(struct sBSIM4v6model*);
 #endif

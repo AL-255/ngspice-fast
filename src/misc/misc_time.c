@@ -10,12 +10,23 @@ Copyright 1990 Regents of the University of California.  All rights reserved.
 #define _GNU_SOURCE
 #endif
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_omp.h"
 #include <string.h>
+#include <stdint.h>
 #if defined(__linux__)
 #include <sched.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#include <sys/sysctl.h>
+#include <stdlib.h>
+#endif
+#ifdef HAVE_LIBHWLOC
+#include <hwloc.h>
 #endif
 
 #if defined(HAS_WINGUI) || defined(__MINGW32__) || defined(_MSC_VER)
@@ -74,22 +85,26 @@ mono_now_sec(void)
 }
 #endif
 
-#if NGSPICE_OPT_APPLE && defined(__aarch64__)
-#include <stdint.h>
+#if NGSPICE_OPT_GENERAL && ARCH_ARM64_ANY && defined(__aarch64__)
+static double s_arm64_cnt_inv_freq = 0.0;
 
-static double apple_cnt_inv_freq = 0.0;
-
-static inline double
-apple_fast_wtime(void)
+double
+ngspice_arm64_wtime(void)
 {
     uint64_t cnt;
     __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cnt));
-    if (__builtin_expect(apple_cnt_inv_freq == 0.0, 0)) {
+    if (__builtin_expect(s_arm64_cnt_inv_freq == 0.0, 0)) {
         uint64_t frq;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
-        apple_cnt_inv_freq = (frq > 0) ? (1.0 / (double)frq) : 1.0e-9;
+        s_arm64_cnt_inv_freq = (frq > 0) ? (1.0 / (double)frq) : 1.0e-9;
     }
-    return (double)cnt * apple_cnt_inv_freq;
+    return (double)cnt * s_arm64_cnt_inv_freq;
+}
+#else
+double
+ngspice_arm64_wtime(void)
+{
+    return seconds();
 }
 #endif
 
@@ -147,8 +162,8 @@ void timediff(PerfTime *now, PerfTime *begin, int *sec, int *msec)
 double
 seconds(void)
 {
-#if NGSPICE_OPT_APPLE && defined(__aarch64__)
-    return apple_fast_wtime() - timebegin.secs;
+#if NGSPICE_OPT_GENERAL && ARCH_ARM64_ANY && defined(__aarch64__)
+    return ngspice_arm64_wtime() - timebegin.secs;
 #elif defined(HAVE_QUERYPERFORMANCECOUNTER)
     // Windows (MSC and mingw) specific implementation
     LARGE_INTEGER frequency, counter;
@@ -198,6 +213,826 @@ void perf_timer_get_time(PerfTime *time)
 
 }
 
+/* =========================================================================
+ * Layer 2 -- Runtime Topology Discovery (hwloc / Linux sysfs / macOS sysctl)
+ *            and Unified Affinity / QoS Primitives (opt_topology.h, opt_omp.h)
+ * ========================================================================= */
+
+const char *
+ngspice_arch_id_name(OptCoreArchId arch_id)
+{
+    switch (arch_id) {
+    case OPT_ARCH_PORTABLE:          return "portable";
+    case OPT_ARCH_X86_AVX2:          return "x86-avx2";
+    case OPT_ARCH_X86_AVX512:        return "x86-avx512";
+    case OPT_ARCH_ZEN4:              return "zen4 (Persephone)";
+    case OPT_ARCH_ZEN5:              return "zen5 (Nirvana)";
+    case OPT_ARCH_ARM64_NEON:        return "arm64-neon";
+    case OPT_ARCH_ARM64_SVE2:        return "arm64-sve2";
+    case OPT_ARCH_CORTEX_A725:       return "cortex-a725 (Chaberton)";
+    case OPT_ARCH_CORTEX_X925:       return "cortex-x925 (Blackhawk)";
+    case OPT_ARCH_APPLE_ICESTORM:    return "apple-icestorm";
+    case OPT_ARCH_APPLE_FIRESTORM:   return "apple-firestorm";
+    case OPT_ARCH_APPLE_EFFICIENCY:  return "apple-efficiency";
+    case OPT_ARCH_APPLE_PERFORMANCE: return "apple-performance";
+    case OPT_ARCH_APPLE_SUPER:       return "apple-super";
+    default:                         return "unknown";
+    }
+}
+
+const char *
+ngspice_platform_name(int plat_id)
+{
+    switch (plat_id) {
+    case PLAT_EPYC_9B45:       return "EPYC_9B45";
+    case PLAT_EPYC_9684X:      return "EPYC_9684X";
+    case PLAT_RYZEN_9955HX:    return "RYZEN_9955HX";
+    case PLAT_RYZEN_7940HX:    return "RYZEN_7940HX";
+    case PLAT_XEON_E5_1650V4:  return "XEON_E5_1650V4";
+    case PLAT_N1X:             return "N1X";
+    case PLAT_APPLE_M1:        return "APPLE_M1";
+    case PLAT_APPLE_M6:        return "APPLE_M6";
+    case PLAT_GRACE_72C:       return "GRACE_72C";
+    case PLAT_GENERIC:
+    default:                   return "GENERIC";
+    }
+}
+
+static OptCoreArchId
+opt_default_compile_arch(void)
+{
+#if ARCH_ZEN5
+    return OPT_ARCH_ZEN5;
+#elif ARCH_ZEN4
+    return OPT_ARCH_ZEN4;
+#elif ARCH_X86_AVX512
+    return OPT_ARCH_X86_AVX512;
+#elif ARCH_X86_AVX2
+    return OPT_ARCH_X86_AVX2;
+#elif ARCH_CORTEX_X925
+    return OPT_ARCH_CORTEX_X925;
+#elif ARCH_CORTEX_A725
+    return OPT_ARCH_CORTEX_A725;
+#elif ARCH_ARM64_SVE2
+    return OPT_ARCH_ARM64_SVE2;
+#elif ARCH_APPLE_SUPER
+    return OPT_ARCH_APPLE_SUPER;
+#elif ARCH_APPLE_PERFORMANCE
+    return OPT_ARCH_APPLE_PERFORMANCE;
+#elif ARCH_APPLE_FIRESTORM
+    return OPT_ARCH_APPLE_FIRESTORM;
+#elif ARCH_APPLE_EFFICIENCY
+    return OPT_ARCH_APPLE_EFFICIENCY;
+#elif ARCH_APPLE_ICESTORM
+    return OPT_ARCH_APPLE_ICESTORM;
+#elif ARCH_ARM64_NEON
+    return OPT_ARCH_ARM64_NEON;
+#else
+    return OPT_ARCH_PORTABLE;
+#endif
+}
+
+static void
+opt_topo_fill_platform_default(OptPlatformTopology *t, int plat_id)
+{
+    memset(t, 0, sizeof(*t));
+    t->platform_id = plat_id;
+    t->platform_name = ngspice_platform_name(plat_id);
+    t->sockets = 1;
+
+    OptCoreArchId def_arch = opt_default_compile_arch();
+    for (int i = 0; i < OPT_TOPO_MAX_CPUS; i++)
+        t->cpu_arch[i] = def_arch;
+
+    switch (plat_id) {
+    case PLAT_EPYC_9B45: {
+        OptClusterDesc c = CLUSTER_ELDORA;
+        t->n_clusters_per_socket = 16;
+        for (int i = 0; i < 16; i++) t->clusters[i] = c;
+        t->active_numa = (OptNumaDesc)OPT_NPS1(128, 12, 0);
+        t->is_hybrid = 0;
+        t->primary_llc_big_cores = 8;
+        t->big_core_count = 128;
+        t->super_core_count = 128;
+        t->total_phys_cores = 128;
+        for (int i = 0; i < OPT_TOPO_MAX_CPUS; i++) t->cpu_arch[i] = OPT_ARCH_ZEN5;
+        break;
+    }
+    case PLAT_EPYC_9684X: {
+        OptClusterDesc c = CLUSTER_DURANGO_X3D;
+        t->n_clusters_per_socket = 12;
+        for (int i = 0; i < 12; i++) t->clusters[i] = c;
+        t->active_numa = (OptNumaDesc)OPT_NPS1(96, 12, 0);
+        t->is_hybrid = 0;
+        t->primary_llc_big_cores = 8;
+        t->big_core_count = 96;
+        t->super_core_count = 96;
+        t->total_phys_cores = 96;
+        for (int i = 0; i < OPT_TOPO_MAX_CPUS; i++) t->cpu_arch[i] = OPT_ARCH_ZEN4;
+        break;
+    }
+    case PLAT_RYZEN_9955HX: {
+        OptClusterDesc c = CLUSTER_ELDORA;
+        t->n_clusters_per_socket = 2;
+        t->clusters[0] = c;
+        t->clusters[1] = c;
+        t->active_numa = (OptNumaDesc)OPT_NPS1(16, 2, 0);
+        t->is_hybrid = 0;
+        t->primary_llc_big_cores = 8;
+        t->big_core_count = 16;
+        t->super_core_count = 16;
+        t->total_phys_cores = 16;
+        for (int i = 0; i < OPT_TOPO_MAX_CPUS; i++) t->cpu_arch[i] = OPT_ARCH_ZEN5;
+        break;
+    }
+    case PLAT_RYZEN_7940HX: {
+        OptClusterDesc c = CLUSTER_DURANGO;
+        t->n_clusters_per_socket = 2;
+        t->clusters[0] = c;
+        t->clusters[1] = c;
+        t->active_numa = (OptNumaDesc)OPT_NPS1(16, 2, 0);
+        t->is_hybrid = 0;
+        t->primary_llc_big_cores = 8;
+        t->big_core_count = 16;
+        t->super_core_count = 16;
+        t->total_phys_cores = 16;
+        for (int i = 0; i < OPT_TOPO_MAX_CPUS; i++) t->cpu_arch[i] = OPT_ARCH_ZEN4;
+        break;
+    }
+    case PLAT_XEON_E5_1650V4: {
+        OptClusterDesc c = CLUSTER_BROADWELL_6C;
+        t->n_clusters_per_socket = 1;
+        t->clusters[0] = c;
+        t->active_numa = (OptNumaDesc)OPT_NPS1(6, 4, 0);
+        t->is_hybrid = 0;
+        t->primary_llc_big_cores = 6;
+        t->big_core_count = 6;
+        t->super_core_count = 6;
+        t->total_phys_cores = 6;
+        for (int i = 0; i < OPT_TOPO_MAX_CPUS; i++) t->cpu_arch[i] = OPT_ARCH_X86_AVX2;
+        break;
+    }
+    case PLAT_N1X: {
+        OptClusterDesc c0 = CLUSTER_HALF_N1X_C0;
+        OptClusterDesc c1 = CLUSTER_HALF_N1X_C1;
+        t->n_clusters_per_socket = 2;
+        t->clusters[0] = c0;
+        t->clusters[1] = c1;
+        t->active_numa = (OptNumaDesc)OPT_NPS1(20, 8, 1);
+        t->is_hybrid = 1;
+        t->primary_llc_big_cores = 5;
+        t->big_core_count = 10;
+        t->super_core_count = 10;
+        t->total_phys_cores = 20;
+        for (int i = 0; i < 20; i++)
+            t->cpu_arch[i] = ((i % 10) >= 5) ? OPT_ARCH_CORTEX_X925 : OPT_ARCH_CORTEX_A725;
+        break;
+    }
+    case PLAT_APPLE_M1: {
+        OptClusterDesc cp = CLUSTER_APPLE_M1_P;
+        OptClusterDesc ce = CLUSTER_APPLE_M1_E;
+        t->n_clusters_per_socket = 2;
+        t->clusters[0] = cp;
+        t->clusters[1] = ce;
+        t->slc_kib = 8192;
+        t->active_numa = (OptNumaDesc)OPT_NPS1(8, 4, 1);
+        t->is_hybrid = 1;
+        t->primary_llc_big_cores = 4;
+        t->big_core_count = 4;
+        t->super_core_count = 4;
+        t->total_phys_cores = 8;
+        for (int i = 0; i < 8; i++)
+            t->cpu_arch[i] = (i < 4) ? OPT_ARCH_APPLE_FIRESTORM : OPT_ARCH_APPLE_ICESTORM;
+        break;
+    }
+    case PLAT_APPLE_M6: {
+        OptClusterDesc csp = CLUSTER_APPLE_M6_SP;
+        OptClusterDesc ce  = CLUSTER_APPLE_M6_E;
+        t->n_clusters_per_socket = 2;
+        t->clusters[0] = csp;
+        t->clusters[1] = ce;
+        t->slc_kib = 16384;
+        t->active_numa = (OptNumaDesc)OPT_NPS1(12, 4, 1);
+        t->is_hybrid = 1;
+        t->primary_llc_big_cores = 6;
+        t->big_core_count = 6;
+        t->super_core_count = 2;
+        t->total_phys_cores = 12;
+        for (int i = 0; i < 12; i++) {
+            if (i < 2) t->cpu_arch[i] = OPT_ARCH_APPLE_SUPER;
+            else if (i < 6) t->cpu_arch[i] = OPT_ARCH_APPLE_PERFORMANCE;
+            else t->cpu_arch[i] = OPT_ARCH_APPLE_EFFICIENCY;
+        }
+        break;
+    }
+    case PLAT_GRACE_72C: {
+        OptClusterDesc c = CLUSTER_GRACE_72C;
+        t->n_clusters_per_socket = 1;
+        t->clusters[0] = c;
+        t->active_numa = (OptNumaDesc)OPT_NPS1(72, 16, 0);
+        t->is_hybrid = 0;
+        t->primary_llc_big_cores = 72;
+        t->big_core_count = 72;
+        t->super_core_count = 72;
+        t->total_phys_cores = 72;
+        for (int i = 0; i < OPT_TOPO_MAX_CPUS; i++) t->cpu_arch[i] = OPT_ARCH_ARM64_SVE2;
+        break;
+    }
+    case PLAT_GENERIC:
+    default: {
+        int n = 1;
+#ifdef USE_OMP
+        n = omp_get_num_procs();
+        if (n < 1) n = 1;
+#endif
+        t->n_clusters_per_socket = 1;
+        t->clusters[0].name = "GENERIC";
+        t->clusters[0].n_groups = 1;
+        t->clusters[0].groups[0].arch_id = def_arch;
+        t->clusters[0].groups[0].count = n;
+        t->clusters[0].groups[0].smt_ways = 1;
+        t->clusters[0].groups[0].perf_tier = 1;
+        t->active_numa = (OptNumaDesc)OPT_NPS1(n, 2, 0);
+        t->is_hybrid = 0;
+        t->primary_llc_big_cores = n;
+        t->big_core_count = n;
+        t->super_core_count = n;
+        t->total_phys_cores = n;
+        break;
+    }
+    }
+}
+
+static OptPlatformTopology s_topo;
+static int s_topo_ready = 0;
+
+#if defined(__linux__) && NGSPICE_OPT_TOPOLOGY_AFFINITY
+static int s_linux_hetero_rank_ok = 0;
+static int s_linux_rebound_nt = 0;
+
+static long
+opt_read_sys_long(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    long v = 0;
+    char buf[64];
+    if (fgets(buf, sizeof(buf), f)) {
+        v = strtol(buf, NULL, 10);
+        if (strchr(buf, 'K') || strchr(buf, 'k'))
+            v *= 1024L;
+        else if (strchr(buf, 'M') || strchr(buf, 'm'))
+            v *= 1024L * 1024L;
+    }
+    fclose(f);
+    return v;
+}
+
+static unsigned long
+opt_read_sys_hex(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    unsigned long v = 0;
+    char buf[64];
+    if (fgets(buf, sizeof(buf), f))
+        v = strtoul(buf, NULL, 0);
+    fclose(f);
+    return v;
+}
+
+static OptCoreArchId
+opt_detect_linux_cpu_arch(int cpu_id, OptCoreArchId fallback)
+{
+#if defined(__aarch64__)
+    char path[128];
+    snprintf(path, sizeof(path),
+             "/sys/devices/system/cpu/cpu%d/regs/identification/midr_el1", cpu_id);
+    unsigned long midr = opt_read_sys_hex(path);
+    if (midr != 0) {
+        unsigned int impl = (unsigned int)((midr >> 24) & 0xffu);
+        unsigned int part = (unsigned int)((midr >> 4) & 0xfffu);
+        if (impl == 0x41u) {
+            if (part == 0xd85u) return OPT_ARCH_CORTEX_X925;
+            if (part == 0xd87u) return OPT_ARCH_CORTEX_A725;
+            if (part == 0xd4fu || part == 0xd84u) return OPT_ARCH_ARM64_SVE2;
+        }
+    }
+#elif defined(__x86_64__)
+    (void)cpu_id;
+    unsigned int eax = 1, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid"
+                         : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    unsigned int base_fam = (eax >> 8) & 0xfu;
+    unsigned int ext_fam  = (eax >> 20) & 0xffu;
+    unsigned int fam = (base_fam == 0xfu) ? (base_fam + ext_fam) : base_fam;
+    if (fam == 0x1au) return OPT_ARCH_ZEN5;
+    if (fam == 0x19u) return OPT_ARCH_ZEN4;
+#else
+    (void)cpu_id;
+#endif
+    return fallback;
+}
+
+static int
+opt_linux_affinity_disabled(void)
+{
+    if (getenv("NGSPICE_NO_ARM64_REBIND") != NULL)
+        return 1;
+    const char *m = getenv("NGSPICE_AFFINITY_MODE");
+    if (m && (strcmp(m, "off") == 0 || strcmp(m, "0") == 0))
+        return 1;
+    return 0;
+}
+
+static void
+opt_topo_probe_linux(OptPlatformTopology *t)
+{
+    int cpus[OPT_TOPO_MAX_CPUS];
+    int ncpus = 0;
+
+    /* Collect available CPUs: union of all OpenMP places when libgomp/libomp
+     * initialized places (since OMP_PROC_BIND=close pins main thread's
+     * sched_getaffinity() to place 0 alone before our probe runs!), falling
+     * back to sched_getaffinity() when np <= 1. Keep explicit_places strictly
+     * to control whether automatic big-first rebinding is allowed. */
+#ifdef USE_OMP
+    const char *pl = getenv("OMP_PLACES");
+    int explicit_places = (pl && pl[0] &&
+                           strcmp(pl, "cores") != 0 &&
+                           strcmp(pl, "threads") != 0 &&
+                           strcmp(pl, "sockets") != 0);
+    {
+        int np = omp_get_num_places();
+        if (np > 1) {
+            unsigned char cpu_seen[OPT_TOPO_MAX_CPUS];
+            memset(cpu_seen, 0, sizeof(cpu_seen));
+            for (int p = 0; p < np && ncpus < OPT_TOPO_MAX_CPUS; p++) {
+                int n = omp_get_place_num_procs(p);
+                if (n > 0 && n <= 64) {
+                    int ids[64];
+                    omp_get_place_proc_ids(p, ids);
+                    for (int k = 0; k < n && ncpus < OPT_TOPO_MAX_CPUS; k++) {
+                        int id = ids[k];
+                        if (id >= 0 && id < OPT_TOPO_MAX_CPUS && !cpu_seen[id]) {
+                            cpu_seen[id] = 1;
+                            cpus[ncpus++] = id;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
+    int explicit_places = 0;
+#endif
+
+    if (ncpus <= 0) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+            int lim = (CPU_SETSIZE < OPT_TOPO_MAX_CPUS) ? CPU_SETSIZE : OPT_TOPO_MAX_CPUS;
+            for (int c = 0; c < lim && ncpus < OPT_TOPO_MAX_CPUS; c++) {
+                if (CPU_ISSET(c, &mask))
+                    cpus[ncpus++] = c;
+            }
+        }
+    }
+    if (ncpus <= 0)
+        return;
+
+    long perf[OPT_TOPO_MAX_CPUS];
+    long l3sz[OPT_TOPO_MAX_CPUS];
+    int  l3id[OPT_TOPO_MAX_CPUS];
+    int  node_seen[64];
+    memset(node_seen, 0, sizeof(node_seen));
+    int n_numa_nodes = 0;
+
+    long max_p = 0, min_p = 0x7fffffffL;
+    long max_l3 = 0, min_l3 = 0x7fffffffL;
+    OptCoreArchId def_arch = opt_default_compile_arch();
+
+    for (int i = 0; i < ncpus; i++) {
+        int c = cpus[i];
+        char path[160];
+
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+        long pval = opt_read_sys_long(path);
+        if (pval <= 0) {
+            snprintf(path, sizeof(path),
+                     "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
+            pval = opt_read_sys_long(path);
+        }
+        perf[i] = pval;
+
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu%d/cache/index3/size", c);
+        l3sz[i] = opt_read_sys_long(path);
+
+        l3id[i] = c;
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu%d/cache/index3/shared_cpu_list", c);
+        FILE *fp = fopen(path, "r");
+        if (fp) {
+            char buf[64];
+            if (fgets(buf, sizeof(buf), fp))
+                l3id[i] = atoi(buf);
+            fclose(fp);
+        }
+
+        for (int nd = 0; nd < 64; nd++) {
+            snprintf(path, sizeof(path),
+                     "/sys/devices/system/cpu/cpu%d/node%d", c, nd);
+            if (access(path, F_OK) == 0) {
+                if (!node_seen[nd]) {
+                    node_seen[nd] = 1;
+                    n_numa_nodes++;
+                }
+                break;
+            }
+        }
+
+        if (c >= 0 && c < OPT_TOPO_MAX_CPUS)
+            t->cpu_arch[c] = opt_detect_linux_cpu_arch(c, def_arch);
+
+        if (perf[i] > max_p) max_p = perf[i];
+        if (perf[i] < min_p) min_p = perf[i];
+        if (l3sz[i] > max_l3) max_l3 = l3sz[i];
+        if (l3sz[i] < min_l3) min_l3 = l3sz[i];
+    }
+
+    /* Sort usable CPUs descending by (perf, L3_size, -cpu_id) */
+    for (int i = 0; i < ncpus; i++) {
+        for (int j = i + 1; j < ncpus; j++) {
+            if (perf[j] > perf[i] ||
+                (perf[j] == perf[i] && l3sz[j] > l3sz[i]) ||
+                (perf[j] == perf[i] && l3sz[j] == l3sz[i] && cpus[j] < cpus[i])) {
+                int tc = cpus[i]; cpus[i] = cpus[j]; cpus[j] = tc;
+                long tp = perf[i]; perf[i] = perf[j]; perf[j] = tp;
+                long tl = l3sz[i]; l3sz[i] = l3sz[j]; l3sz[j] = tl;
+                int ti = l3id[i]; l3id[i] = l3id[j]; l3id[j] = ti;
+            }
+        }
+    }
+
+    int is_perf_hybrid = (max_p > min_p && min_p > 0);
+    int is_asym_cache  = (max_l3 > min_l3 && min_l3 > 0);
+    int n_big = 0;
+    for (int i = 0; i < ncpus; i++) {
+        t->ranked_cpus[i] = cpus[i];
+        if (!is_perf_hybrid || perf[i] == max_p)
+            n_big++;
+    }
+    t->n_ranked_cpus = ncpus;
+    t->total_phys_cores = ncpus;
+    t->is_hybrid = is_perf_hybrid;
+    t->big_core_count = (n_big > 0) ? n_big : ncpus;
+    t->super_core_count = t->big_core_count;
+
+    /* Compute largest big-core count within a single L3 domain (preferring largest L3) */
+    int best_llc_big = 0;
+    long best_llc_sz = -1;
+    for (int i = 0; i < ncpus; i++) {
+        if (is_perf_hybrid && perf[i] != max_p)
+            continue;
+        int id = l3id[i];
+        int cnt = 0;
+        for (int j = 0; j < ncpus; j++) {
+            if ((!is_perf_hybrid || perf[j] == max_p) && l3id[j] == id)
+                cnt++;
+        }
+        if (l3sz[i] > best_llc_sz || (l3sz[i] == best_llc_sz && cnt > best_llc_big)) {
+            best_llc_sz = l3sz[i];
+            best_llc_big = cnt;
+        }
+    }
+    if (best_llc_big > 0)
+        t->primary_llc_big_cores = best_llc_big;
+
+    if (n_numa_nodes > 0) {
+        t->active_numa.numa_nodes = n_numa_nodes;
+        t->active_numa.cores_per_node = (ncpus >= n_numa_nodes) ? (ncpus / n_numa_nodes) : ncpus;
+        t->active_numa.nps_mode = (t->sockets > 0 && n_numa_nodes >= t->sockets)
+                                  ? (n_numa_nodes / t->sockets) : n_numa_nodes;
+    }
+
+#ifdef HAVE_LIBHWLOC
+    {
+        hwloc_topology_t htopo;
+        if (hwloc_topology_init(&htopo) == 0) {
+            if (hwloc_topology_load(htopo) == 0) {
+                int npkg = hwloc_get_nbobjs_by_type(htopo, HWLOC_OBJ_PACKAGE);
+                int nnode = hwloc_get_nbobjs_by_type(htopo, HWLOC_OBJ_NUMANODE);
+                if (npkg > 0)
+                    t->sockets = npkg;
+                if (nnode > 0) {
+                    t->active_numa.numa_nodes = nnode;
+                    if (t->sockets > 0 && nnode >= t->sockets)
+                        t->active_numa.nps_mode = nnode / t->sockets;
+                }
+            }
+            hwloc_topology_destroy(htopo);
+        }
+    }
+#endif
+
+    if ((is_perf_hybrid || is_asym_cache) && !explicit_places && !opt_linux_affinity_disabled())
+        s_linux_hetero_rank_ok = 1;
+    t->runtime_probed = 1;
+}
+#endif /* __linux__ && NGSPICE_OPT_TOPOLOGY_AFFINITY */
+
+#if defined(__APPLE__)
+static int s_apple_qos_allowed = 1;
+#ifdef USE_OMP
+static int s_apple_qos_nt = 0;
+extern void kmp_set_blocktime(int) __attribute__((weak_import));
+#endif
+
+static void
+opt_topo_probe_apple(OptPlatformTopology *t)
+{
+    int nlevels = 0;
+    size_t sz = sizeof(int);
+    int phys = 0;
+    if (sysctlbyname("hw.physicalcpu", &phys, &sz, NULL, 0) == 0 && phys > 0)
+        t->total_phys_cores = phys;
+
+    sz = sizeof(int);
+    if (sysctlbyname("hw.nperflevels", &nlevels, &sz, NULL, 0) == 0 && nlevels > 1) {
+        int p0 = 0, p1 = 0;
+        sz = sizeof(int);
+        (void)sysctlbyname("hw.perflevel0.physicalcpu", &p0, &sz, NULL, 0);
+        int large = p0;
+        if (nlevels >= 3) {
+            sz = sizeof(int);
+            (void)sysctlbyname("hw.perflevel1.physicalcpu", &p1, &sz, NULL, 0);
+            large += p1;
+        }
+        t->is_hybrid = 1;
+        t->super_core_count = (p0 > 0) ? p0 : t->super_core_count;
+        t->big_core_count = (large > 0) ? large : t->big_core_count;
+        t->primary_llc_big_cores = t->big_core_count;
+        t->runtime_probed = 1;
+    } else if (phys > 0) {
+        t->is_hybrid = 0;
+        t->big_core_count = phys;
+        t->super_core_count = phys;
+        t->primary_llc_big_cores = phys;
+        t->runtime_probed = 1;
+    }
+}
+
+void
+ngspice_apple_init_qos(void)
+{
+#if NGSPICE_OPT_TOPOLOGY_AFFINITY
+    if (getenv("NGSPICE_NO_APPLE_QOS") != NULL) {
+        s_apple_qos_allowed = 0;
+        return;
+    }
+    const char *m = getenv("NGSPICE_AFFINITY_MODE");
+    if (m && (strcmp(m, "off") == 0 || strcmp(m, "0") == 0)) {
+        s_apple_qos_allowed = 0;
+        return;
+    }
+    qos_class_t cur_qos = QOS_CLASS_UNSPECIFIED;
+    int rel_prio = 0;
+    if (pthread_get_qos_class_np(pthread_self(), &cur_qos, &rel_prio) == 0) {
+        /* Never override explicit taskpolicy -c utility / background clamps */
+        if (cur_qos == QOS_CLASS_UTILITY || cur_qos == QOS_CLASS_BACKGROUND) {
+            s_apple_qos_allowed = 0;
+            return;
+        }
+    }
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+}
+
+__attribute__((constructor))
+static void
+ngspice_apple_init_qos_ctor(void)
+{
+    ngspice_apple_init_qos();
+}
+
+int
+ngspice_apple_large_cores(void)
+{
+    const OptPlatformTopology *t = ngspice_get_topo();
+    return t->is_hybrid ? t->big_core_count : 0;
+}
+
+#ifdef USE_OMP
+static inline void
+ngspice_apple_set_tid_qos(int tid, int large, int super)
+{
+#if NGSPICE_OPT_TOPOLOGY_AFFINITY
+    if (!s_apple_qos_allowed || getenv("NGSPICE_NO_APPLE_QOS") != NULL)
+        return;
+    if (large > 0 && tid >= large)
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, -2);
+    else if (super > 0 && tid >= super)
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, -1);
+    else
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#else
+    (void)tid; (void)large; (void)super;
+#endif
+}
+
+static void
+ngspice_apple_ensure_omp_qos(int nt)
+{
+#if NGSPICE_OPT_TOPOLOGY_AFFINITY
+    if (nt <= 1 || s_apple_qos_nt >= nt || omp_in_parallel())
+        return;
+    if (!s_apple_qos_allowed || getenv("NGSPICE_NO_APPLE_QOS") != NULL)
+        return;
+    const OptPlatformTopology *t = ngspice_get_topo();
+    int large = t->is_hybrid ? t->big_core_count : 0;
+    int super = t->super_core_count;
+    if (kmp_set_blocktime != NULL &&
+        getenv("KMP_BLOCKTIME") == NULL && getenv("OMP_WAIT_POLICY") == NULL) {
+        kmp_set_blocktime(1);
+    }
+    #pragma omp parallel num_threads(nt)
+    {
+        ngspice_apple_set_tid_qos(omp_get_thread_num(), large, super);
+    }
+    s_apple_qos_nt = nt;
+#else
+    (void)nt;
+#endif
+}
+#endif /* USE_OMP */
+#else /* !__APPLE__ */
+void
+ngspice_apple_init_qos(void)
+{
+}
+
+int
+ngspice_apple_large_cores(void)
+{
+    return 0;
+}
+#endif /* __APPLE__ */
+
+const OptPlatformTopology *
+ngspice_get_topo(void)
+{
+    if (__builtin_expect(__atomic_load_n(&s_topo_ready, __ATOMIC_ACQUIRE), 1))
+        return &s_topo;
+
+    OptPlatformTopology tmp;
+    opt_topo_fill_platform_default(&tmp, NGSPICE_DEFAULT_PLATFORM);
+#if defined(__linux__) && NGSPICE_OPT_TOPOLOGY_AFFINITY
+    opt_topo_probe_linux(&tmp);
+#elif defined(__APPLE__) && NGSPICE_OPT_TOPOLOGY_AFFINITY
+    opt_topo_probe_apple(&tmp);
+#endif
+    s_topo = tmp;
+    __atomic_store_n(&s_topo_ready, 1, __ATOMIC_RELEASE);
+    return &s_topo;
+}
+
+OptCoreArchId
+ngspice_current_cpu_arch(void)
+{
+    const OptPlatformTopology *t = ngspice_get_topo();
+#if defined(__linux__)
+    int c = sched_getcpu();
+    if (c >= 0 && c < OPT_TOPO_MAX_CPUS)
+        return t->cpu_arch[c];
+#endif
+    return t->cpu_arch[0];
+}
+
+int
+ngspice_topo_big_core_count(void)
+{
+    const OptPlatformTopology *t = ngspice_get_topo();
+    return (t->big_core_count > 0) ? t->big_core_count : 1;
+}
+
+int
+ngspice_topo_primary_llc_big_cores(void)
+{
+    const OptPlatformTopology *t = ngspice_get_topo();
+    return (t->primary_llc_big_cores > 0) ? t->primary_llc_big_cores : ngspice_topo_big_core_count();
+}
+
+int
+ngspice_topo_is_hybrid(void)
+{
+    return ngspice_get_topo()->is_hybrid;
+}
+
+int
+ngspice_topo_clamp_load_threads(int nt, int n_eqns)
+{
+#if NGSPICE_OPT_TOPOLOGY_AFFINITY
+    static int s_env_init = 0, s_env_cap = 0;
+    if (!s_env_init) {
+        const char *e = getenv("NGSPICE_LOAD_MAX_THREADS");
+        if (e && e[0])
+            s_env_cap = atoi(e);
+        s_env_init = 1;
+    }
+    if (s_env_cap > 0)
+        return (nt > s_env_cap) ? s_env_cap : nt;
+
+    const OptPlatformTopology *t = ngspice_get_topo();
+    int small_cap = (t->primary_llc_big_cores > 0) ? t->primary_llc_big_cores : 1;
+    int big_cap   = (t->big_core_count > 0) ? t->big_core_count : small_cap;
+    /* Keep small circuits (< 25k eqns) inside a single L3/LLC domain whenever the
+     * active CPU set spans multiple LLC clusters (including big-core-only pins across
+     * 2 clusters like N1X cpus 15-19,5-9 or multi-CCD x86), while clamping medium
+     * circuits (< 150k eqns) to big cores only on true hybrid CPU sets. */
+    if (n_eqns < 25000 && small_cap < t->total_phys_cores && nt > small_cap)
+        return small_cap;
+    if (t->is_hybrid && n_eqns < 150000 && nt > big_cap)
+        return big_cap;
+#else
+    (void)n_eqns;
+#endif
+    return nt;
+}
+
+#if defined(__linux__) && defined(USE_OMP) && NGSPICE_OPT_TOPOLOGY_AFFINITY
+/* Move ONLY the single main thread onto the #1 big+largest-L3 core at startup
+ * when libgomp already pinned it to cpu 0 (0 worker threads spawned -> 100% fork-safe!). */
+__attribute__((constructor))
+static void
+ngspice_linux_pin_main_ctor(void)
+{
+    const OptPlatformTopology *t = ngspice_get_topo();
+    if (!s_linux_hetero_rank_ok || t->n_ranked_cpus <= 1)
+        return;
+    if (omp_get_num_places() > 1) {
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(t->ranked_cpus[0], &one);
+        (void)sched_setaffinity(0, sizeof(one), &one);
+    }
+}
+
+void
+ngspice_heal_thread_affinity(void)
+{
+    if (!s_linux_hetero_rank_ok)
+        return;
+    const OptPlatformTopology *t = ngspice_get_topo();
+    int tid = omp_get_thread_num();
+    if (tid >= 0 && tid < t->n_ranked_cpus) {
+        int want = t->ranked_cpus[tid];
+        if (__builtin_expect(sched_getcpu() != want, 0)) {
+            cpu_set_t one;
+            CPU_ZERO(&one);
+            CPU_SET(want, &one);
+            (void)pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
+        }
+    }
+}
+
+void
+ngspice_ensure_big_first(void)
+{
+    const OptPlatformTopology *t = ngspice_get_topo();
+    if (!s_linux_hetero_rank_ok || t->n_ranked_cpus <= 1 || omp_in_parallel())
+        return;
+    int max_t = omp_get_max_threads();
+    if (max_t <= 1 || max_t == s_linux_rebound_nt)
+        return;
+    int n_bind = (max_t < t->n_ranked_cpus) ? max_t : t->n_ranked_cpus;
+    #pragma omp parallel num_threads(max_t)
+    {
+        int tid = omp_get_thread_num();
+        if (tid < n_bind) {
+            cpu_set_t one;
+            CPU_ZERO(&one);
+            CPU_SET(t->ranked_cpus[tid], &one);
+            (void)pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
+        }
+    }
+    s_linux_rebound_nt = max_t;
+}
+#else
+void
+ngspice_heal_thread_affinity(void)
+{
+}
+
+void
+ngspice_ensure_big_first(void)
+{
+}
+#endif
+
 #ifdef USE_OMP
 #include "ngspice/cktdefs.h"
 
@@ -207,7 +1042,7 @@ static int s_omp_peak_work = 0;
 static int s_omp_peak_nz = 0;
 static int s_omp_team_nt = 1;
 
-#if defined(__linux__)
+#if defined(__linux__) && NGSPICE_OPT_TOPOLOGY_AFFINITY
 static int s_orig_saved = 0;
 static cpu_set_t s_orig_cpuset;
 static int s_disc_max_t = 0;
@@ -273,7 +1108,7 @@ ngspice_discover_ccds_once(int max_threads)
     s_disc_max_t = max_threads;
     s_n_ordered = 0;
     s_n_native = 0;
-    if (getenv("NGSPICE_NO_CCD_REBIND") != NULL)
+    if (getenv("NGSPICE_NO_CCD_REBIND") != NULL || opt_linux_affinity_disabled())
         return;
 
     enum { MAX_CPUS = 512 };
@@ -494,7 +1329,7 @@ ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_wor
     int nt = s_omp_team_nt;
     if (nt <= 1)
         return 1;
-#if defined(__linux__)
+#if defined(__linux__) && NGSPICE_OPT_TOPOLOGY_AFFINITY
     int allow_custom_pin = 0;
     const char *proc_bind = getenv("OMP_PROC_BIND");
     int gomp_manages_places = (proc_bind != NULL && *proc_bind != '\0' && strcmp(proc_bind, "false") != 0 && strcmp(proc_bind, "FALSE") != 0);
@@ -509,6 +1344,8 @@ ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_wor
             allow_custom_pin = 1;
     }
     ngspice_ensure_omp_team_bound(max_t, nt, allow_custom_pin);
+#elif defined(__APPLE__) && NGSPICE_OPT_TOPOLOGY_AFFINITY
+    ngspice_apple_ensure_omp_qos(nt);
 #endif
     return nt;
 }

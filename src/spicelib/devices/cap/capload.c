@@ -23,7 +23,7 @@ CAPbumpVersion(void)
     cap_global_ver++;
 }
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
 static void
 cap_mr_free(CAPmodel *head)
 {
@@ -321,8 +321,10 @@ CAPaccept(CKTcircuit *ckt, GENmodel *inModel)
         }
         head->CAPcacheValid = 0;
         head->CAPjobEpoch = ckt->CKTjobEpoch;
+#ifdef KLU
         if (ckt->CKTmatrix && ckt->CKTmatrix->CKTkluMODE && ckt->CKTmatrix->SMPkluMatrix)
             ckt->CKTmatrix->SMPkluMatrix->KLUmatrixRhsCapValid = 0;
+#endif
         return OK;
     }
 
@@ -427,7 +429,7 @@ CAPmDelete(GENmodel *inModel)
 {
     CAPmodel *model = (CAPmodel *)inModel;
     FREE(model->CAPfastArr);
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
     FREE(model->CAPhotArr);
     FREE(model->CAPceqCache);
     model->CAPcacheValid = 0;
@@ -478,7 +480,7 @@ CAPensureFastCache(GENmodel *inModel, CKTcircuit *ckt)
             count++;
     }
     FREE(head->CAPfastArr);
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
     FREE(head->CAPhotArr);
     FREE(head->CAPceqCache);
     head->CAPcacheValid = 0;
@@ -486,7 +488,7 @@ CAPensureFastCache(GENmodel *inModel, CKTcircuit *ckt)
     head->CAPfastCount = count;
     if (count > 0) {
         head->CAPfastArr = TMALLOC(CAPfastEntry, count);
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
         head->CAPhotArr = TMALLOC(CAPhotEntry, count);
         head->CAPceqCache = TMALLOC(double, count);
 #endif
@@ -513,7 +515,7 @@ CAPensureFastCache(GENmodel *inModel, CKTcircuit *ckt)
                 } else {
                     e->offPP = e->offNN = e->offPN = e->offNP = 0;
                 }
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
                 CAPhotEntry *he = &head->CAPhotArr[k];
                 he->capac = here->CAPcapac;
                 he->posNode = here->CAPposNode;
@@ -537,7 +539,7 @@ CAPkluPrep(GENmodel *inModel, CKTcircuit *ckt)
     if (!(mode & (MODETRAN | MODEAC)))
         return 0;
     CAPmodel *head = (CAPmodel *)inModel;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
     if (head->CAPjobEpoch != ckt->CKTjobEpoch) {
         head->CAPcacheValid = 0;
         head->CAPmrHistValid = 0;
@@ -558,7 +560,7 @@ CAPkluPrep(GENmodel *inModel, CKTcircuit *ckt)
     CAPensureFastCache(inModel, ckt);
     if (!head->CAPfastKluAxBase || head->CAPfastKluNz == 0)
         return 0;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
     {
         KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
         int nz = (int)km->KLUmatrixNZ;
@@ -786,7 +788,7 @@ CAPloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs)
     double ag1 = ckt->CKTag[1];
     double ag2 = ckt->CKTag[2];
     double ag3 = ckt->CKTag[3];
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
     int is_init_pred = ((ckt->CKTmode & MODEINITPRED) != 0) && !ckt->CKTtaPredActive;
 #else
     int is_init_pred = (ckt->CKTmode & MODEINITPRED) != 0;
@@ -795,7 +797,7 @@ CAPloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs)
     int is_gear2 = (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 2);
     int is_trap2 = (ckt->CKTintegrateMethod == TRAPEZOIDAL && ckt->CKTorder == 2);
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
     {
         KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
         if (km && km->KLUmatrixCapUnitValid && km->KLUmatrixRhsCapValid && head->CAPcacheValid) {
@@ -985,7 +987,7 @@ CAPload(GENmodel *inModel, CKTcircuit *ckt)
         long mode = ckt->CKTmode;
         int is_tran_ac = (mode & (MODETRAN | MODEAC)) != 0;
         int is_init_tran = (mode & MODEINITTRAN) != 0;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
         int is_init_pred = ((mode & MODEINITPRED) != 0) && !ckt->CKTtaPredActive;
 #else
         int is_init_pred = (mode & MODEINITPRED) != 0;
@@ -995,7 +997,7 @@ CAPload(GENmodel *inModel, CKTcircuit *ckt)
             ( ( (mode & MODEDC) && (mode & MODEINITJCT) )
               || ( (mode & MODEUIC) && is_init_tran ) );
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
         /* Fast hoisted path for standard transient iterations (Gear 1/2, Trap 1/2) */
         if (is_tran_ac && !cond1 && !is_init_tran &&
             (ckt->CKTintegrateMethod == GEAR || ckt->CKTintegrateMethod == TRAPEZOIDAL) &&

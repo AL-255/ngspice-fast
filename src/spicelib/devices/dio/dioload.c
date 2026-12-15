@@ -197,7 +197,7 @@ dio_load_impl(GENmodel *inModel, CKTcircuit *ckt, int rhs_only, double *my_rhs)
                             *(ckt->CKTstate1 + here->DIOcqcsr);
                     *(ckt->CKTstate0 + here->DIOgqcsr) =
                             *(ckt->CKTstate1 + here->DIOgqcsr);
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
                     if (ckt->CKTtaPredActive || rhs_only) {
                         vd = *(ckt->CKTrhsOld + here->DIOposPrimeNode) -
                              *(ckt->CKTrhsOld + here->DIOnegNode);

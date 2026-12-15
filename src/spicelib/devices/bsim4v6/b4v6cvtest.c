@@ -14,6 +14,7 @@
  **********/
 
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_omp.h"
 #include "ngspice/cktdefs.h"
 #include "bsim4v6def.h"
 #include "ngspice/trandefs.h"
@@ -177,7 +178,7 @@ CKTcircuit *ckt)
     int InstCount = model->BSIM4v6InstCount;
     int max_t = omp_get_max_threads();
 #endif
-#if NGSPICE_OPT_BSIM4_SIMD
+#if defined(USE_OMP) && NGSPICE_OPT_BSIM4_SIMD
     {
         int avx_rc = BSIM4v6convTestAvx(inModel, ckt);
         if (avx_rc >= 0) {
@@ -192,18 +193,13 @@ CKTcircuit *ckt)
     if (InstCount > 0 && InstArray != NULL) {
         int cap = (InstCount < 65536) ? 8 : ((InstCount < 262144) ? 16 : 32);
         int eff = (max_t < cap) ? max_t : cap;
-#if defined(__aarch64__) && defined(__linux__)
-        {
-            extern int ngspice_arm64_clamp_load_threads(int nt, int n_eqns);
-            eff = ngspice_arm64_clamp_load_threads(eff, ckt->CKTmaxEqNum);
-        }
-#endif
+        eff = ngspice_topo_clamp_load_threads(eff, ckt->CKTmaxEqNum);
         int idx;
         if (eff > 1 && InstCount >= 4096) {
             int first_fail_idx = INT_MAX;
 #pragma omp parallel num_threads(eff)
             {
-#if defined(__aarch64__) && defined(__linux__)
+#if ARCH_IS_MULTI_CORE_CLASS
                 #pragma omp for schedule(guided, 256)
 #else
                 #pragma omp for schedule(static, 256)

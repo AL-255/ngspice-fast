@@ -492,7 +492,7 @@ VNoi3 3 0  DC 0 TRNOISE(0 0 0 0 15m 22u 50u) : generate RTS noise
                 int p = here->VSRCposNode;
                 int n = here->VSRCnegNode;
                 int br = here->VSRCbranch;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
                 if (ckt->CKTmrSubActive) {
                     const unsigned char * restrict is_f = ckt->CKTmrIsFast;
                     if (is_f) {

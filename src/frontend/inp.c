@@ -695,6 +695,10 @@ ng_circ_stash_clear(void)
 int
 ng_circ_stash_try_push(struct circ *ct)
 {
+#if !NGSPICE_OPT_PVT_VM
+    NG_IGNORE(ct);
+    return 0;
+#else
     static int env_checked = 0, stash_disabled = 0;
     if (!env_checked) {
         stash_disabled = (getenv("NGSPICE_NO_CIRC_STASH") != NULL) ? 1 : 0;
@@ -843,11 +847,16 @@ ng_circ_stash_try_push(struct circ *ct)
     ng_stash_lru_push_front(node);
     ng_stash_count++;
     return 1;
+#endif /* NGSPICE_OPT_PVT_VM */
 }
 
 static int
 ng_circ_stash_try_pop(const char *word)
 {
+#if !NGSPICE_OPT_PVT_VM
+    NG_IGNORE(word);
+    return 0;
+#else
     if (!word || !*word || ft_nutmeg ||
         substring(INITSTR, word) || substring(ALT_INITSTR, word))
         return 0;
@@ -968,6 +977,7 @@ ng_circ_stash_try_pop(const char *word)
     ct->ci_ckt->CKTdcOpSmsigValid = 0;
     ct->ci_ckt->CKTvsrcTempDirty = 1;
     return 1;
+#endif /* NGSPICE_OPT_PVT_VM */
 }
 #endif
 
@@ -1906,8 +1916,12 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
                This is the next major step:
                Expand subcircuit macros and substitute numparams.*/
             t_sc0 = s_setup_prof ? seconds() : 0.0;
+#if NGSPICE_OPT_MSD_LIBERTY
             /* exp_fast mixed-signal partitioner: map standard cells to XSPICE digital */
             int msd_active = msd_partition_pre(deck, options, com_options, controls);
+#else
+            int msd_active = 0;
+#endif
             if (!cp_getvar("nosubckt", CP_BOOL, NULL, 0))
                 if ((deck->nextcard = inp_subcktexpand(deck->nextcard)) == NULL) {
                     line_free(realdeck, TRUE);
@@ -1933,8 +1947,12 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
                 }
             }
 
+#if NGSPICE_OPT_MSD_LIBERTY
             if (msd_active)
                 msd_partition_post(deck, wl_first, controls);
+#else
+            NG_IGNORE(msd_active);
+#endif
 
             /* Now handle translation of spice2c6 POLYs. */
 #ifdef XSPICE
@@ -2053,7 +2071,9 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
             wl_first = inp_savecurrents(deck, options, wl_first, controls);
 
             /* Pre-Execution Netlist & Matrix Compiler (exact MNA graph contraction + exp_fast RC/CC pass) */
+#if NGSPICE_OPT_MNA_COMPILER
             mna_compile_expanded_deck(deck, options, com_options, wl_first, controls);
+#endif
 
             /* List of all expressions found in instance and .model lines */
             struct pt_temper *devtlist = NULL;

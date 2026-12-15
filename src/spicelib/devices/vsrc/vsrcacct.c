@@ -38,7 +38,7 @@ VSRCaccept(CKTcircuit *ckt, GENmodel *inModel)
                 /* not transient, so shouldn't be here */
                 return(OK);
             } else {
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
                 if (here->VSRCjobEpoch != ckt->CKTjobEpoch) {
                     here->VSRCbreak_time = -1.0;
                     here->VSRCrBreakpt = 0;

@@ -14,6 +14,7 @@
  */
 
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_config.h"
 #include "ngspice/cpdefs.h"
 #include "ngspice/fteext.h"
 #include "ngspice/inpdefs.h"
@@ -21,6 +22,8 @@
 #include "inpcom.h"
 #include "mna_compiler.h"
 #include "ms_dig_part.h"
+
+#if NGSPICE_OPT_MSD_LIBERTY
 #include "ms_dig_gf180_lib.h"
 
 #include <ctype.h>
@@ -3186,3 +3189,27 @@ msd_partition_post(struct card *deck_head,
 #undef MSD_MODEL
 #undef MSD_PS
 }
+#else
+int
+msd_partition_pre(struct card *deck_head,
+                  const struct card *options,
+                  const struct card *com_options,
+                  const wordlist *controls)
+{
+    NG_IGNORE(deck_head);
+    NG_IGNORE(options);
+    NG_IGNORE(com_options);
+    NG_IGNORE(controls);
+    return 0;
+}
+
+void
+msd_partition_post(struct card *deck_head,
+                   const wordlist *wl_first,
+                   const wordlist *controls)
+{
+    NG_IGNORE(deck_head);
+    NG_IGNORE(wl_first);
+    NG_IGNORE(controls);
+}
+#endif /* NGSPICE_OPT_MSD_LIBERTY */

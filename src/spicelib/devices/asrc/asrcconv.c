@@ -24,7 +24,7 @@ ASRCconvTest(GENmodel *inModel, CKTcircuit *ckt)
     for (; model; model = ASRCnextModel(model)) {
         for (here = ASRCinstances(model); here; here = ASRCnextInstance(here)) {
 
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
             if (here->ASRCisAffine && here->ASRCaffValid &&
                 (!here->ASRCaffHasTemp || here->ASRCaffTemp == ckt->CKTtemp) &&
                 here->ASRCaffGmin == ckt->CKTgmin)
@@ -40,7 +40,7 @@ ASRCconvTest(GENmodel *inModel, CKTcircuit *ckt)
 #endif
             {
                 int nvars = here->ASRCtree->numVars;
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
                 if (nvars <= 8 && here->ASRCevalValid && !here->ASRCevalHasPriv &&
                     here->ASRCevalTemp == ckt->CKTtemp &&
                     here->ASRCevalTime == ckt->CKTtime &&
@@ -72,7 +72,7 @@ ASRCconvTest(GENmodel *inModel, CKTcircuit *ckt)
                 if (here->ASRCtree->IFeval(here->ASRCtree, ckt->CKTgmin, &rhs,
                                            asrc_vals, asrc_derivs) != OK)
                     return(E_BADPARM);
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES
                 if (nvars <= 8 && !here->ASRCevalHasPriv && isfinite(rhs)) {
                     int all_fin = 1;
                     for (i = 0; i < nvars; i++) {

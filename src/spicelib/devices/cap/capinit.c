@@ -41,7 +41,7 @@ SPICEdev CAPinfo = {
     .DEVtrunc = CAPtrunc,
     .DEVfindBranch = NULL,
     .DEVacLoad = CAPacLoad,
-#if NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
     .DEVaccept = CAPaccept,
 #else
     .DEVaccept = NULL,
