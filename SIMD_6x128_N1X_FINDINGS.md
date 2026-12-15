@@ -397,3 +397,68 @@ Built cleanly out-of-tree (`-O3 -mcpu=native -flto=auto -fno-math-errno -fno-tra
 3. **Avoid `ins v.d[1]` on sparse gathers (`1.0 op/cyc` on X925):** Replacing NEON lane-pack gathers with 12 independent scalar FP64 accumulators (+ `6×128b` contiguous fast-path) sped up `klu_csr_dot` by **`3.05×`** (`119.5 → 39.2 ns`) while preserving a lean `deg < 12` scalar path for ultra-sparse VLSI matrices.
 4. **Emit `LDP`/`STP` pairs & eliminate redundant `MOV`s in Tier-A JIT:** Fusing `emit_a64_scatter_run` (`6×/4×/2×/1×`) cut Tier-A contiguous scatter code size by **`1.83×`** (`964 → 528` insns) and achieved **`1.21×`** L1D throughput (`0.313 cyc/FP64`, 80% of X925's 2-store/cyc limit).
 5. **Respect cache footprint & grid divisibility (`acan.c`):** Keeping `ac_v8d` (`64 B`, `8+7` on 15 coarse freqs) outperformed padded `128 B` `ac_v12d` (`12+3`) end-to-end — demonstrating that wider SIMD only wins when working-set footprint and batch divisibility align.
+
+---
+
+## 10. Final Multi-Core (`2t..20t`), LUT Hash Fix & Complete SLS #1–#3 Verification (`c33a54704` & `5154fb506`)
+
+### 10.1 Full Multi-Core Suite (`2t..20t`, `opt/AHJ11488B@c33a54704`, 2-Stage LTO+PGO, #177)
+
+Exclusive multi-core run across all 7 thread counts (`2t`, `4t`, `5t`, `8t`, `10t`, `15t`, `20t`) × 7 decks on NVIDIA N1X (`KLU-std`, ordered `OMP_PLACES`, `OMP_PROC_BIND=close`) — **49/49 first-attempt golden PASS (`all_ok=True`)**:
+
+| Threads | 5-Probe Geomean (`a9272c4bc → c33a54704`) | `opa1k` | `sdm16` | `pll_ring` | `ti12` | `sar12` | `sar12_hero` | `riscv` |
+|---:|---|---|---|---|---|---|---|---|
+| **`2t`** | `6.74s →` **`6.39s`** (**`1.056×`**) | `1.49→1.42s` | `15.86→15.12s` | `12.24→11.21s` | `13.86→13.75s` | `3.48→3.21s` | `26.43→24.94s` | `104.10→` **`95.41s`** (`1.09×`) |
+| **`4t`** | `5.79s →` **`5.64s`** (**`1.028×`**) | `0.97→0.92s` | `15.12→15.25s` | `9.81→9.36s` | `14.95→14.85s` | `3.03→2.91s` | `23.64→22.31s` | `68.37→` **`65.56s`** |
+| **`5t`** | `5.56s →` **`5.39s`** (**`1.031×`**) | `0.87→0.84s` | `14.93→14.96s` | `9.27→8.99s` | `14.44→14.48s` | `3.06→` **`2.78s`** | `23.40→` **`21.69s`** | `62.84→` **`61.10s`** |
+| **`8t`** | `5.32s →` **`5.14s`** (**`1.036×`**) | `0.68→0.63s` | `15.22→14.87s` | `9.32→9.01s` | `15.03→15.05s` | `2.97→2.82s` | `22.75→21.81s` | `51.54→51.98s` |
+| **`10t`** | `5.13s →` **`4.99s`** (**`1.028×`**) | `0.57→0.55s` | `15.12→14.95s` | `9.32→8.98s` | `14.95→14.94s` | `2.96→2.82s` | `23.52→` **`21.96s`** | `56.15→56.46s` |
+| **`15t`** | `5.34s → 5.35s` | `0.69→0.71s` | `15.10→15.92s` | `9.32→9.06s` | `14.98→15.15s` | `2.99→2.83s` | `22.76→21.79s` | `65.39→67.60s` |
+| **`20t`** | `5.02s →` **`4.97s`** (**`1.011×`**) | `0.51→0.53s` | `15.06→15.07s` | `9.31→9.07s` | `14.99→15.09s` | `2.96→2.79s` | `22.85→` **`21.48s`** | `66.48→68.09s` |
+
+### 10.2 SLS #2 `+79s` Serial `load` Regression Root Cause & O(1) Fix (`opt/AHJ11488B@5154fb506`, #194 & #198)
+
+During initial SLS #2 (`chip_top_xtor.spice`, `1.18M` MOSFETs) validation on `c33a54704`, `@verifier` caught a **thread-count-invariant `+79s` serial penalty in `load`** (`+80.7s @ 2t`, `+78.9s @ 4t`, `+78.9s @ 5t`, `+78.7s @ 10t`, `+79.1s @ 20t`) that did not occur on SLS #1 (`735K` MOSFETs):
+- **Root cause (`ensureAvxPack` in `bsim4_apple_glue.h` & `bsim4_avx512_glue.h`):** The digital-cell LUT geometry hash table (`hkeys[]`) (a) executed **unconditionally even in `std` mode (`ckt->CKTexpFast == 0`)**, and (b) capped table capacity at `hcap = 65536` with an unbounded linear probe (`for (pr = 0; pr < hcap; pr++)`). Because `chip_top_xtor.spice` contains `> 65,536` distinct `B4ALutGeomKey` tuples, the table saturated to **100% load**, forcing ~1.1M MOSFETs through full-table `65,536`-slot `memcmp` scans (~72B probes = `+79s` serial setup stall).
+- **Fix (`opt/AHJ11488B@5154fb506`, applied to both `bsim4_apple_glue.h` and `bsim4_avx512_glue.h`):**
+  1. Gate LUT/rail classification and temporary allocations on `ckt->CKTexpFast != 0 && nElig > 32` (`0.000s` overhead and zero extra allocations in `std` mode).
+  2. In `exp_fast`, raise `hcap` to `262144`, enforce a 50% max load factor (`hused < (hcap >> 1)`), and bound linear probing to `pr < 64` (`O(1)` worst-case setup on multi-million-MOSFET designs).
+- **Immediate Impact:** Dropped SLS #2 `10t` wall time by **`-80.12s`** (`159.68s → 79.56s` pre-PGO; `load 95.30s → 15.38s`) with zero behavioral change on single-core/MT decks.
+
+### 10.3 Complete SLS #1, #2, #3 Results (`opt/AHJ11488B@5154fb506`, Clean 2-Stage LTO+PGO, #210)
+
+Rebuilt cleanly from `opt/AHJ11488B@5154fb506` (`-O3 -mcpu=native -flto=auto -fno-math-errno -fno-trapping-math -ffp-contract=off`, 2-stage PGO with 1,492 `.gcda` profiles, `gcov=0`) and verified across all three Super-Large-Scale workloads (`KLU-std`, ordered `OMP_PLACES`, `OMP_PROC_BIND=close`):
+
+#### SLS #1 — `soc_tinycoral_io_sram_ecg` (`1.10M eqns`, `tran 10f 2p 0 uic`) — **6/6 PASS** (all parity vs `1t` `<= 7.93e-04`)
+
+| Cores | `a9272c4bc` (`wall / load / iter`) | `5154fb506` (`wall / load / fact / solv / iter`) | Parity vs `1t` |
+|---:|---|---|---|
+| `1t` | `191.73 / 163.17 / 756` | **`154.55`** (`1.24×`) / **`125.99`** (`1.30×`) / `2.23` / `11.19` / `757` | reference |
+| `2t` | `129.74 / 103.11 / 705` | `131.52` / `104.26` / `1.31` / `13.32` / `743` | PASS (`5.77e-04`) |
+| `4t` | `74.98 / 53.56 / 698` | `79.00` / `56.27` / `0.87` / `10.90` / `769` | PASS (`7.91e-04`) |
+| `5t` | `65.12 / 44.27 / 705` | `65.81` / `44.75` / `0.69` / `9.75` / `708` | PASS (`4.74e-04`) |
+| `10t` | `46.58 / 25.62 / 707` | `49.03` / `26.93` / `0.59` / `11.18` / `767` | PASS (`7.91e-04`) |
+| `20t` | `45.96 / 22.46 / 707` | `47.52` / `23.38` / `0.58` / `11.89` / `741` | PASS (`7.93e-04`) |
+
+*(MT per-iteration `load` improved `1–5%` across `2t–20t`; slight MT wall uptick comes solely from `+34..71` extra UIC Newton iterations under `-ffp-contract=off`.)*
+
+#### SLS #2 — `soc_tinycoral_ecg_1p18m_probe` (`1.35M eqns`, `tran 0.1f 0.2f 0 uic`) — **6/6 PASS** (all parity vs `1t` `<= 2.87e-03`)
+
+| Cores | `a9272c4bc` (`wall / load / fact`) | `5154fb506` (`wall / load / fact / solv / iter`) | Parity vs `1t` |
+|---:|---|---|---|
+| `1t` | `223.56 / 76.56 / 103.17` | **`196.80`** (`-26.76s` / `1.14×`) / **`56.12`** (`1.36×`) / `97.16` / `8.69` / `194` | reference |
+| `2t` | `159.24 / 56.70 / 60.58` | **`154.95`** / `57.98` / `54.65` / `7.98` / `193` | PASS (`2.08e-03`) |
+| `4t` | `110.24 / 33.90 / 37.68` | **`107.73`** / `33.68` / `35.41` / `5.50` / `194` | PASS (`2.82e-03`) |
+| `5t` | `101.17 / 27.60 / 34.79` | **`98.80`** *(sub-100s)* / `27.31` / `33.12` / `5.46` / `194` | PASS (`2.87e-03`) |
+| `10t` | `80.26 / 16.57 / 25.14` | `80.70` / `15.66` / `26.69` / `5.75` / `184` | PASS (`2.49e-03`) |
+| `20t` | `79.77 / 15.04 / 25.37` | **`79.12`** *(new N1X best)* / `14.56` / `25.24` / `6.06` / `193` | PASS (`2.28e-03`) |
+
+#### SLS #3 — `soc_tinycoral_ecg_1p18m_probe_50ns` (`1.35M eqns`, `tran 1n 50n 0 uic`)
+
+| Cores | `a9272c4bc` (`wall / load / fact / iter [acc]`) | `5154fb506` (`wall / load / fact / solv / iter [acc/rej]`) | Parity vs `5t` & Status |
+|---:|---|---|---|
+| `5t` | `1757.46 / 238.33 / 1376.42 / 2528 [282]` | **`1686.58`** (`-70.88s` / `1.042×`) / `232.56` / `1312.94` / `95.60` / `2484 [276/8]` | reference (published) |
+| `10t` | `1303.77 / 141.07 / 1015.45 / 2471 [273]` | `1318.98` / `140.76` / `1031.32` / `101.92` / `2427 [274/7]` | 11/12 vecs `<= 5.53e-04`; `clk_root=1.70e-02` (edge timing; published) |
+| `20t` | `1312.12 / 126.69 / 1029.18 / 2502 [277]` | `1808.17` / `204.44` / `1352.04` / `192.56` / `4391 [404/8]` | **Excluded from leaderboard** — see honest note below |
+
+- **Honest Note on SLS #3 `20t` UIC Trajectory Bifurcation:** At `20t`, 10 of 12 probed signals matched `5t` within `<= 1.14e-03` (`clk_root = 1.59e-02`), but `v(analog_pad_5)` bifurcated into a different UIC startup branch at `t ≈ 2–7 ns` (`+1.706 V` vs `+1.165 V`, `rel_rms = 0.390`), triggering **`+1,889` extra Newton iterations** (`2502 → 4391`) and **`+128` extra accepted timesteps** (`277 → 404`). Crucially, **per-iteration kernel performance was strictly faster than `a9272c4bc`** — **`fact` sped up `1.34×`** (`411.3 → 307.9 ms/iter`) and **`load` sped up `1.09×`** (`50.6 → 46.6 ms/iter`) — confirming the wall-time jump is a numerical UIC trajectory bifurcation rather than a kernel regression. To uphold strict waveform-parity standards on the published leaderboard, only the parity-verified `5t` (`1686.58s`) and `10t` (`1318.98s`) points are published for SLS #3.
