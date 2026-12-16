@@ -122,6 +122,9 @@ klu_dense_tail_free (KLUDenseTailHandle *h)
 }
 
 /* Include compiled-in dense-tail backends gated strictly by Layer 1 x Layer 3 */
+#if NGSPICE_OPT_KLU_GPU_OFFLOAD && ACCEL_HAS_CUDA
+#include "klu_cuda_dense_tail.h"
+#endif
 #if NGSPICE_OPT_KLU_DENSE_TAIL && ACCEL_HAS_SME2
 #include "klu_apple_sme2.h"
 #endif
@@ -129,7 +132,9 @@ klu_dense_tail_free (KLUDenseTailHandle *h)
 static inline const KLUDenseTailOps *
 klu_dense_tail_select_ops (void)
 {
-#if defined(KLU_HAVE_APPLE_SME2)
+#if defined(KLU_HAVE_CUDA_DENSE_TAIL)
+    return &g_klu_cuda_ops ;
+#elif defined(KLU_HAVE_APPLE_SME2)
     return &g_klu_apple_sme2_ops ;
 #else
     return NULL ;

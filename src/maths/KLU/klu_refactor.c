@@ -28,7 +28,6 @@
 #define KLU_REF_HEAL_AFFINITY() ngspice_heal_thread_affinity ()
 #include "klu_sptrsv.h"
 #include "klu_jit_x64.h"
-#include "klu_dense_tail_host.h"
 
 #if !defined(COMPLEX) && NGSPICE_OPT_GENERAL
 static inline void klu_scatter_sub (double * restrict Xr, const Int * restrict Lir,
@@ -418,6 +417,7 @@ static inline void klu_scatter_delta_sorted
 /* ========================================================================== */
 /* === Three-Tier Bit-Exact Multi-Core + Incremental KLU_refactor Engine ==== */
 /* ========================================================================== */
+#include "klu_dense_tail_host.h"
 /* Tier 0: Parallel row scaling / bitwise dirty scan, Offx+CSR, & singletons  */
 /* Tier 1: LPT-scheduled independent BTF blocks & coalescence-tree subtrees   */
 /* Tier 2: Dynamic pipelined wavefront + Theorem-4 r_cut separator skip       */

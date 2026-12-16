@@ -195,6 +195,9 @@ ngspice_LDADD += \
 
 if KLU_WANTED
 ngspice_LDADD += maths/KLU/libKLU.la
+if OPT_CUDA
+ngspice_LDADD += maths/KLU/libklucuda.a $(CUDA_LIBS)
+endif
 endif
 
 ngspice_LDADD += \
@@ -289,6 +292,9 @@ ngmultidec_LDADD =  \
 
 if KLU_WANTED
 ngmultidec_LDADD += maths/KLU/libKLU.la
+if OPT_CUDA
+ngmultidec_LDADD += maths/KLU/libklucuda.a $(CUDA_LIBS)
+endif
 endif
 
 
@@ -449,6 +455,9 @@ endif
 
 if KLU_WANTED
 libspice_la_LIBADD += maths/KLU/libKLU.la
+if OPT_CUDA
+libspice_la_LIBADD += maths/KLU/libklucuda.a $(CUDA_LIBS)
+endif
 endif
 
 libspice_la_LIBADD += \
@@ -576,6 +585,9 @@ endif
 
 if KLU_WANTED
 libngspice_la_LIBADD += maths/KLU/libKLU.la
+if OPT_CUDA
+libngspice_la_LIBADD += maths/KLU/libklucuda.a $(CUDA_LIBS)
+endif
 endif
 
 libngspice_la_LIBADD += \

@@ -401,8 +401,8 @@ ngspice_opt_apply_profile(const char *name)
     case NGSPICE_PROF_SLS_GPU:
         ng_apply_sls_mc_defaults();
 #if NGSPICE_OPT_KLU_GPU_OFFLOAD && ACCEL_HAS_CUDA
-        ng_setenv_default("NGSPICE_CUDA_MODE", "fp32");
-        ng_setenv_default("NGSPICE_CUDA_TAIL_DENS", "40");
+        ng_setenv_default("NGSPICE_CUDA_MODE", "tf32");
+        ng_setenv_default("NGSPICE_CUDA_TAIL_DENS", "20");
 #elif NGSPICE_OPT_KLU_GPU_OFFLOAD && ACCEL_HAS_METAL4
         /* Metal 4 Ozaki-II FP64 + SME2 active by default unless disabled via env */
 #elif NGSPICE_OPT_KLU_DENSE_TAIL && ACCEL_HAS_SME2

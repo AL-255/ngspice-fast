@@ -1,6 +1,6 @@
 ## Process this file with automake to produce Makefile.in
 
-EXTRA_DIST = SuiteSparse.org
+EXTRA_DIST = SuiteSparse.org klu_cuda_dense_tail.cu
 
 noinst_LTLIBRARIES = libKLU_real.la libKLU_complex.la libKLU.la
 
@@ -15,6 +15,7 @@ noinst_HEADERS = \
     klu_dd_methods.h \
     klu_dense_tail_host.h \
     klu_apple_sme2.h \
+    klu_cuda_dense_tail.h \
     klu_jit_x64.h \
     klu_jit_arm64_emit.h
 
@@ -89,6 +90,17 @@ libKLU_la_SOURCES =		\
 libKLU_la_LIBADD =		\
 	libKLU_real.la		\
 	libKLU_complex.la
+
+if OPT_CUDA
+noinst_LIBRARIES = libklucuda.a
+libklucuda_a_SOURCES =
+libklucuda.a: klu_cuda_dense_tail.o
+	$(AR) rcs $@ klu_cuda_dense_tail.o
+	$(RANLIB) $@
+klu_cuda_dense_tail.o: $(srcdir)/klu_cuda_dense_tail.cu $(srcdir)/klu_cuda_dense_tail.h
+	$(NVCC) $(CUDA_NVCCFLAGS) -Xcompiler -fPIC -I$(top_srcdir)/src/include -I$(srcdir) -c $< -o $@
+CLEANFILES = klu_cuda_dense_tail.o libklucuda.a
+endif
 
 
 libKLU_la_CPPFLAGS = @AM_CPPFLAGS@ -I$(top_srcdir)/src/include
