@@ -79,6 +79,7 @@ noinst_HEADERS = \
 	jobdefs.h	\
 	klu.h		\
 	klu-binding.h   \
+	latency_engine.h \
 	logicexp.h  \
 	lsort.h		\
 	macros.h	\

@@ -2064,6 +2064,20 @@ if test "x$ng_is_win32" != xyes ; then
 fi
 AC_DEFINE_UNQUOTED([CONFIG_OPT_NGLIB_CACHE], [$ng_opt_nglib_cache], [Layer 3: Explicit PDK precompiler (.uselib cache)])
 
+# 25. FastSPICE event-driven multirate latency engine (requires KLU)
+AC_ARG_ENABLE([opt-latency],
+    [AS_HELP_STRING([--disable-opt-latency],
+        [Disable FastSPICE event-driven multirate latency engine (default: tracks opt-general when KLU enabled)])],
+    [],
+    [enable_opt_latency=auto])
+ng_opt_latency=0
+if test "x$ng_have_klu" = xyes ; then
+    ng_opt_latency=$ng_opt_general
+    if test "x$enable_opt_latency" = xyes ; then ng_opt_latency=1
+    elif test "x$enable_opt_latency" = xno ; then ng_opt_latency=0 ; fi
+fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_LATENCY], [$ng_opt_latency], [Layer 3: FastSPICE event-driven multirate latency engine])
+
 # Output Files
 # ------------
 

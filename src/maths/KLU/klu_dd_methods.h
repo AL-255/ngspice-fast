@@ -687,6 +687,13 @@ struct KLUDDRasContext_s {
     /* Telemetry */
     double t_part_s, t_fac_loc_s, t_fac_c_s, t_slv_s;
     long long n_factors, n_refactors, n_solves, n_gmres_iters, n_fallbacks;
+
+    /* Latency-aware subdomain solve skipping in RAS preconditioner */
+    int lat_skip_enabled;
+    double lat_rhs_tol;
+    long long n_dom_solve_skipped;
+    long long n_dom_solve_total;
+    long long n_lat_fallbacks;
 };
 
 static void
@@ -698,13 +705,14 @@ dd_ras_free(KLUDDRasContext *rc)
         fprintf(stderr,
                 "[KLU_DD] SUMMARY n=%d D=%d m=%d (%.2f%%) mode=ras-2L part=%.3fs | fac=%lld refac=%lld "
                 "(loc=%.3fs schur=0.000s sep=%.3fs dom_skip=0/0) | slv=%lld "
-                "(loc=%.3fs sep=0.000s gmres_avg=%.1f fb=%lld comm=%.1f KB/slv)\n",
+                "(loc=%.3fs sep=0.000s gmres_avg=%.1f fb=%lld dom_slv_skip=%lld/%lld lat_fb=%lld comm=%.1f KB/slv)\n",
                 rc->n, rc->D, rc->n0, 100.0 * (double)rc->n0 / (double)(rc->n > 0 ? rc->n : 1),
                 rc->t_part_s, rc->n_factors, rc->n_refactors,
                 rc->t_fac_loc_s, rc->t_fac_c_s,
                 rc->n_solves, rc->t_slv_s,
                 rc->n_solves > 0 ? (double)rc->n_gmres_iters / (double)rc->n_solves : 0.0,
-                rc->n_fallbacks, comm_kb);
+                rc->n_fallbacks,
+                rc->n_dom_solve_skipped, rc->n_dom_solve_total, rc->n_lat_fallbacks, comm_kb);
     }
     if (rc->subs) {
         for (int d = 0; d < rc->D; d++) {
@@ -747,26 +755,52 @@ dd_ras_spmv(const KLUDDRasContext *rc, const double * restrict gAx,
  *   z  = z1 + P_0 A_0^{-1} P_0^T (r - A z1)          (global hub+branch+Nicolaides coarse) */
 static void
 dd_ras_apply_precond(KLUDDRasContext *rc, const double * restrict gAx,
-                     const double * restrict r, double * restrict z)
+                     const double * restrict r, double * restrict z,
+                     int allow_lat_skip)
 {
     const int D = rc->D;
     const int n = rc->n;
     const int n0 = rc->n0;
+    const int do_skip = (allow_lat_skip && rc->lat_skip_enabled) ? 1 : 0;
+    double r_thresh = 0.0;
+    if (do_skip) {
+        double r_inf = 0.0;
+        for (int i = 0; i < n; i++) {
+            double a = fabs(r[i]);
+            if (a > r_inf) r_inf = a;
+        }
+        r_thresh = rc->lat_rhs_tol * r_inf;
+    }
 
+    long long loc_tot = 0, loc_skip = 0;
     /* 1. Parallel local overlapping KLU solves -> write ONLY owned entries (RAS!) */
-    #pragma omp parallel for schedule(static) num_threads(D)
+    #pragma omp parallel for schedule(static) num_threads(D) reduction(+:loc_tot, loc_skip)
     for (int d = 0; d < D; d++) {
         KLUDDRasSub *s = &rc->subs[d];
         if (s->n_ext == 0) continue;
+        loc_tot++;
+        double loc_max = 0.0;
+        for (int k = 0; k < s->n_ext; k++) {
+            double v = r[s->ext_nodes[k]];
+            s->r_loc[k] = v;
+            double a = fabs(v);
+            if (a > loc_max) loc_max = a;
+        }
+        if (do_skip && loc_max <= r_thresh) {
+            for (int k = 0; k < s->n_own; k++)
+                z[s->own_orig[k]] = 0.0;
+            loc_skip++;
+            continue;
+        }
         int prev_st = g_klu_dd_sub_threads;
         g_klu_dd_sub_threads = 1;
-        for (int k = 0; k < s->n_ext; k++)
-            s->r_loc[k] = r[s->ext_nodes[k]];
         klu_solve(s->Sym, s->Num, s->n_ext, 1, s->r_loc, &s->common);
         for (int k = 0; k < s->n_own; k++)
             z[s->own_orig[k]] = s->r_loc[s->own_loc[k]];
         g_klu_dd_sub_threads = prev_st;
     }
+    rc->n_dom_solve_total   += loc_tot;
+    rc->n_dom_solve_skipped += loc_skip;
 
     /* 2. Multiplicative Coarse Correction: r1 = r - A z1, c = A_0^{-1} P_0^T r1, z += P_0 c */
     dd_ras_spmv(rc, gAx, z, rc->gm_r1);
@@ -857,7 +891,7 @@ dd_ras_factor(KLUDDRasContext *rc, int is_refactor)
 }
 
 static int
-dd_ras_solve(KLUDDRasContext *rc, double * restrict rhs)
+dd_ras_solve_impl(KLUDDRasContext *rc, double * restrict rhs, int allow_lat_skip)
 {
     const int n = rc->n;
     const int n_pad = rc->n_pad;
@@ -876,8 +910,9 @@ dd_ras_solve(KLUDDRasContext *rc, double * restrict rhs)
     double bnorm = 0.0, tol = 0.0;
     int max_restarts = 3;
     for (int rest = 0; rest < max_restarts; rest++) {
+        int iter_skip = (allow_lat_skip && rest == 0) ? 1 : 0;
         if (rest == 0) {
-            dd_ras_apply_precond(rc, gAx, rhs, V);
+            dd_ras_apply_precond(rc, gAx, rhs, V, iter_skip);
             bnorm = sqrt(dd_vec_dot(n, V, V));
             if (bnorm == 0.0 || !isfinite(bnorm)) {
                 rc->t_slv_s += (dd_now_sec() - t0);
@@ -889,7 +924,7 @@ dd_ras_solve(KLUDDRasContext *rc, double * restrict rhs)
             dd_ras_spmv(rc, gAx, x, tmp);
             #pragma omp parallel for schedule(static) if(n >= 8192)
             for (int i = 0; i < n; i++) tmp[i] = rhs[i] - tmp[i];
-            dd_ras_apply_precond(rc, gAx, tmp, V);
+            dd_ras_apply_precond(rc, gAx, tmp, V, 0);
         }
         double beta = sqrt(dd_vec_dot(n, V, V));
         if (!isfinite(beta)) { rc->n_fallbacks++; return 0; }
@@ -909,7 +944,7 @@ dd_ras_solve(KLUDDRasContext *rc, double * restrict rhs)
         for (int j = 0; j < M; j++) {
             const double *vj = V + (size_t)j * (size_t)n_pad;
             dd_ras_spmv(rc, gAx, vj, tmp);
-            dd_ras_apply_precond(rc, gAx, tmp, w);
+            dd_ras_apply_precond(rc, gAx, tmp, w, iter_skip);
             rc->n_gmres_iters++;
 
             for (int i = 0; i <= j; i++) {
@@ -960,10 +995,10 @@ dd_ras_solve(KLUDDRasContext *rc, double * restrict rhs)
         }
     }
 
-    /* Strict Voltage-norm convergence verification + exact KLU fallback */
+    /* Strict Voltage-norm convergence verification (ALWAYS exact precond) + exact KLU fallback */
     dd_ras_spmv(rc, gAx, x, tmp);
     for (int i = 0; i < n; i++) tmp[i] = rhs[i] - tmp[i];
-    dd_ras_apply_precond(rc, gAx, tmp, w);
+    dd_ras_apply_precond(rc, gAx, tmp, w, 0);
     double r2 = 0.0;
     int ok_fin = 1;
     for (int i = 0; i < n; i++) {
@@ -978,6 +1013,19 @@ dd_ras_solve(KLUDDRasContext *rc, double * restrict rhs)
     }
     rc->n_fallbacks++;
     return 0;
+}
+
+static int
+dd_ras_solve(KLUDDRasContext *rc, double * restrict rhs)
+{
+    if (rc->lat_skip_enabled) {
+        if (dd_ras_solve_impl(rc, rhs, 1))
+            return 1;
+        /* rhs is untouched on failure; retry exact RAS preconditioner before KLU fallback */
+        rc->n_lat_fallbacks++;
+        return dd_ras_solve_impl(rc, rhs, 0);
+    }
+    return dd_ras_solve_impl(rc, rhs, 0);
 }
 
 static KLUDDRasContext *

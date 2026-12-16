@@ -434,6 +434,8 @@ struct CKTcircuit {
     int CKTltiMetaN;
     unsigned char *CKTltiIsVolt;
     void *CKTltiStepVsrc;
+    void *CKTlatEngine;         /* FastSPICE event-driven multirate latency engine (LatEngine*) */
+    int CKTlatActive;           /* 1 while latency engine is stepping a macro-window */
     uint64_t CKTuniqueId;
 #endif
 };

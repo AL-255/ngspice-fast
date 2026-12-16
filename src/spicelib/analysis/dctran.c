@@ -44,6 +44,9 @@ Modified: 2023 XSPICE breakpoint fix for shared ngspice by Vyacheslav Shevchuk
 #include "dio/diodefs.h"
 #include "vcvs/vcvsdefs.h"
 #endif
+#if NGSPICE_OPT_LATENCY
+#include "ngspice/latency_engine.h"
+#endif
 #ifdef USE_OMP
 #include <omp.h>
 #endif
@@ -2765,7 +2768,18 @@ mr_cf_init(MrCfState *cf, CKTcircuit *ckt)
         int v = atoi(min_n_s);
         if (v >= 64) min_n = v;
     }
-    int max_n = 100000;
+    int cf_mt_en = 0;
+    const char *cf_mt_s = getenv("NGSPICE_MR_COMPFAST_MT");
+    if (cf_mt_s && cf_mt_s[0] != '\0') {
+        cf_mt_en = (cf_mt_s[0] != '0');
+    }
+#if NGSPICE_OPT_LATENCY
+    else if (lat_is_enabled()) {
+        cf_mt_en = 1;
+    }
+#endif
+
+    int max_n = cf_mt_en ? 2000000 : 100000;
     const char *max_n_s = getenv("NGSPICE_MR_CF_MAX_N");
     if (max_n_s && max_n_s[0] != '\0') {
         int v = atoi(max_n_s);
@@ -2786,10 +2800,17 @@ mr_cf_init(MrCfState *cf, CKTcircuit *ckt)
         ckt->CKTmatrix->SMPkluMatrix->KLUmatrixIsComplex != KLUmatrixReal ||
         ckt->CKTmatrix->SMPkluMatrix->KLUmatrixN < min_n ||
         ckt->CKTmatrix->SMPkluMatrix->KLUmatrixN > max_n ||
-        nthreads != 1 || ckt->CKTsenInfo != NULL)
+        (!cf_mt_en && nthreads != 1) || ckt->CKTsenInfo != NULL)
     {
         return;
     }
+#if NGSPICE_OPT_LATENCY
+    if (cf_mt_en) {
+        int par_nz = ta_get_env_int("NGSPICE_MR_CF_PAR_NZ", 32768);
+        if (par_nz < 1024) par_nz = 1024;
+        SMPkluSubSetMtConfig(ckt->CKTmatrix, 1, par_nz);
+    }
+#endif
 #ifdef XSPICE
     if (ckt->evt && ckt->evt->counts.num_insts > 0)
         return;
@@ -3208,6 +3229,22 @@ DCtran(CKTcircuit *ckt,
     } while (0)
 #else
 #define UIC_INIT_CLEANUP() do { } while (0)
+#endif
+#if NGSPICE_OPT_LATENCY
+    LatEngine *lat_eng = NULL;
+#define LAT_CLEANUP() \
+    do { \
+        if (lat_eng) { \
+            if (lat_eng->cfg.stats) \
+                lat_engine_print_stats(lat_eng, stderr); \
+            ckt->CKTlatEngine = NULL; \
+            ckt->CKTlatActive = 0; \
+            lat_engine_destroy(lat_eng); \
+            lat_eng = NULL; \
+        } \
+    } while (0)
+#else
+#define LAT_CLEANUP() do { } while (0)
 #endif
     double startdTime;
     double startsTime;
@@ -3705,6 +3742,26 @@ DCtran(CKTcircuit *ckt,
             }
         }
 #endif
+#if NGSPICE_OPT_LATENCY
+        if (!probe_only_tran && !ckpt_pending_load && !(ckpt_out_env && *ckpt_out_env) &&
+            lat_is_enabled())
+        {
+            lat_eng = lat_engine_create(ckt);
+            if (lat_eng) {
+                ckt->CKTlatEngine = (void *)lat_eng;
+                ckt->CKTlatActive = lat_eng->active;
+                if (lat_eng->active)
+                    lat_engine_sync_dcop(lat_eng, ckt);
+            }
+        } else if (ckt->CKTmatrix && ckt->CKTmatrix->CKTkluMODE) {
+            const char *dd_s = getenv("NGSPICE_DD_LAT_SOLVE");
+            if (dd_s && dd_s[0] != '\0' && dd_s[0] != '0') {
+                double rhs_tol = ta_get_env_double("NGSPICE_DD_LAT_RHS_TOL", 1.0e-12);
+                double sep_tol = ta_get_env_double("NGSPICE_DD_LAT_SEP_TOL", 1.0e-9);
+                SMPkluDdSetLatencyConfig(ckt->CKTmatrix, 1, rhs_tol, sep_tol);
+            }
+        }
+#endif
 #endif
 
     /* End of (restart || ckt->CKTtime == 0) */
@@ -3766,6 +3823,26 @@ DCtran(CKTcircuit *ckt,
             fprintf(stderr, "Couldn't relink rawfile\n");
             return error;
         }
+#if NGSPICE_OPT_LATENCY
+        if (!probe_only_tran && !ckpt_pending_load && !(ckpt_out_env && *ckpt_out_env) &&
+            lat_is_enabled())
+        {
+            lat_eng = lat_engine_create(ckt);
+            if (lat_eng) {
+                ckt->CKTlatEngine = (void *)lat_eng;
+                ckt->CKTlatActive = lat_eng->active;
+                if (lat_eng->active)
+                    lat_engine_sync_dcop(lat_eng, ckt);
+            }
+        } else if (ckt->CKTmatrix && ckt->CKTmatrix->CKTkluMODE) {
+            const char *dd_s = getenv("NGSPICE_DD_LAT_SOLVE");
+            if (dd_s && dd_s[0] != '\0' && dd_s[0] != '0') {
+                double rhs_tol = ta_get_env_double("NGSPICE_DD_LAT_RHS_TOL", 1.0e-12);
+                double sep_tol = ta_get_env_double("NGSPICE_DD_LAT_SEP_TOL", 1.0e-9);
+                SMPkluDdSetLatencyConfig(ckt->CKTmatrix, 1, rhs_tol, sep_tol);
+            }
+        }
+#endif
         goto resume; /* line 515 */
     }
 
@@ -3820,6 +3897,7 @@ DCtran(CKTcircuit *ckt,
     ckt->CKTbreak = 0;
     /* XXX Error will cause single process to bail. */
     if(error)  {
+        LAT_CLEANUP();
         UIC_INIT_CLEANUP();
         UPDATE_STATS(DOING_TRAN);
         return(error);
@@ -4004,6 +4082,7 @@ DCtran(CKTcircuit *ckt,
             fflush(stdout);
         }
 #endif
+        LAT_CLEANUP();
         UIC_INIT_CLEANUP();
         ckt->CKTag[0] = ckt->CKTag[1] = 0.;
         return(OK);
@@ -4013,6 +4092,7 @@ DCtran(CKTcircuit *ckt,
 #if defined(KLU) && NGSPICE_OPT_GENERAL
         mr_cf_cleanup(&cf, ckt);
 #endif
+        LAT_CLEANUP();
         UIC_INIT_CLEANUP();
         UPDATE_STATS(DOING_TRAN);
         return(E_PAUSE);
@@ -4394,6 +4474,48 @@ resume:
 #endif
 
 #endif  /* no XSPICE */
+#if NGSPICE_OPT_LATENCY
+    if (lat_eng && lat_eng->active && !firsttime && ckt->CKTstat->STATaccepted >= 2 &&
+        !ckt->CKTmrSubActive && ckt->CKTdelta > ckt->CKTdelmin)
+    {
+        int saved_break_lat = ckt->CKTbreak;
+        double t0_lat = ckt->CKTtime;
+        double win_dt = ckt->CKTdelta;
+        if (lat_eng->cfg.max_win_dt > 0.0 && win_dt < lat_eng->cfg.max_win_dt) {
+            double cap_w = MIN(lat_eng->cfg.max_win_dt, ckt->CKTmaxStep);
+            if (cap_w > win_dt)
+                win_dt = cap_w;
+        }
+        double t_win_end = t0_lat + win_dt;
+        int hit_brk_lat = 0;
+        if (ckt->CKTbreaks && ckt->CKTbreaks[0] > t0_lat + ckt->CKTminBreak &&
+            t_win_end >= ckt->CKTbreaks[0])
+        {
+            t_win_end = ckt->CKTbreaks[0];
+            hit_brk_lat = 1;
+        }
+        if (t_win_end > ckt->CKTfinalTime)
+            t_win_end = ckt->CKTfinalTime;
+
+        if (hit_brk_lat)
+            ckt->CKTbreak = 1;
+
+        double t_reached = t0_lat;
+        double dt_next_lat = ckt->CKTdelta;
+        LatEngineStepStatus lat_rc = lat_engine_step(lat_eng, ckt, t_win_end,
+                                                     &t_reached, &dt_next_lat);
+        if (lat_rc == LAT_ENG_ADVANCED && t_reached > t0_lat) {
+            olddelta = t_reached - t0_lat;
+            ckt->CKTtime = t_reached;
+            ckt->CKTdelta = (dt_next_lat > ckt->CKTdelmin) ? dt_next_lat : ckt->CKTdelta;
+            ckt->CKTstat->STATtimePts++;
+            ckt->CKTmode = (ckt->CKTmode & MODEUIC) | MODETRAN | MODEINITPRED;
+            goto nextTime;
+        }
+        /* Restore CKTbreak on fallback so DCtran breakpoint & order timing stay exact */
+        ckt->CKTbreak = saved_break_lat;
+    }
+#endif
 #if defined(KLU) && NGSPICE_OPT_GENERAL
     if (cf.enabled) {
         int n_rhs = cf.n_rhs;
@@ -4704,6 +4826,7 @@ resume:
         }
         /* txl, cpl addition */
         if (converged == 1111) {
+                LAT_CLEANUP();
                 UIC_INIT_CLEANUP();
                 return(converged);
         }
@@ -4993,6 +5116,7 @@ resume:
                and reduce the time step, if necessary.*/
             error = CKTtrunc(ckt,&newdelta);
             if(error) {
+                LAT_CLEANUP();
                 UPDATE_STATS(DOING_TRAN);
                 return(error);
             }
@@ -5055,6 +5179,7 @@ resume:
 #endif
                         error = CKTtrunc(ckt, &newdelta);
                         if (error) {
+                            LAT_CLEANUP();
                             UPDATE_STATS(DOING_TRAN);
                             return(error);
                         }
@@ -5081,6 +5206,7 @@ resume:
                         ckt->CKTorder = 3;
                         error = CKTtrunc(ckt, &h3);
                         if (error) {
+                            LAT_CLEANUP();
                             UPDATE_STATS(DOING_TRAN);
                             return(error);
                         }
@@ -5099,6 +5225,7 @@ resume:
                         ckt->CKTorder = 2;
                         error = CKTtrunc(ckt, &h2);
                         if (error) {
+                            LAT_CLEANUP();
                             UPDATE_STATS(DOING_TRAN);
                             return(error);
                         }
@@ -5551,6 +5678,7 @@ resume:
 #if defined(KLU) && NGSPICE_OPT_GENERAL
                 mr_cf_cleanup(&cf, ckt);
 #endif
+                LAT_CLEANUP();
                 UIC_INIT_CLEANUP();
                 errMsg = CKTtrouble(ckt, "Timestep too small");
                 if (job->TRANplot)
@@ -5620,6 +5748,7 @@ chkStep:
 
     }
     /* NOTREACHED */
+#undef LAT_CLEANUP
 #undef UIC_INIT_CLEANUP
 }
 

@@ -136,6 +136,18 @@ ng_reconcile_legacy_env(void)
         ng_setenv_ex("NGSPICE_NO_MR_COMPFAST", "1", 1);
         ng_setenv_ex("NGSPICE_MR_COMPFAST", "0", 1);
     }
+    if (ng_env_is_true("NGSPICE_NO_LATENCY") || ng_env_is_false("NGSPICE_LATENCY")) {
+        ng_setenv_ex("NGSPICE_NO_LATENCY", "1", 1);
+        ng_setenv_ex("NGSPICE_LATENCY", "0", 1);
+    }
+    if (ng_env_is_true("NGSPICE_NO_MR_COMPFAST_MT") || ng_env_is_false("NGSPICE_MR_COMPFAST_MT")) {
+        ng_setenv_ex("NGSPICE_NO_MR_COMPFAST_MT", "1", 1);
+        ng_setenv_ex("NGSPICE_MR_COMPFAST_MT", "0", 1);
+    }
+    if (ng_env_is_true("NGSPICE_NO_DD_LAT_SOLVE") || ng_env_is_false("NGSPICE_DD_LAT_SOLVE")) {
+        ng_setenv_ex("NGSPICE_NO_DD_LAT_SOLVE", "1", 1);
+        ng_setenv_ex("NGSPICE_DD_LAT_SOLVE", "0", 1);
+    }
 
     /* 7. CUDA mode: NGSPICE_CUDA_FP64_NATIVE=1 <-> NGSPICE_CUDA_MODE=fp64 */
     if (ng_env_is_true("NGSPICE_CUDA_FP64_NATIVE")) {
@@ -180,6 +192,14 @@ ng_refresh_cfg_snapshot(ngspice_opt_profile_id_t prof_id)
     c->mr_pack       = NGSPICE_OPT_BSIM4_MRLATENT && !ng_env_is_true("NGSPICE_NO_MR_PACK");
     c->mr_defcap     = NGSPICE_OPT_FAST_DEVICES && !ng_env_is_true("NGSPICE_NO_MR_DEFCAP");
     c->mr_compfast   = NGSPICE_OPT_EXP_FAST && c->exp_fast && !ng_env_is_true("NGSPICE_NO_MR_COMPFAST");
+    c->latency       = NGSPICE_OPT_LATENCY && ng_env_is_true("NGSPICE_LATENCY") &&
+                       !ng_env_is_true("NGSPICE_NO_LATENCY");
+    c->mr_compfast_mt = NGSPICE_OPT_LATENCY && !ng_env_is_true("NGSPICE_NO_MR_COMPFAST") &&
+                        !ng_env_is_true("NGSPICE_NO_MR_COMPFAST_MT") &&
+                        (ng_env_is_true("NGSPICE_MR_COMPFAST_MT") || c->latency);
+    c->dd_lat_solve  = NGSPICE_OPT_KLU_DD && !ng_env_is_true("NGSPICE_NO_DD") &&
+                       !ng_env_is_true("NGSPICE_NO_DD_LAT_SOLVE") &&
+                       (ng_env_is_true("NGSPICE_DD_LAT_SOLVE") || c->latency);
 
     c->sparse_flat   = NGSPICE_OPT_SPARSE_FLAT && !ng_env_is_true("NGSPICE_NO_SPARSE_FLAT");
     c->klu_par       = NGSPICE_OPT_KLU_PAR && !ng_env_is_true("NGSPICE_NO_PAR_KLU");
@@ -243,6 +263,7 @@ ngspice_opt_profile_name(ngspice_opt_profile_id_t id)
     case NGSPICE_PROF_SLS_MC:       return "sls-mc";
     case NGSPICE_PROF_SLS_MANYCORE: return "sls-manycore";
     case NGSPICE_PROF_SLS_GPU:      return "sls-gpu";
+    case NGSPICE_PROF_LATENCY:      return "latency";
     case NGSPICE_PROF_DEFAULT:
     default:                        return "default";
     }
@@ -272,6 +293,9 @@ ng_parse_profile_name(const char *name)
         return NGSPICE_PROF_SLS_MANYCORE;
     if (strcasecmp(name, "sls-gpu") == 0 || strcasecmp(name, "sls_gpu") == 0)
         return NGSPICE_PROF_SLS_GPU;
+    if (strcasecmp(name, "latency") == 0 || strcasecmp(name, "fastspice") == 0 ||
+        strcasecmp(name, "fast-spice") == 0 || strcasecmp(name, "fast_spice") == 0)
+        return NGSPICE_PROF_LATENCY;
     if (strcasecmp(name, "default") == 0 || strcasecmp(name, "auto") == 0)
         return NGSPICE_PROF_DEFAULT;
     return (ngspice_opt_profile_id_t)-1;
@@ -329,6 +353,12 @@ ngspice_opt_apply_profile(const char *name)
         ng_setenv_default("NGSPICE_NO_PARAREAL", "1");
         ng_setenv_default("NGSPICE_NO_MR_LATENT", "1");
         ng_setenv_default("NGSPICE_NO_MR_COMPFAST", "1");
+        ng_setenv_default("NGSPICE_LATENCY", "0");
+        ng_setenv_default("NGSPICE_NO_LATENCY", "1");
+        ng_setenv_default("NGSPICE_MR_COMPFAST_MT", "0");
+        ng_setenv_default("NGSPICE_NO_MR_COMPFAST_MT", "1");
+        ng_setenv_default("NGSPICE_DD_LAT_SOLVE", "0");
+        ng_setenv_default("NGSPICE_NO_DD_LAT_SOLVE", "1");
         ng_setenv_default("NGSPICE_NO_BSIM4_FP32", "1");
         ng_setenv_default("NGSPICE_NO_FP32_BSIM4", "1");
         ng_setenv_default("NGSPICE_NO_BSIM4_LUT", "1");
@@ -413,6 +443,23 @@ ngspice_opt_apply_profile(const char *name)
                 "[ngspice-opt] profile 'sls-gpu' requested but no GPU accelerator (CUDA/Metal4) compiled in; degrading to sls-mc\n");
 #endif
         break;
+
+    case NGSPICE_PROF_LATENCY:
+#if !NGSPICE_OPT_LATENCY
+        fprintf(stderr,
+                "[ngspice-opt] profile 'latency' requested but NGSPICE_OPT_LATENCY=0; degrading to std-1t\n");
+        id = NGSPICE_PROF_STD_1T;
+        ng_apply_std_1t_defaults();
+#else
+        ng_setenv_default("NGSPICE_LATENCY", "1");
+        ng_setenv_default("NGSPICE_MR_LATENT", "1");
+        ng_setenv_default("NGSPICE_MR_TRUNC", "1");
+        ng_setenv_default("NGSPICE_MR_COMPFAST", "1");
+        ng_setenv_default("NGSPICE_MR_COMPFAST_MT", "1");
+        ng_setenv_default("NGSPICE_DD_LAT_SOLVE", "1");
+        ng_setenv_default("NGSPICE_NO_PARAREAL", "1");
+#endif
+        break;
     }
 
     ng_refresh_cfg_snapshot(id);
@@ -458,7 +505,8 @@ ngspice_opt_print_profiles(FILE *fp)
             "  mt-hybrid                       Hybrid 4-20c workstations (big.LITTLE guided + 1-LLC SpTRSV clamp + QoS)\n"
             "  sls-mc                          Super-large-scale 1M+ eqns on 8-32c (Wave 3B KLU + Step0 + zero-TLS)\n"
             "  sls-manycore (alias: sls-dd)    Super-large-scale 32-256c (Hub-CCC V9 DD GMRES + >64c KLU cap lift)\n"
-            "  sls-gpu                         Super-large-scale dense-tail GPU offload (CUDA / Apple Metal 4 + SME2)\n");
+            "  sls-gpu                         Super-large-scale dense-tail GPU offload (CUDA / Apple Metal 4 + SME2)\n"
+            "  latency      (alias: fastspice) FastSPICE event-driven multirate latency engine + MT COMPFAST + DD latent solve skip\n");
 }
 
 static const char *
@@ -513,12 +561,13 @@ ngspice_opt_print_build_info(FILE *fp)
 
     fprintf(fp,
             "  Opts: general=%d simd=%d exp_fast=%d klu_par=%d klu_jit=%d klu_dd=%d "
-            "dense_tail=%d gpu=%d pvt_vm=%d par_foreach=%d parareal=%d mna=%d msd=%d topo=%d\n",
+            "dense_tail=%d gpu=%d pvt_vm=%d par_foreach=%d parareal=%d mna=%d msd=%d topo=%d latency=%d\n",
             NGSPICE_OPT_GENERAL, NGSPICE_OPT_SIMD, NGSPICE_OPT_EXP_FAST,
             NGSPICE_OPT_KLU_PAR, NGSPICE_OPT_KLU_JIT, NGSPICE_OPT_KLU_DD,
             NGSPICE_OPT_KLU_DENSE_TAIL, NGSPICE_OPT_KLU_GPU_OFFLOAD,
             NGSPICE_OPT_PVT_VM, NGSPICE_OPT_PAR_FOREACH, NGSPICE_OPT_PARAREAL,
-            NGSPICE_OPT_MNA_COMPILER, NGSPICE_OPT_MSD_LIBERTY, NGSPICE_OPT_TOPOLOGY_AFFINITY);
+            NGSPICE_OPT_MNA_COMPILER, NGSPICE_OPT_MSD_LIBERTY, NGSPICE_OPT_TOPOLOGY_AFFINITY,
+            NGSPICE_OPT_LATENCY);
 
     {
         const OptPlatformTopology *topo = ngspice_get_topo();

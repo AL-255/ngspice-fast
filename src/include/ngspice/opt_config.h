@@ -23,7 +23,7 @@
  *     PLAT_APPLE_M6, PLAT_GRACE_72C
  *
  * Layer 3 -- Platform-Agnostic Feature Flags (NGSPICE_OPT_*):
- *   All 24 orthogonal feature toggles (--enable-opt-* / --disable-opt-*).
+ *   All 25 orthogonal feature toggles (--enable-opt-* / --disable-opt-*).
  *   Hardware-specialized kernels are gated by:
  *     NGSPICE_OPT_<FEATURE> && ARCH_<CAP> (or ACCEL_<CAP>)
  *   Guarantee: NGSPICE_OPT_SIMD=0 compiles 100% scalar on EVERY ARCH_* and PLAT_*.
@@ -334,7 +334,7 @@
 #define ARCH_OS_LINUX           NG_COMPILER_IS_LINUX
 
 /* =========================================================================
- * Layer 3 -- Platform-Agnostic Feature Flags (24 NGSPICE_OPT_* Toggles)
+ * Layer 3 -- Platform-Agnostic Feature Flags (25 NGSPICE_OPT_* Toggles)
  * ========================================================================= */
 
 /* 1. Master portable optimization baseline */
@@ -599,6 +599,19 @@
 #if NGSPICE_OPT_NGLIB_CACHE && NG_COMPILER_IS_WIN32
 #  undef NGSPICE_OPT_NGLIB_CACHE
 #  define NGSPICE_OPT_NGLIB_CACHE 0
+#endif
+
+/* 25. FastSPICE event-driven multirate latency engine (requires KLU) */
+#ifndef NGSPICE_OPT_LATENCY
+#  ifdef CONFIG_OPT_LATENCY
+#    define NGSPICE_OPT_LATENCY CONFIG_OPT_LATENCY
+#  else
+#    define NGSPICE_OPT_LATENCY (NGSPICE_OPT_GENERAL && NG_BUILD_HAS_KLU)
+#  endif
+#endif
+#if NGSPICE_OPT_LATENCY && !NG_BUILD_HAS_KLU
+#  undef NGSPICE_OPT_LATENCY
+#  define NGSPICE_OPT_LATENCY 0
 #endif
 
 /* =========================================================================

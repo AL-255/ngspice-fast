@@ -83,6 +83,9 @@ libckt_la_SOURCES = \
 		dkerproc.c	\
 		dloadfns.c	\
 		dsetparm.c	\
+		lat_partition.c	\
+		lat_scheduler.c	\
+		lat_subsolver.c	\
 		naskq.c		\
 		nevalsrc.c	\
 		ninteg.c	\

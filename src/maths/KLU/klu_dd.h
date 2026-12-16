@@ -130,6 +130,22 @@ typedef struct {
     double *Y_color;          /* [n_batches * r_d * 8] for colored_schur */
     int    *sd_to_S_ax;       /* [r_d * m_d] direct scatter map into sparse S_Ax (or -1) */
     KLUDDContext *child_dd;   /* optional nested Subtree LU (2-level hierarchical DD) */
+
+    /* Latency-aware subdomain solve skipping state (domain-private, 64B aligned) */
+    int     *diag_pos;        /* [n_d] index of diagonal (j,j) in Ax, or -1 */
+    double  *diag_abs;        /* [n_d] |A_{jj}| for physics-scaled RHS tolerance */
+    double  *b_p1_prev;       /* [n_d] cached Phase-1 RHS b_d from last solved full system */
+    double  *y_p1_prev;       /* [n_d] cached Phase-1 y_d = A_dd^{-1} b_d */
+    double  *g_p1_prev;       /* [r_d] cached Phase-1 g_d = C_d y_d */
+    double  *xs_p3_prev;      /* [m_d] cached adjacent separator x_S from last Phase-3 solve */
+    double  *x_p3_prev;       /* [n_d] cached Phase-3 solution x_d */
+    unsigned long long fac_gen;    /* incremented whenever local A_dd is factored/refactored */
+    unsigned long long p1_fac_gen; /* fac_gen corresponding to b_p1_prev/y_p1_prev/g_p1_prev */
+    unsigned long long p3_fac_gen; /* fac_gen corresponding to xs_p3_prev/x_p3_prev */
+    int      mat_lat_clean;   /* 1 iff Ax/Bx/Cx unchanged within strict tol since fac_gen */
+    int      p1_valid;        /* 1 iff Phase-1 cache is valid */
+    int      p3_valid;        /* 1 iff Phase-3 cache is valid */
+    int      p1_skip_mode;    /* transient per-solve: 0=solved, 1=zero-skip, 2=reuse-skip */
 } KLUDDSubdomain;
 
 struct KLUDDContext_s {
@@ -209,6 +225,15 @@ struct KLUDDContext_s {
     long long n_dom_skipped;
     long long n_dom_total;
     double sim_latency_us;    /* optional interconnect latency injection */
+
+    /* Latency-aware subdomain solve skipping config & telemetry */
+    int       lat_skip_enabled;
+    double    lat_rhs_tol;
+    double    lat_sep_tol;
+    double   *b_backup;            /* [n] RHS backup for exact fallback on stagnation */
+    long long n_dom_solve_skipped; /* skipped local subdomain solves */
+    long long n_dom_solve_total;   /* total local subdomain solve opportunities */
+    long long n_lat_fallbacks;     /* exact fallback count */
 };
 
 /* Global registry mapping KLUmatrix* -> KLUDDContext* (avoids modifying klu.h!) */
@@ -216,6 +241,12 @@ static volatile int g_dd_lock = 0;
 static KLUDDContext **g_dd_table = NULL;
 static int g_dd_len = 0;
 static int g_dd_cap = 0;
+
+/* Pending latency solve-skip config (applied before or after klu_dd_build_and_factor) */
+static int    g_dd_lat_cfg_set = 0;
+static int    g_dd_lat_cfg_en  = 0;
+static double g_dd_lat_rhs_tol = 1.0e-12;
+static double g_dd_lat_sep_tol = 1.0e-9;
 
 static inline void
 dd_spin_lock(void)
@@ -312,7 +343,7 @@ klu_dd_free_ctx(KLUDDContext *ctx)
         fprintf(stderr,
                 "[KLU_DD] SUMMARY n=%d D=%d m=%d (%.2f%%) mode=%s part=%.3fs | fac=%lld refac=%lld "
                 "(loc=%.3fs schur=%.3fs sep=%.3fs dom_skip=%lld/%lld) | slv=%lld "
-                "(loc=%.3fs sep=%.3fs gmres_avg=%.1f fb=%lld comm=%.1f KB/slv)\n",
+                "(loc=%.3fs sep=%.3fs gmres_avg=%.1f fb=%lld dom_slv_skip=%lld/%lld lat_fb=%lld comm=%.1f KB/slv)\n",
                 ctx->n, ctx->D, ctx->m, 100.0 * (double)ctx->m / (double)(ctx->n > 0 ? ctx->n : 1),
                 mode_str,
                 ctx->t_part_s, ctx->n_factors, ctx->n_refactors,
@@ -321,6 +352,7 @@ klu_dd_free_ctx(KLUDDContext *ctx)
                 ctx->n_solves, ctx->t_slv_local_s, ctx->t_slv_sep_s,
                 ctx->n_solves > 0 ? (double)ctx->n_gmres_iters / (double)ctx->n_solves : 0.0,
                 ctx->n_gmres_fallbacks,
+                ctx->n_dom_solve_skipped, ctx->n_dom_solve_total, ctx->n_lat_fallbacks,
                 (double)bytes_per_slv / 1024.0);
     }
     if (ctx->subs) {
@@ -337,6 +369,9 @@ klu_dd_free_ctx(KLUDDContext *ctx)
             free(s->W_batch); free(s->X_batch); free(s->y_loc); free(s->b_loc); free(s->g_loc);
             free(s->Y_color);
             free(s->sd_to_S_ax);
+            free(s->diag_pos); free(s->diag_abs);
+            free(s->b_p1_prev); free(s->y_p1_prev); free(s->g_p1_prev);
+            free(s->xs_p3_prev); free(s->x_p3_prev);
         }
         free(ctx->subs);
     }
@@ -347,6 +382,7 @@ klu_dd_free_ctx(KLUDDContext *ctx)
     free(ctx->S_hutch_diag); free(ctx->S_probe_z);
     free(ctx->sep_color); free(ctx->M_color_exact); free(ctx->S_color_Y);
     free(ctx->gm_V); free(ctx->gm_Z); free(ctx->gm_w); free(ctx->gm_x);
+    free(ctx->b_backup);
     free(ctx->sep_nodes);
     free(ctx->dom_of);
     free(ctx->loc_of);
@@ -1545,22 +1581,123 @@ dd_sub_solve_batch(KLUDDSubdomain *s, int w, double * restrict W_batch)
     }
 }
 
+static void
+dd_resolve_lat_config(int *en_out, double *rhs_tol_out, double *sep_tol_out)
+{
+    int en = 1;
+    double rtol = 1.0e-12;
+    double stol = 1.0e-9;
+
+    dd_spin_lock();
+    int cfg_set = g_dd_lat_cfg_set;
+    if (cfg_set) {
+        en   = g_dd_lat_cfg_en;
+        rtol = g_dd_lat_rhs_tol;
+        stol = g_dd_lat_sep_tol;
+    }
+    dd_spin_unlock();
+
+    if (!cfg_set) {
+        const char *no_e = getenv("NGSPICE_NO_DD_LAT_SOLVE");
+        if (no_e && no_e[0] && atoi(no_e) > 0) {
+            en = 0;
+        } else {
+            const char *ev = getenv("NGSPICE_DD_LAT_SOLVE");
+            if (ev && ev[0])
+                en = (atoi(ev) > 0) ? 1 : 0;
+        }
+        const char *er = getenv("NGSPICE_DD_LAT_RHS_TOL");
+        if (er && er[0]) {
+            double v = atof(er);
+            if (v > 0.0) rtol = v;
+        }
+        const char *es = getenv("NGSPICE_DD_LAT_SEP_TOL");
+        if (es && es[0]) {
+            double v = atof(es);
+            if (v > 0.0) stol = v;
+        }
+    }
+    if (en_out) *en_out = en;
+    if (rhs_tol_out) *rhs_tol_out = rtol;
+    if (sep_tol_out) *sep_tol_out = stol;
+}
+
+static inline void
+dd_sub_update_diag_abs(KLUDDSubdomain *s)
+{
+    if (!s->diag_pos || !s->diag_abs)
+        return;
+    for (int j = 0; j < s->n_d; j++) {
+        int dp = s->diag_pos[j];
+        s->diag_abs[j] = (dp >= 0) ? fabs(s->Ax[dp]) : 0.0;
+    }
+}
+
+static inline int
+dd_sub_rhs_is_zero(const KLUDDSubdomain *s, const double * restrict b, double rhs_tol)
+{
+    const double * restrict da = s->diag_abs;
+    const double zero_d_tol = rhs_tol * 1.0e-12;
+    for (int i = 0; i < s->n_d; i++) {
+        double d = da ? da[i] : 0.0;
+        double thr = (d > 0.0) ? (rhs_tol * d) : zero_d_tol;
+        if (fabs(b[i]) > thr)
+            return 0;
+    }
+    return 1;
+}
+
+static inline int
+dd_sub_rhs_matches_prev(const KLUDDSubdomain *s, const double * restrict b, double rhs_tol)
+{
+    if (!s->mat_lat_clean || !s->p1_valid || s->p1_fac_gen != s->fac_gen || !s->b_p1_prev)
+        return 0;
+    const double * restrict bp = s->b_p1_prev;
+    const double * restrict da = s->diag_abs;
+    const double zero_d_tol = rhs_tol * 1.0e-12;
+    for (int i = 0; i < s->n_d; i++) {
+        double d = da ? da[i] : 0.0;
+        double thr = (d > 0.0) ? (rhs_tol * d) : zero_d_tol;
+        if (fabs(b[i] - bp[i]) > thr)
+            return 0;
+    }
+    return 1;
+}
+
 /* Matrix-free Schur action: w = S * z = A_SS * z - sum_d C_d (A_dd^{-1} (B_d * z)) */
 static void
-dd_schur_matvec(KLUDDContext *ctx, const double * restrict z, double * restrict w)
+dd_schur_matvec(KLUDDContext *ctx, const double * restrict z, double * restrict w,
+                int allow_lat_skip)
 {
     const int D = ctx->D;
     const int m = ctx->m;
     const double * restrict gAx = ctx->ext_Ax;
+    const int do_skip = (allow_lat_skip && ctx->lat_skip_enabled) ? 1 : 0;
+    const double lat_rhs_tol = ctx->lat_rhs_tol;
+    const double lat_sep_tol = ctx->lat_sep_tol;
 
     memset(w, 0, (size_t)m * sizeof(double));
     for (int p = 0; p < ctx->nz_SS; p++)
         w[ctx->SS_r[p]] += gAx[ctx->map_SS[p]] * z[ctx->SS_c[p]];
 
-    #pragma omp parallel for schedule(static) num_threads(D)
+    long long loc_tot = 0, loc_skip = 0;
+    #pragma omp parallel for schedule(static) num_threads(D) reduction(+:loc_tot, loc_skip)
     for (int d = 0; d < D; d++) {
         KLUDDSubdomain *s = &ctx->subs[d];
         if (s->n_d == 0 || s->m_d == 0 || s->r_d == 0) continue;
+        loc_tot++;
+        double max_zc = 0.0;
+        if (do_skip) {
+            for (int ci = 0; ci < s->m_d; ci++) {
+                double az = fabs(z[s->b_sep_cols[ci]]);
+                if (az > max_zc) max_zc = az;
+            }
+            if (max_zc == 0.0) {
+                memset(s->g_loc, 0, (size_t)s->r_d * sizeof(double));
+                loc_skip++;
+                continue;
+            }
+        }
         int prev_st = g_klu_dd_sub_threads;
         g_klu_dd_sub_threads = ctx->sub_threads;
         memset(s->b_loc, 0, (size_t)s->n_d * sizeof(double));
@@ -1569,6 +1706,12 @@ dd_schur_matvec(KLUDDContext *ctx, const double * restrict z, double * restrict 
             if (zc == 0.0) continue;
             for (int p = s->Bp[ci]; p < s->Bp[ci + 1]; p++)
                 s->b_loc[s->Bi[p]] += s->Bx[p] * zc;
+        }
+        if (do_skip && max_zc <= lat_sep_tol && dd_sub_rhs_is_zero(s, s->b_loc, lat_rhs_tol)) {
+            memset(s->g_loc, 0, (size_t)s->r_d * sizeof(double));
+            loc_skip++;
+            g_klu_dd_sub_threads = prev_st;
+            continue;
         }
         dd_sub_solve1(s, s->b_loc);
         for (int ri = 0; ri < s->r_d; ri++) {
@@ -1579,6 +1722,8 @@ dd_schur_matvec(KLUDDContext *ctx, const double * restrict z, double * restrict 
         }
         g_klu_dd_sub_threads = prev_st;
     }
+    ctx->n_dom_solve_total   += loc_tot;
+    ctx->n_dom_solve_skipped += loc_skip;
 
     for (int d = 0; d < D; d++) {
         KLUDDSubdomain *s = &ctx->subs[d];
@@ -1591,7 +1736,7 @@ dd_schur_matvec(KLUDDContext *ctx, const double * restrict z, double * restrict 
  * Left preconditioning scales EVERY row (1.0 V branch eqns AND 1e-12 A KCL eqns)
  * into uniform Voltage units so Newton-Raphson DC OP converges quadratically! */
 static int
-dd_solve_schur_fgmres(KLUDDContext *ctx, double * restrict rhs)
+dd_solve_schur_fgmres(KLUDDContext *ctx, double * restrict rhs, int allow_lat_skip)
 {
     const int m = ctx->m;
     const int m_pad = ctx->m_pad;
@@ -1608,6 +1753,7 @@ dd_solve_schur_fgmres(KLUDDContext *ctx, double * restrict rhs)
     double tol = 0.0;
     int max_restarts = 4;
     for (int rest = 0; rest < max_restarts; rest++) {
+        int mv_skip = (allow_lat_skip && rest == 0) ? 1 : 0;
         if (rest == 0) {
             memcpy(V, rhs, (size_t)m * sizeof(double));
             klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, V, &ctx->S_common);
@@ -1619,7 +1765,8 @@ dd_solve_schur_fgmres(KLUDDContext *ctx, double * restrict rhs)
             if (eg && eg[0]) gtol = atof(eg);
             tol = gtol * bnorm;
         } else {
-            dd_schur_matvec(ctx, x, w);
+            /* Always exact matvec on restart residuals! */
+            dd_schur_matvec(ctx, x, w, 0);
             for (int i = 0; i < m; i++) V[i] = rhs[i] - w[i];
             klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, V, &ctx->S_common);
         }
@@ -1637,7 +1784,7 @@ dd_solve_schur_fgmres(KLUDDContext *ctx, double * restrict rhs)
         int k_done = 0;
         for (int j = 0; j < M; j++) {
             const double *vj = V + (size_t)j * (size_t)m_pad;
-            dd_schur_matvec(ctx, vj, w);
+            dd_schur_matvec(ctx, vj, w, mv_skip);
             klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, w, &ctx->S_common);
             ctx->n_gmres_iters++;
 
@@ -1692,10 +1839,10 @@ dd_solve_schur_fgmres(KLUDDContext *ctx, double * restrict rhs)
             return 1;
         }
     }
-    /* Strict Newton-safety check in preconditioned Voltage norm:
+    /* Strict Newton-safety check in preconditioned Voltage norm (ALWAYS exact matvec!):
      * accept if ||M_S^{-1}(rhs - S x)||_2 <= 1e-8 * ||M_S^{-1} rhs||_2 and finite;
-     * otherwise leave rhs UNTOUCHED and return 0 for exact KLU fallback! */
-    dd_schur_matvec(ctx, x, w);
+     * otherwise leave rhs UNTOUCHED and return 0 for exact retry / KLU fallback! */
+    dd_schur_matvec(ctx, x, w, 0);
     for (int i = 0; i < m; i++) w[i] = rhs[i] - w[i];
     klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, w, &ctx->S_common);
     double r2 = 0.0;
@@ -1750,7 +1897,8 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
         /* 1. Gather local MNA values from global Ax and check dirty flag */
         int dirty = (!is_refactor || (!s->Num && !s->child_dd) || !s->sd_valid || rel_tol <= 0.0);
         if (!dirty) {
-            double max_rel = 0.0;
+            int mat_exact = 1;
+            const double lat_mat_tol = 1.0e-10;
             for (int p = 0; p < s->nz_A; p++) {
                 double nv = gAx[s->map_A[p]];
                 double ov = s->Ax_prev[p];
@@ -1758,19 +1906,28 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                 double diff = fabs(nv - ov);
                 double sc = fabs(ov) + 1.0e-15;
                 if (diff > rel_tol * sc) { dirty = 1; }
-                (void)max_rel;
+                if (diff > lat_mat_tol * sc) { mat_exact = 0; }
             }
             for (int p = 0; p < s->nz_B; p++) {
                 double nv = gAx[s->map_B[p]];
-                if (fabs(nv - s->Bx_prev[p]) > rel_tol * (fabs(s->Bx_prev[p]) + 1.0e-15)) dirty = 1;
+                double ov = s->Bx_prev[p];
+                double diff = fabs(nv - ov);
+                double sc = fabs(ov) + 1.0e-15;
+                if (diff > rel_tol * sc) dirty = 1;
+                if (diff > lat_mat_tol * sc) mat_exact = 0;
                 s->Bx[p] = nv;
             }
             for (int p = 0; p < s->nz_C; p++) {
                 double nv = gAx[s->map_C[p]];
-                if (fabs(nv - s->Cx_prev[p]) > rel_tol * (fabs(s->Cx_prev[p]) + 1.0e-15)) dirty = 1;
+                double ov = s->Cx_prev[p];
+                double diff = fabs(nv - ov);
+                double sc = fabs(ov) + 1.0e-15;
+                if (diff > rel_tol * sc) dirty = 1;
+                if (diff > lat_mat_tol * sc) mat_exact = 0;
                 s->Cx[p] = nv;
             }
             if (!dirty) {
+                s->mat_lat_clean = mat_exact;
                 skipped_this++;
                 g_klu_dd_sub_threads = prev_st;
                 continue;
@@ -1813,10 +1970,15 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
             }
         }
 
-        /* Snapshot for next dirty-domain check */
+        /* Snapshot for next dirty-domain check & update latency solve-skip metadata */
         memcpy(s->Ax_prev, s->Ax, (size_t)s->nz_A * sizeof(double));
         if (s->nz_B > 0) memcpy(s->Bx_prev, s->Bx, (size_t)s->nz_B * sizeof(double));
         if (s->nz_C > 0) memcpy(s->Cx_prev, s->Cx, (size_t)s->nz_C * sizeof(double));
+        dd_sub_update_diag_abs(s);
+        s->fac_gen++;
+        s->mat_lat_clean = 1;
+        s->p1_valid = 0;
+        s->p3_valid = 0;
 
         /* 3. Local Schur: Exact AVX-512 (dense/sparse-schur) OR multi-batch Hutchinson diag probe */
         if (ctx->use_dense_S || ctx->use_sparse_S) {
@@ -2204,7 +2366,7 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
 /* ========================================================================== */
 
 static int
-dd_solve_ctx_fused_gmres(KLUDDContext *ctx, double * restrict x)
+dd_solve_ctx_fused_gmres(KLUDDContext *ctx, double * restrict x, int allow_lat_skip)
 {
     const int D = ctx->D;
     const int m = ctx->m;
@@ -2214,6 +2376,9 @@ dd_solve_ctx_fused_gmres(KLUDDContext *ctx, double * restrict x)
     double *V = ctx->gm_V;
     double *w = ctx->gm_w;
     double *gx = ctx->gm_x;
+    const int do_lat = (allow_lat_skip && ctx->lat_skip_enabled) ? 1 : 0;
+    const double lat_rhs_tol = ctx->lat_rhs_tol;
+    const double lat_sep_tol = ctx->lat_sep_tol;
 
     double gtol = 1.0e-12;
     {
@@ -2234,22 +2399,39 @@ dd_solve_ctx_fused_gmres(KLUDDContext *ctx, double * restrict x)
     int rest = 0;
     int j_iter = 0;
     int phase_state = 0; /* 0=init, 1=arnoldi, 2=restart_res, 3=final_check, 4=done */
+    long long slv_tot = 0, slv_skip = 0;
 
-    #pragma omp parallel num_threads(D)
+    #pragma omp parallel num_threads(D) reduction(+:slv_tot, slv_skip)
     {
         int d = omp_get_thread_num();
         int nth = omp_get_num_threads();
         int prev_st = g_klu_dd_sub_threads;
         g_klu_dd_sub_threads = 1;
 
-        /* Phase 1: Independent Local Forward Solve */
+        /* Phase 1: Independent Local Forward Solve (with latent-subdomain skip) */
         for (int dd = d; dd < D; dd += nth) {
             KLUDDSubdomain *s = &ctx->subs[dd];
             if (s->n_d == 0) continue;
+            slv_tot++;
+            s->p1_skip_mode = 0;
             for (int i = 0; i < s->n_d; i++) {
                 double v = x[s->orig_nodes[i]];
                 s->y_loc[i] = v;
                 s->b_loc[i] = v;
+            }
+            if (do_lat && dd_sub_rhs_is_zero(s, s->b_loc, lat_rhs_tol)) {
+                memset(s->y_loc, 0, (size_t)s->n_d * sizeof(double));
+                if (s->r_d > 0) memset(s->g_loc, 0, (size_t)s->r_d * sizeof(double));
+                s->p1_skip_mode = 1;
+                slv_skip++;
+                continue;
+            }
+            if (do_lat && dd_sub_rhs_matches_prev(s, s->b_loc, lat_rhs_tol)) {
+                memcpy(s->y_loc, s->y_p1_prev, (size_t)s->n_d * sizeof(double));
+                if (s->r_d > 0) memcpy(s->g_loc, s->g_p1_prev, (size_t)s->r_d * sizeof(double));
+                s->p1_skip_mode = 2;
+                slv_skip++;
+                continue;
             }
             klu_solve(s->Sym, s->Num, s->n_d, 1, s->y_loc, &s->common);
             for (int ri = 0; ri < s->r_d; ri++) {
@@ -2258,6 +2440,14 @@ dd_solve_ctx_fused_gmres(KLUDDContext *ctx, double * restrict x)
                 for (int p = p0; p < p1; p++)
                     sum += s->Cx[p] * s->y_loc[s->Ccj[p]];
                 s->g_loc[ri] = sum;
+            }
+            if (s->b_p1_prev && s->y_p1_prev) {
+                memcpy(s->b_p1_prev, s->b_loc, (size_t)s->n_d * sizeof(double));
+                memcpy(s->y_p1_prev, s->y_loc, (size_t)s->n_d * sizeof(double));
+                if (s->r_d > 0 && s->g_p1_prev)
+                    memcpy(s->g_p1_prev, s->g_loc, (size_t)s->r_d * sizeof(double));
+                s->p1_fac_gen = s->fac_gen;
+                s->p1_valid = 1;
             }
         }
         #pragma omp barrier
@@ -2299,15 +2489,37 @@ dd_solve_ctx_fused_gmres(KLUDDContext *ctx, double * restrict x)
         while (!stop_all) {
             if (need_matvec) {
                 const double *z = mv_z;
+                /* Use latent-subdomain skipping on Arnoldi cycle 0; ALWAYS exact on restarts & final gate! */
+                const int mv_skip = (do_lat && phase_state == 1 && rest == 0) ? 1 : 0;
                 for (int dd = d; dd < D; dd += nth) {
                     KLUDDSubdomain *s = &ctx->subs[dd];
                     if (s->n_d == 0 || s->m_d == 0 || s->r_d == 0) continue;
+                    slv_tot++;
+                    double max_zc = 0.0;
+                    if (mv_skip) {
+                        for (int ci = 0; ci < s->m_d; ci++) {
+                            double az = fabs(z[s->b_sep_cols[ci]]);
+                            if (az > max_zc) max_zc = az;
+                        }
+                        if (max_zc == 0.0) {
+                            memset(s->g_loc, 0, (size_t)s->r_d * sizeof(double));
+                            slv_skip++;
+                            continue;
+                        }
+                    }
                     memset(s->b_loc, 0, (size_t)s->n_d * sizeof(double));
                     for (int ci = 0; ci < s->m_d; ci++) {
                         double zc = z[s->b_sep_cols[ci]];
                         if (zc == 0.0) continue;
                         for (int p = s->Bp[ci]; p < s->Bp[ci + 1]; p++)
                             s->b_loc[s->Bi[p]] += s->Bx[p] * zc;
+                    }
+                    if (mv_skip && max_zc <= lat_sep_tol &&
+                        dd_sub_rhs_is_zero(s, s->b_loc, lat_rhs_tol))
+                    {
+                        memset(s->g_loc, 0, (size_t)s->r_d * sizeof(double));
+                        slv_skip++;
+                        continue;
                     }
                     klu_solve(s->Sym, s->Num, s->n_d, 1, s->b_loc, &s->common);
                     for (int ri = 0; ri < s->r_d; ri++) {
@@ -2380,9 +2592,16 @@ dd_solve_ctx_fused_gmres(KLUDDContext *ctx, double * restrict x)
                             dd_vec_axpy(m, y[jj], V + (size_t)jj * (size_t)m_pad, gx);
 
                         if (fabs(g[k_done]) <= tol) {
-                            memcpy(ctx->S_rhs, gx, (size_t)m * sizeof(double));
-                            for (int i = 0; i < m; i++) x[ctx->sep_nodes[i]] = ctx->S_rhs[i];
-                            gmres_ok = 1; stop_all = 1; need_matvec = 0;
+                            if (do_lat && rest == 0) {
+                                /* Verify converged solution against EXACT Schur matvec before accepting! */
+                                phase_state = 3;
+                                mv_z = gx;
+                                need_matvec = 1;
+                            } else {
+                                memcpy(ctx->S_rhs, gx, (size_t)m * sizeof(double));
+                                for (int i = 0; i < m; i++) x[ctx->sep_nodes[i]] = ctx->S_rhs[i];
+                                gmres_ok = 1; stop_all = 1; need_matvec = 0;
+                            }
                         } else if (rest + 1 < 4) {
                             rest++;
                             phase_state = 2; /* compute true residual S*gx for restart */
@@ -2421,7 +2640,7 @@ dd_solve_ctx_fused_gmres(KLUDDContext *ctx, double * restrict x)
                         need_matvec = 1;
                     }
                 } else {
-                    /* phase_state == 3: Final strict 1e-8 verification gate */
+                    /* phase_state == 3: Final strict 1e-8 verification gate (exact Schur matvec) */
                     for (int i = 0; i < m; i++) w[i] = ctx->S_rhs[i] - w[i];
                     klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, w, &ctx->S_common);
                     double r2 = 0.0;
@@ -2445,11 +2664,96 @@ dd_solve_ctx_fused_gmres(KLUDDContext *ctx, double * restrict x)
             }
         }
 
-        /* Phase 3: Independent Local Back-Substitution (same persistent team!) */
+        /* Phase 3: Independent Local Back-Substitution (same persistent team + latent skip!) */
         if (gmres_ok) {
             for (int dd = d; dd < D; dd += nth) {
                 KLUDDSubdomain *s = &ctx->subs[dd];
                 if (s->n_d == 0) continue;
+                slv_tot++;
+
+                double max_xs = 0.0;
+                for (int ci = 0; ci < s->m_d; ci++) {
+                    double ax = fabs(ctx->S_rhs[s->b_sep_cols[ci]]);
+                    if (ax > max_xs) max_xs = ax;
+                }
+
+                /* Fast-path A: Phase-1 was zero-skipped AND adjacent separator is zero/negligible */
+                if (do_lat && s->p1_skip_mode == 1) {
+                    if (max_xs == 0.0) {
+                        for (int i = 0; i < s->n_d; i++)
+                            x[s->orig_nodes[i]] = 0.0;
+                        slv_skip++;
+                        continue;
+                    }
+                    if (max_xs <= lat_sep_tol) {
+                        for (int i = 0; i < s->n_d; i++)
+                            s->b_loc[i] = x[s->orig_nodes[i]];
+                        for (int ci = 0; ci < s->m_d; ci++) {
+                            double xs = ctx->S_rhs[s->b_sep_cols[ci]];
+                            if (xs == 0.0) continue;
+                            for (int p = s->Bp[ci]; p < s->Bp[ci + 1]; p++)
+                                s->b_loc[s->Bi[p]] -= s->Bx[p] * xs;
+                        }
+                        if (dd_sub_rhs_is_zero(s, s->b_loc, lat_rhs_tol)) {
+                            for (int i = 0; i < s->n_d; i++)
+                                x[s->orig_nodes[i]] = 0.0;
+                            slv_skip++;
+                            continue;
+                        }
+                        klu_solve(s->Sym, s->Num, s->n_d, 1, s->b_loc, &s->common);
+                        for (int i = 0; i < s->n_d; i++)
+                            x[s->orig_nodes[i]] = s->b_loc[i];
+                        continue;
+                    }
+                }
+
+                /* Fast-path B: Clean subdomain whose Phase-1 RHS matched prev AND adjacent separator stayed within lat_sep_tol */
+                if (do_lat && s->p1_skip_mode == 2 && s->mat_lat_clean &&
+                    s->p3_valid && s->p3_fac_gen == s->fac_gen && s->x_p3_prev)
+                {
+                    double max_dxs = 0.0;
+                    for (int ci = 0; ci < s->m_d; ci++) {
+                        double dxs = fabs(ctx->S_rhs[s->b_sep_cols[ci]] - s->xs_p3_prev[ci]);
+                        if (dxs > max_dxs) max_dxs = dxs;
+                    }
+                    if (max_dxs <= lat_sep_tol) {
+                        int can_reuse = 1;
+                        if (max_dxs > 0.0) {
+                            /* Exact local residual: r_d = (b_d - b_d_prev) - B_d * (x_S - xs_prev) */
+                            for (int i = 0; i < s->n_d; i++)
+                                s->b_loc[i] = x[s->orig_nodes[i]] - s->b_p1_prev[i];
+                            for (int ci = 0; ci < s->m_d; ci++) {
+                                double dxs = ctx->S_rhs[s->b_sep_cols[ci]] - s->xs_p3_prev[ci];
+                                if (dxs == 0.0) continue;
+                                for (int p = s->Bp[ci]; p < s->Bp[ci + 1]; p++)
+                                    s->b_loc[s->Bi[p]] -= s->Bx[p] * dxs;
+                            }
+                            can_reuse = dd_sub_rhs_is_zero(s, s->b_loc, lat_rhs_tol);
+                        }
+                        if (can_reuse) {
+                            for (int i = 0; i < s->n_d; i++)
+                                x[s->orig_nodes[i]] = s->x_p3_prev[i];
+                            slv_skip++;
+                            continue;
+                        }
+                    }
+                }
+
+                /* Fast-path C: Adjacent separator is identically zero => x_d == y_loc from Phase 1! */
+                if (do_lat && max_xs == 0.0) {
+                    for (int i = 0; i < s->n_d; i++)
+                        x[s->orig_nodes[i]] = s->y_loc[i];
+                    if (s->p1_skip_mode != 1 && s->x_p3_prev) {
+                        if (s->m_d > 0 && s->xs_p3_prev)
+                            memset(s->xs_p3_prev, 0, (size_t)s->m_d * sizeof(double));
+                        memcpy(s->x_p3_prev, s->y_loc, (size_t)s->n_d * sizeof(double));
+                        s->p3_fac_gen = s->fac_gen;
+                        s->p3_valid = 1;
+                    }
+                    slv_skip++;
+                    continue;
+                }
+
                 for (int i = 0; i < s->n_d; i++)
                     s->b_loc[i] = x[s->orig_nodes[i]];
                 for (int ci = 0; ci < s->m_d; ci++) {
@@ -2461,10 +2765,20 @@ dd_solve_ctx_fused_gmres(KLUDDContext *ctx, double * restrict x)
                 klu_solve(s->Sym, s->Num, s->n_d, 1, s->b_loc, &s->common);
                 for (int i = 0; i < s->n_d; i++)
                     x[s->orig_nodes[i]] = s->b_loc[i];
+                if (s->p1_skip_mode != 1 && s->x_p3_prev) {
+                    for (int ci = 0; ci < s->m_d; ci++)
+                        s->xs_p3_prev[ci] = ctx->S_rhs[s->b_sep_cols[ci]];
+                    memcpy(s->x_p3_prev, s->b_loc, (size_t)s->n_d * sizeof(double));
+                    s->p3_fac_gen = s->fac_gen;
+                    s->p3_valid = 1;
+                }
             }
         }
         g_klu_dd_sub_threads = prev_st;
     }
+
+    ctx->n_dom_solve_total   += slv_tot;
+    ctx->n_dom_solve_skipped += slv_skip;
 
     if (!gmres_ok)
         return 0;
@@ -2476,29 +2790,44 @@ dd_solve_ctx_fused_gmres(KLUDDContext *ctx, double * restrict x)
 }
 
 static int
-dd_solve_ctx(KLUDDContext *ctx, double * restrict x)
+dd_solve_ctx_impl(KLUDDContext *ctx, double * restrict x, int allow_lat_skip)
 {
-    if (ctx->ras != NULL)
-        return dd_ras_solve(ctx->ras, x);
-    if (!ctx->use_dense_S && !ctx->is_exact_S && ctx->sub_threads == 1 && ctx->tree_level == 0 && ctx->subs[0].child_dd == NULL)
-        return dd_solve_ctx_fused_gmres(ctx, x);
-
     const int D = ctx->D;
     const int m = ctx->m;
+    const int do_lat = (allow_lat_skip && ctx->lat_skip_enabled) ? 1 : 0;
+    const double lat_rhs_tol = ctx->lat_rhs_tol;
+    const double lat_sep_tol = ctx->lat_sep_tol;
     double t0 = dd_now_sec();
+    long long slv_tot = 0, slv_skip = 0;
 
     /* Phase 1: 100% Independent Local Forward Solves: y_d = A_dd^{-1} b_d, g_d = C_d y_d */
-    #pragma omp parallel for schedule(static) num_threads(D)
+    #pragma omp parallel for schedule(static) num_threads(D) reduction(+:slv_tot, slv_skip)
     for (int d = 0; d < D; d++) {
         KLUDDSubdomain *s = &ctx->subs[d];
         if (s->n_d == 0) continue;
-        int prev_st = g_klu_dd_sub_threads;
-        g_klu_dd_sub_threads = ctx->sub_threads;
+        slv_tot++;
+        s->p1_skip_mode = 0;
         for (int i = 0; i < s->n_d; i++) {
             double v = x[s->orig_nodes[i]];
             s->y_loc[i] = v;
             s->b_loc[i] = v;
         }
+        if (do_lat && dd_sub_rhs_is_zero(s, s->b_loc, lat_rhs_tol)) {
+            memset(s->y_loc, 0, (size_t)s->n_d * sizeof(double));
+            if (s->r_d > 0) memset(s->g_loc, 0, (size_t)s->r_d * sizeof(double));
+            s->p1_skip_mode = 1;
+            slv_skip++;
+            continue;
+        }
+        if (do_lat && dd_sub_rhs_matches_prev(s, s->b_loc, lat_rhs_tol)) {
+            memcpy(s->y_loc, s->y_p1_prev, (size_t)s->n_d * sizeof(double));
+            if (s->r_d > 0) memcpy(s->g_loc, s->g_p1_prev, (size_t)s->r_d * sizeof(double));
+            s->p1_skip_mode = 2;
+            slv_skip++;
+            continue;
+        }
+        int prev_st = g_klu_dd_sub_threads;
+        g_klu_dd_sub_threads = ctx->sub_threads;
         dd_sub_solve1(s, s->y_loc);
         for (int ri = 0; ri < s->r_d; ri++) {
             double sum = 0.0;
@@ -2506,6 +2835,14 @@ dd_solve_ctx(KLUDDContext *ctx, double * restrict x)
             for (int p = p0; p < p1; p++)
                 sum += s->Cx[p] * s->y_loc[s->Ccj[p]];
             s->g_loc[ri] = sum;
+        }
+        if (s->b_p1_prev && s->y_p1_prev) {
+            memcpy(s->b_p1_prev, s->b_loc, (size_t)s->n_d * sizeof(double));
+            memcpy(s->y_p1_prev, s->y_loc, (size_t)s->n_d * sizeof(double));
+            if (s->r_d > 0 && s->g_p1_prev)
+                memcpy(s->g_p1_prev, s->g_loc, (size_t)s->r_d * sizeof(double));
+            s->p1_fac_gen = s->fac_gen;
+            s->p1_valid = 1;
         }
         g_klu_dd_sub_threads = prev_st;
     }
@@ -2523,20 +2860,83 @@ dd_solve_ctx(KLUDDContext *ctx, double * restrict x)
         dd_dense_solve_avx512(m, ctx->m_pad, ctx->S_mat, ctx->S_rscale, ctx->S_piv, ctx->S_rhs);
     else if (ctx->is_exact_S)
         klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, ctx->S_rhs, &ctx->S_common);
-    else if (!dd_solve_schur_fgmres(ctx, ctx->S_rhs))
+    else if (!dd_solve_schur_fgmres(ctx, ctx->S_rhs, do_lat)) {
+        ctx->n_dom_solve_total   += slv_tot;
+        ctx->n_dom_solve_skipped += slv_skip;
         return 0;
+    }
     for (int i = 0; i < m; i++)
         x[ctx->sep_nodes[i]] = ctx->S_rhs[i];
 
     double t2 = dd_now_sec();
 
     /* COARSE SYNC #2 (O(m) Broadcast) + 100% Independent Local Back-Substitution */
-    #pragma omp parallel for schedule(static) num_threads(D)
+    #pragma omp parallel for schedule(static) num_threads(D) reduction(+:slv_tot, slv_skip)
     for (int d = 0; d < D; d++) {
         KLUDDSubdomain *s = &ctx->subs[d];
         if (s->n_d == 0) continue;
+        slv_tot++;
         int prev_st = g_klu_dd_sub_threads;
         g_klu_dd_sub_threads = ctx->sub_threads;
+
+        double max_xs = 0.0;
+        for (int ci = 0; ci < s->m_d; ci++) {
+            double ax = fabs(ctx->S_rhs[s->b_sep_cols[ci]]);
+            if (ax > max_xs) max_xs = ax;
+        }
+
+        if (do_lat && s->p1_skip_mode == 1 && max_xs == 0.0) {
+            for (int i = 0; i < s->n_d; i++)
+                x[s->orig_nodes[i]] = 0.0;
+            slv_skip++;
+            g_klu_dd_sub_threads = prev_st;
+            continue;
+        }
+        if (do_lat && s->p1_skip_mode == 2 && s->mat_lat_clean &&
+            s->p3_valid && s->p3_fac_gen == s->fac_gen && s->x_p3_prev)
+        {
+            double max_dxs = 0.0;
+            for (int ci = 0; ci < s->m_d; ci++) {
+                double dxs = fabs(ctx->S_rhs[s->b_sep_cols[ci]] - s->xs_p3_prev[ci]);
+                if (dxs > max_dxs) max_dxs = dxs;
+            }
+            if (max_dxs <= lat_sep_tol) {
+                int can_reuse = 1;
+                if (max_dxs > 0.0) {
+                    for (int i = 0; i < s->n_d; i++)
+                        s->b_loc[i] = x[s->orig_nodes[i]] - s->b_p1_prev[i];
+                    for (int ci = 0; ci < s->m_d; ci++) {
+                        double dxs = ctx->S_rhs[s->b_sep_cols[ci]] - s->xs_p3_prev[ci];
+                        if (dxs == 0.0) continue;
+                        for (int p = s->Bp[ci]; p < s->Bp[ci + 1]; p++)
+                            s->b_loc[s->Bi[p]] -= s->Bx[p] * dxs;
+                    }
+                    can_reuse = dd_sub_rhs_is_zero(s, s->b_loc, lat_rhs_tol);
+                }
+                if (can_reuse) {
+                    for (int i = 0; i < s->n_d; i++)
+                        x[s->orig_nodes[i]] = s->x_p3_prev[i];
+                    slv_skip++;
+                    g_klu_dd_sub_threads = prev_st;
+                    continue;
+                }
+            }
+        }
+        if (do_lat && max_xs == 0.0) {
+            for (int i = 0; i < s->n_d; i++)
+                x[s->orig_nodes[i]] = s->y_loc[i];
+            if (s->p1_skip_mode != 1 && s->x_p3_prev) {
+                if (s->m_d > 0 && s->xs_p3_prev)
+                    memset(s->xs_p3_prev, 0, (size_t)s->m_d * sizeof(double));
+                memcpy(s->x_p3_prev, s->y_loc, (size_t)s->n_d * sizeof(double));
+                s->p3_fac_gen = s->fac_gen;
+                s->p3_valid = 1;
+            }
+            slv_skip++;
+            g_klu_dd_sub_threads = prev_st;
+            continue;
+        }
+
         if (s->wd_cached && s->Wd_cache != NULL) {
             /* Fast 1-solve path: x_d = y_d - W_d * x_S via AVX-512 GEMV! */
             double x_s_loc[256];
@@ -2566,7 +2966,16 @@ dd_solve_ctx(KLUDDContext *ctx, double * restrict x)
 #else
                 for (; ci < s->m_d; ci++) dot += wr[ci] * x_s_loc[ci];
 #endif
-                x[s->orig_nodes[i]] = s->y_loc[i] - dot;
+                double xv = s->y_loc[i] - dot;
+                x[s->orig_nodes[i]] = xv;
+                s->b_loc[i] = xv;
+            }
+            if (s->p1_skip_mode != 1 && s->x_p3_prev) {
+                for (int ci = 0; ci < s->m_d; ci++)
+                    s->xs_p3_prev[ci] = ctx->S_rhs[s->b_sep_cols[ci]];
+                memcpy(s->x_p3_prev, s->b_loc, (size_t)s->n_d * sizeof(double));
+                s->p3_fac_gen = s->fac_gen;
+                s->p3_valid = 1;
             }
         } else {
             /* General path: reload b_d from x (untouched by Phase 2!) and solve A_dd x_d = b_d - B_d x_S */
@@ -2578,18 +2987,69 @@ dd_solve_ctx(KLUDDContext *ctx, double * restrict x)
                 for (int p = s->Bp[ci]; p < s->Bp[ci + 1]; p++)
                     s->b_loc[s->Bi[p]] -= s->Bx[p] * xs;
             }
+            if (do_lat && s->p1_skip_mode == 1 && max_xs <= lat_sep_tol &&
+                dd_sub_rhs_is_zero(s, s->b_loc, lat_rhs_tol))
+            {
+                for (int i = 0; i < s->n_d; i++)
+                    x[s->orig_nodes[i]] = 0.0;
+                slv_skip++;
+                g_klu_dd_sub_threads = prev_st;
+                continue;
+            }
             dd_sub_solve1(s, s->b_loc);
             for (int i = 0; i < s->n_d; i++)
                 x[s->orig_nodes[i]] = s->b_loc[i];
+            if (s->p1_skip_mode != 1 && s->x_p3_prev) {
+                for (int ci = 0; ci < s->m_d; ci++)
+                    s->xs_p3_prev[ci] = ctx->S_rhs[s->b_sep_cols[ci]];
+                memcpy(s->x_p3_prev, s->b_loc, (size_t)s->n_d * sizeof(double));
+                s->p3_fac_gen = s->fac_gen;
+                s->p3_valid = 1;
+            }
         }
         g_klu_dd_sub_threads = prev_st;
     }
+
+    ctx->n_dom_solve_total   += slv_tot;
+    ctx->n_dom_solve_skipped += slv_skip;
 
     double t3 = dd_now_sec();
     ctx->t_slv_local_s += (t1 - t0) + (t3 - t2);
     ctx->t_slv_sep_s   += (t2 - t1);
     ctx->n_solves++;
     return 1;
+}
+
+static int
+dd_solve_ctx(KLUDDContext *ctx, double * restrict x)
+{
+    if (ctx->ras != NULL)
+        return dd_ras_solve(ctx->ras, x);
+
+    int use_fused = (!ctx->use_dense_S && !ctx->is_exact_S &&
+                     ctx->sub_threads == 1 && ctx->tree_level == 0 &&
+                     ctx->subs[0].child_dd == NULL) ? 1 : 0;
+
+    if (ctx->lat_skip_enabled && ctx->b_backup != NULL) {
+        memcpy(ctx->b_backup, x, (size_t)ctx->n * sizeof(double));
+        int ok = use_fused ? dd_solve_ctx_fused_gmres(ctx, x, 1)
+                           : dd_solve_ctx_impl(ctx, x, 1);
+        if (ok) {
+            int fin = 1;
+            for (int i = 0; i < ctx->n; i++) {
+                if (!isfinite(x[i])) { fin = 0; break; }
+            }
+            if (fin)
+                return 1;
+        }
+        /* Exact fallback: restore original RHS and re-solve with zero latent skipping */
+        memcpy(x, ctx->b_backup, (size_t)ctx->n * sizeof(double));
+        ctx->n_lat_fallbacks++;
+        return use_fused ? dd_solve_ctx_fused_gmres(ctx, x, 0)
+                         : dd_solve_ctx_impl(ctx, x, 0);
+    }
+    return use_fused ? dd_solve_ctx_fused_gmres(ctx, x, 0)
+                     : dd_solve_ctx_impl(ctx, x, 0);
 }
 
 static int
@@ -2774,6 +3234,8 @@ klu_dd_build_from_csc(KLUmatrix *km, int n, int nz,
         ctx->S_piv    = (int *)malloc((size_t)m * sizeof(int));
     }
     ctx->S_rhs  = (double *)dd_alloc64((size_t)ctx->m_pad * sizeof(double));
+    ctx->b_backup = (double *)dd_alloc64((size_t)(n > 0 ? n : 1) * sizeof(double));
+    dd_resolve_lat_config(&ctx->lat_skip_enabled, &ctx->lat_rhs_tol, &ctx->lat_sep_tol);
 
     for (int d = 0; d < D; d++) {
         KLUDDSubdomain *s = &ctx->subs[d];
@@ -2891,18 +3353,42 @@ klu_dd_build_from_csc(KLUmatrix *km, int n, int nz,
             s->X_batch = (double *)dd_alloc64((size_t)s->n_d * 8ULL * sizeof(double));
             s->y_loc   = (double *)dd_alloc64((size_t)s->n_d * sizeof(double));
             s->b_loc   = (double *)dd_alloc64((size_t)s->n_d * sizeof(double));
+            s->diag_pos  = (int *)malloc((size_t)s->n_d * sizeof(int));
+            s->diag_abs  = (double *)dd_alloc64((size_t)s->n_d * sizeof(double));
+            s->b_p1_prev = (double *)dd_alloc64((size_t)s->n_d * sizeof(double));
+            s->y_p1_prev = (double *)dd_alloc64((size_t)s->n_d * sizeof(double));
+            s->x_p3_prev = (double *)dd_alloc64((size_t)s->n_d * sizeof(double));
             memset(s->W_batch, 0, (size_t)s->n_d * 8ULL * sizeof(double));
             memset(s->X_batch, 0, (size_t)s->n_d * 8ULL * sizeof(double));
             memset(s->y_loc,   0, (size_t)s->n_d * sizeof(double));
             memset(s->b_loc,   0, (size_t)s->n_d * sizeof(double));
+            if (s->diag_abs)  memset(s->diag_abs,  0, (size_t)s->n_d * sizeof(double));
+            if (s->b_p1_prev) memset(s->b_p1_prev, 0, (size_t)s->n_d * sizeof(double));
+            if (s->y_p1_prev) memset(s->y_p1_prev, 0, (size_t)s->n_d * sizeof(double));
+            if (s->x_p3_prev) memset(s->x_p3_prev, 0, (size_t)s->n_d * sizeof(double));
+            if (s->diag_pos) {
+                for (int j = 0; j < s->n_d; j++) {
+                    int dp = -1;
+                    for (int p = s->Ap[j]; p < s->Ap[j + 1]; p++) {
+                        if (s->Ai[p] == j) { dp = p; break; }
+                    }
+                    s->diag_pos[j] = dp;
+                }
+            }
             if (ctx->use_dense_S && s->m_d > 0 && s->m_d <= 256 && (size_t)s->n_d * (size_t)s->m_d_pad <= 8ULL * 1024ULL * 1024ULL) {
                 s->Wd_cache = (double *)dd_alloc64((size_t)s->n_d * (size_t)s->m_d_pad * sizeof(double));
                 memset(s->Wd_cache, 0, (size_t)s->n_d * (size_t)s->m_d_pad * sizeof(double));
             }
         }
+        if (s->m_d > 0) {
+            s->xs_p3_prev = (double *)dd_alloc64((size_t)s->m_d * sizeof(double));
+            if (s->xs_p3_prev) memset(s->xs_p3_prev, 0, (size_t)s->m_d * sizeof(double));
+        }
         if (s->r_d > 0) {
             s->g_loc = (double *)dd_alloc64((size_t)s->r_d * sizeof(double));
+            s->g_p1_prev = (double *)dd_alloc64((size_t)s->r_d * sizeof(double));
             memset(s->g_loc, 0, (size_t)s->r_d * sizeof(double));
+            if (s->g_p1_prev) memset(s->g_p1_prev, 0, (size_t)s->r_d * sizeof(double));
         }
 
         if (s->n_d == 0) continue;
@@ -2974,7 +3460,8 @@ klu_dd_build_and_factor(KLUmatrix *km)
     const int nz = (int)km->KLUmatrixNZ;
     const int *Ap = km->KLUmatrixAp;
     const int *Ai = km->KLUmatrixAi;
-    const int diag = (getenv("NGSPICE_DD_DIAG") != NULL);
+    const int diag = (getenv("NGSPICE_DD_DIAG") != NULL ||
+                      (getenv("NGSPICE_LAT_STATS") != NULL && atoi(getenv("NGSPICE_LAT_STATS")) > 0));
 
     /* Parse NGSPICE_DD_METHOD: flat | tree_klu | colored_schur | ras | hub_ccc */
     int method_id = KLU_DD_METHOD_FLAT;
@@ -3020,6 +3507,10 @@ klu_dd_build_and_factor(KLUmatrix *km)
     if (method_id == KLU_DD_METHOD_RAS) {
         KLUDDRasContext *rc = dd_ras_build(km, D, diag);
         if (!rc) return 0;
+        {
+            double dummy_sep = 1.0e-9;
+            dd_resolve_lat_config(&rc->lat_skip_enabled, &rc->lat_rhs_tol, &dummy_sep);
+        }
         KLUDDContext *ctx = (KLUDDContext *)calloc(1, sizeof(KLUDDContext));
         if (!ctx) { dd_ras_free(rc); return 0; }
         ctx->km = km; ctx->n = n; ctx->nz = nz; ctx->D = D; ctx->diag = diag;
@@ -3102,6 +3593,64 @@ klu_dd_is_active(KLUmatrix *km)
     return (ctx != NULL && ctx->active) ? 1 : 0;
 }
 
+static inline void
+dd_apply_lat_config_recursive(KLUDDContext *ctx, int enable, double rhs_tol, double sep_tol)
+{
+    if (!ctx) return;
+    if (ctx->ras) {
+        ctx->ras->lat_skip_enabled = enable ? 1 : 0;
+        if (rhs_tol > 0.0) ctx->ras->lat_rhs_tol = rhs_tol;
+        return;
+    }
+    ctx->lat_skip_enabled = enable ? 1 : 0;
+    if (rhs_tol > 0.0) ctx->lat_rhs_tol = rhs_tol;
+    if (sep_tol > 0.0) ctx->lat_sep_tol = sep_tol;
+    if (ctx->subs) {
+        for (int d = 0; d < ctx->D; d++) {
+            if (ctx->subs[d].child_dd)
+                dd_apply_lat_config_recursive(ctx->subs[d].child_dd, enable, rhs_tol, sep_tol);
+        }
+    }
+}
+
+static inline void
+klu_dd_set_latency_config(KLUmatrix *km, int enable, double rhs_tol, double sep_tol)
+{
+    dd_spin_lock();
+    g_dd_lat_cfg_set = 1;
+    g_dd_lat_cfg_en  = enable ? 1 : 0;
+    if (rhs_tol > 0.0) g_dd_lat_rhs_tol = rhs_tol;
+    if (sep_tol > 0.0) g_dd_lat_sep_tol = sep_tol;
+    dd_spin_unlock();
+
+    if (km) {
+        KLUDDContext *ctx = klu_dd_find(km);
+        if (ctx)
+            dd_apply_lat_config_recursive(ctx, enable, rhs_tol, sep_tol);
+    }
+}
+
+static inline int
+klu_dd_get_latency_stats(KLUmatrix *km,
+                         unsigned long long *total_out,
+                         unsigned long long *skipped_out,
+                         unsigned long long *fallback_out)
+{
+    KLUDDContext *ctx = klu_dd_find(km);
+    if (!ctx)
+        return 0;
+    if (ctx->ras) {
+        if (total_out)    *total_out    = (unsigned long long)ctx->ras->n_dom_solve_total;
+        if (skipped_out)  *skipped_out  = (unsigned long long)ctx->ras->n_dom_solve_skipped;
+        if (fallback_out) *fallback_out = (unsigned long long)ctx->ras->n_lat_fallbacks;
+        return 1;
+    }
+    if (total_out)    *total_out    = (unsigned long long)ctx->n_dom_solve_total;
+    if (skipped_out)  *skipped_out  = (unsigned long long)ctx->n_dom_solve_skipped;
+    if (fallback_out) *fallback_out = (unsigned long long)ctx->n_lat_fallbacks;
+    return 1;
+}
+
 #else /* !NGSPICE_OPT_KLU_DD */
 
 static inline int  klu_dd_is_active(KLUmatrix *km) { (void)km; return 0; }
@@ -3109,6 +3658,20 @@ static inline int  klu_dd_build_and_factor(KLUmatrix *km) { (void)km; return 0; 
 static inline int  klu_dd_refactor(KLUmatrix *km) { (void)km; return 0; }
 static inline int  klu_dd_solve(KLUmatrix *km, int n, double *rhs) { (void)km; (void)n; (void)rhs; return 0; }
 static inline void klu_dd_destroy(KLUmatrix *km) { (void)km; }
+static inline void klu_dd_set_latency_config(KLUmatrix *km, int enable, double rhs_tol, double sep_tol)
+{
+    (void)km; (void)enable; (void)rhs_tol; (void)sep_tol;
+}
+static inline int  klu_dd_get_latency_stats(KLUmatrix *km, unsigned long long *total_out,
+                                            unsigned long long *skipped_out,
+                                            unsigned long long *fallback_out)
+{
+    (void)km;
+    if (total_out) *total_out = 0;
+    if (skipped_out) *skipped_out = 0;
+    if (fallback_out) *fallback_out = 0;
+    return 0;
+}
 
 #endif /* NGSPICE_OPT_KLU_DD */
 #endif /* NGSPICE_KLU_DD_H */

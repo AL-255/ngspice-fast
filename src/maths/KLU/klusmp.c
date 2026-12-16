@@ -40,6 +40,9 @@ __thread int g_klu_dd_sub_threads = 0 ;
 #endif
 #include "ngspice/opt_omp.h"
 #include "klu_dd.h"
+#if NGSPICE_OPT_LATENCY
+#include "ngspice/latency_engine.h"
+#endif
 
 static int
 CircuitIsDigital (void)
@@ -2486,6 +2489,18 @@ typedef struct sKLUsubEntry {
     klu_numeric *Numeric ;
     int sax_factored_valid ;
     double sax_factored_gmin ;
+    /* Optional row-oriented CSR views of A_FF & A_FS for lock-free MT SpMV */
+    int  csr_built ;
+    int *SubRp ;         /* [nF + 1] CSR row pointers for A_FF */
+    int *SubCsrCol ;     /* [sub_nz] local submatrix col index 0..nF-1 */
+    int *SubCsrPos ;     /* [sub_nz] index into SubAx / SubBaseAx */
+    int *BndRp ;         /* [nF + 1] CSR row pointers for A_FS */
+    int *BndCsrColRhs ;  /* [bnd_nz] slow 1-based RHS index */
+    int *BndCsrAxMap ;   /* [bnd_nz] index into full KLUmatrixAx */
+    int *BndCsrBaseIdx ; /* [bnd_nz] index into BndBaseAx */
+    /* Optional scratch for 1-step IR when parallel KLU approx refactor is active */
+    double *IrBsave ;    /* [nF] */
+    double *IrRes ;      /* [nF] */
 } KLUsubEntry ;
 
 typedef struct sKLUsubCache {
@@ -2503,7 +2518,58 @@ typedef struct sKLUsubCache {
     int *tmp_fast_rhs ;  /* [N] */
     unsigned char *tmp_wake_mark ; /* [N] */
     double *tmp_wake_scale ;       /* [N] */
+    /* MT & Large-N (N > 100k) configuration */
+    int mt_enable ;      /* 1 = enable OpenMP parallel COMPFAST kernels */
+    int par_nz_thresh ;  /* parallel work threshold (default 32768) */
+    int max_cache_slots ;/* adaptive LRU capacity to bound memory for N > 100k */
+    volatile int lock ;  /* lightweight spinlock for cache/adj initialization */
 } KLUsubCache ;
+
+static inline void
+klu_sub_spin_lock (volatile int *lk)
+{
+    while (__atomic_test_and_set (lk, __ATOMIC_ACQUIRE))
+        ngspice_cpu_relax (0u, 0u) ;
+}
+
+static inline void
+klu_sub_spin_unlock (volatile int *lk)
+{
+    __atomic_clear (lk, __ATOMIC_RELEASE) ;
+}
+
+static inline int
+klu_sub_use_par (const KLUsubCache *sc, int work)
+{
+#ifdef USE_OMP
+    if (!sc || !sc->mt_enable)
+        return 0 ;
+    int thresh = (sc->par_nz_thresh > 0) ? sc->par_nz_thresh : 32768 ;
+    return (work >= thresh && omp_get_max_threads () > 1 && !omp_in_parallel ()) ? 1 : 0 ;
+#else
+    (void) sc ; (void) work ;
+    return 0 ;
+#endif
+}
+
+static inline int
+klu_sub_par_threads (int work, int min_per_thread)
+{
+#ifdef USE_OMP
+    int mt = omp_get_max_threads () ;
+    if (mt <= 1) return 1 ;
+    int by_work = (min_per_thread > 0) ? (work / min_per_thread) : mt ;
+    if (by_work < 2) return 1 ;
+    if (by_work < mt) mt = by_work ;
+    int big = ngspice_topo_big_core_count () ;
+    if (ngspice_topo_is_hybrid () && big > 0 && work < 262144 && mt > big)
+        mt = big ;
+    return mt ;
+#else
+    (void) work ; (void) min_per_thread ;
+    return 1 ;
+#endif
+}
 
 static void
 klu_sub_free_entry (KLUsubEntry *e)
@@ -2532,6 +2598,15 @@ klu_sub_free_entry (KLUsubEntry *e)
     free (e->WakeScale) ;
     free (e->RailFAxMap) ;
     free (e->RailFColRhs) ;
+    free (e->SubRp) ;
+    free (e->SubCsrCol) ;
+    free (e->SubCsrPos) ;
+    free (e->BndRp) ;
+    free (e->BndCsrColRhs) ;
+    free (e->BndCsrAxMap) ;
+    free (e->BndCsrBaseIdx) ;
+    free (e->IrBsave) ;
+    free (e->IrRes) ;
     memset (e, 0, sizeof (*e)) ;
 }
 
@@ -2556,10 +2631,33 @@ SMPkluSubDestroy (KLUmatrix *km)
 static KLUsubCache *
 klu_sub_ensure_cache (KLUmatrix *km)
 {
-    if (km->KLUmatrixSubCache)
-        return km->KLUmatrixSubCache ;
-    KLUsubCache *sc = (KLUsubCache *) calloc (1, sizeof (KLUsubCache)) ;
-    km->KLUmatrixSubCache = sc ;
+    KLUsubCache *sc = __atomic_load_n (&km->KLUmatrixSubCache, __ATOMIC_ACQUIRE) ;
+    if (sc)
+        return sc ;
+    sc = (KLUsubCache *) calloc (1, sizeof (KLUsubCache)) ;
+    if (!sc)
+        return NULL ;
+    /* Initialize MT & large-N defaults from env vars (overridable via SMPkluSubSetMtConfig) */
+    int mt_en = 0 ;
+    const char *em = getenv ("NGSPICE_MR_COMPFAST_MT") ;
+    if (em && em [0]) {
+        mt_en = (atoi (em) > 0) ? 1 : 0 ;
+    } else {
+        const char *el = getenv ("NGSPICE_LATENCY") ;
+        if (el && atoi (el) > 0)
+            mt_en = 1 ;
+    }
+    int par_nz = 32768 ;
+    const char *ep = getenv ("NGSPICE_MR_CF_PAR_NZ") ;
+    if (ep && ep [0]) {
+        int v = atoi (ep) ;
+        if (v >= 2048) par_nz = v ;
+    }
+    int n = (int) km->KLUmatrixN ;
+    sc->mt_enable = mt_en ;
+    sc->par_nz_thresh = par_nz ;
+    sc->max_cache_slots = (n >= 500000) ? 16 : ((n >= 100000) ? 32 : KLU_SUB_CACHE_SIZE) ;
+    __atomic_store_n (&km->KLUmatrixSubCache, sc, __ATOMIC_RELEASE) ;
     return sc ;
 }
 
@@ -2630,6 +2728,75 @@ klu_sub_ensure_adj (KLUmatrix *km, KLUsubCache *sc, int n_rhs)
     sc->adj_built = 1 ;
 }
 
+static void
+klu_sub_build_csr (KLUsubEntry *e)
+{
+    if (!e || e->csr_built)
+        return ;
+    int nF  = e->nF ;
+    int snz = e->sub_nz ;
+    int bnz = e->bnd_nz ;
+    if (nF <= 0)
+        return ;
+
+    int *sub_rp   = (int *) calloc ((size_t) (nF + 1), sizeof (int)) ;
+    int *sub_col  = (int *) malloc ((size_t) (snz > 0 ? snz : 1) * sizeof (int)) ;
+    int *sub_pos  = (int *) malloc ((size_t) (snz > 0 ? snz : 1) * sizeof (int)) ;
+    int *bnd_rp   = (int *) calloc ((size_t) (nF + 1), sizeof (int)) ;
+    int *bnd_col  = (int *) malloc ((size_t) (bnz > 0 ? bnz : 1) * sizeof (int)) ;
+    int *bnd_amap = (int *) malloc ((size_t) (bnz > 0 ? bnz : 1) * sizeof (int)) ;
+    int *bnd_bidx = (int *) malloc ((size_t) (bnz > 0 ? bnz : 1) * sizeof (int)) ;
+    int *cur      = (int *) malloc ((size_t) nF * sizeof (int)) ;
+    if (!sub_rp || !sub_col || !sub_pos || !bnd_rp || !bnd_col || !bnd_amap || !bnd_bidx || !cur) {
+        free (sub_rp) ; free (sub_col) ; free (sub_pos) ;
+        free (bnd_rp) ; free (bnd_col) ; free (bnd_amap) ; free (bnd_bidx) ; free (cur) ;
+        return ;
+    }
+
+    const int * restrict sap = e->SubAp ;
+    const int * restrict sai = e->SubAi ;
+    for (int p = 0 ; p < snz ; p++)
+        sub_rp [sai [p] + 1]++ ;
+    for (int r = 0 ; r < nF ; r++)
+        sub_rp [r + 1] += sub_rp [r] ;
+    memcpy (cur, sub_rp, (size_t) nF * sizeof (int)) ;
+    for (int j = 0 ; j < nF ; j++) {
+        int p0 = sap [j], p1 = sap [j + 1] ;
+        for (int p = p0 ; p < p1 ; p++) {
+            int r = sai [p] ;
+            int idx = cur [r]++ ;
+            sub_col [idx] = j ;
+            sub_pos [idx] = p ;
+        }
+    }
+
+    const int * restrict brow = e->BndRow ;
+    const int * restrict bcol = e->BndColRhs ;
+    const int * restrict bmap = e->BndAxMap ;
+    for (int k = 0 ; k < bnz ; k++)
+        bnd_rp [brow [k] + 1]++ ;
+    for (int r = 0 ; r < nF ; r++)
+        bnd_rp [r + 1] += bnd_rp [r] ;
+    memcpy (cur, bnd_rp, (size_t) nF * sizeof (int)) ;
+    for (int k = 0 ; k < bnz ; k++) {
+        int r = brow [k] ;
+        int idx = cur [r]++ ;
+        bnd_col  [idx] = bcol [k] ;
+        bnd_amap [idx] = bmap [k] ;
+        bnd_bidx [idx] = k ;
+    }
+    free (cur) ;
+
+    e->SubRp        = sub_rp ;
+    e->SubCsrCol    = sub_col ;
+    e->SubCsrPos    = sub_pos ;
+    e->BndRp        = bnd_rp ;
+    e->BndCsrColRhs = bnd_col ;
+    e->BndCsrAxMap  = bnd_amap ;
+    e->BndCsrBaseIdx= bnd_bidx ;
+    e->csr_built    = 1 ;
+}
+
 void
 SMPkluSubExpand1Hop (SMPmatrix *Matrix, unsigned char *is_fast, int n_rhs,
                      const unsigned char *is_rail)
@@ -2642,15 +2809,16 @@ SMPkluSubExpand1Hop (SMPmatrix *Matrix, unsigned char *is_fast, int n_rhs,
 
     static int eps_init = 0, has_eps_ov = 0 ;
     static double eps_ov = 0.0 ;
-    if (!eps_init) {
+    if (!__atomic_load_n (&eps_init, __ATOMIC_ACQUIRE)) {
         const char *s = getenv ("NGSPICE_MR_CF_EDGE_EPS") ;
         if (s && s[0]) {
             eps_ov = atof (s) ;
             has_eps_ov = 1 ;
         }
-        eps_init = 1 ;
+        __atomic_store_n (&eps_init, 1, __ATOMIC_RELEASE) ;
     }
     double edge_eps = has_eps_ov ? eps_ov : ((n >= 10000) ? 0.02 : 0.0) ;
+    KLUsubCache *sc = klu_sub_ensure_cache (km) ;
 
     /* Strong-coupling directional 1-hop expansion for VLSI-scale matrices:
      * Pull slow node `row` into F only if fast node `j` exerts significant
@@ -2664,6 +2832,46 @@ SMPkluSubExpand1Hop (SMPmatrix *Matrix, unsigned char *is_fast, int n_rhs,
         const double * restrict Ax = km->KLUmatrixAx ;
         double ** restrict Diag = km->KLUmatrixDiag ;
         const unsigned int * restrict map = km->KLUmatrixNodeCollapsingNewToOld ;
+#ifdef USE_OMP
+        if (klu_sub_use_par (sc, n)) {
+            int nt = klu_sub_par_threads (n, 4096) ;
+            if (nt > 1) {
+                #pragma omp parallel num_threads(nt)
+                {
+                    ngspice_heal_thread_affinity () ;
+                    #pragma omp for schedule(guided, 512)
+                    for (int j = 0 ; j < n ; j++) {
+                        int u = (int) map [j + 1] ;
+                        if (u <= 0 || u >= n_rhs ||
+                            __atomic_load_n (&is_fast [u], __ATOMIC_RELAXED) != 1)
+                            continue ;
+                        if (is_rail && is_rail [u])
+                            continue ;
+                        int p0 = Ap [j], p1 = Ap [j + 1] ;
+                        for (int p = p0 ; p < p1 ; p++) {
+                            int row = Ai [p] ;
+                            int v = (int) map [row + 1] ;
+                            if (v <= 0 || v >= n_rhs || (is_rail && is_rail [v]) ||
+                                __atomic_load_n (&is_fast [v], __ATOMIC_RELAXED) != 0)
+                                continue ;
+                            double aij = fabs (Ax [p]) ;
+                            if (aij == 0.0)
+                                continue ;
+                            double aii = (Diag && Diag [row]) ? fabs (*Diag [row]) : 0.0 ;
+                            if (aii == 0.0 || aij >= edge_eps * aii)
+                                __atomic_store_n (&is_fast [v], (unsigned char) 2, __ATOMIC_RELAXED) ;
+                        }
+                    }
+                    #pragma omp for schedule(static)
+                    for (int u = 1 ; u < n_rhs ; u++) {
+                        if (is_fast [u] == 2)
+                            is_fast [u] = 1 ;
+                    }
+                }
+                return ;
+            }
+        }
+#endif
         for (int j = 0 ; j < n ; j++) {
             int u = (int) map [j + 1] ;
             if (u <= 0 || u >= n_rhs || is_fast [u] != 1)
@@ -2691,15 +2899,48 @@ SMPkluSubExpand1Hop (SMPmatrix *Matrix, unsigned char *is_fast, int n_rhs,
         return ;
     }
 
-    KLUsubCache *sc = klu_sub_ensure_cache (km) ;
     if (!sc) return ;
+    klu_sub_spin_lock (&sc->lock) ;
     klu_sub_ensure_adj (km, sc, n_rhs) ;
-    if (!sc->adj_built) return ;
+    int adj_ok = sc->adj_built ;
+    klu_sub_spin_unlock (&sc->lock) ;
+    if (!adj_ok) return ;
 
     const int * restrict ap = sc->adj_p ;
     const int * restrict ai = sc->adj_i ;
 
     /* Mark 1-hop non-rail neighbors with value 2, then promote to 1 */
+#ifdef USE_OMP
+    if (klu_sub_use_par (sc, n_rhs)) {
+        int nt = klu_sub_par_threads (n_rhs, 4096) ;
+        if (nt > 1) {
+            #pragma omp parallel num_threads(nt)
+            {
+                ngspice_heal_thread_affinity () ;
+                #pragma omp for schedule(guided, 512)
+                for (int u = 1 ; u < n_rhs ; u++) {
+                    if (__atomic_load_n (&is_fast [u], __ATOMIC_RELAXED) != 1)
+                        continue ;
+                    if (is_rail && is_rail [u])
+                        continue ;
+                    int p0 = ap [u], p1 = ap [u + 1] ;
+                    for (int p = p0 ; p < p1 ; p++) {
+                        int v = ai [p] ;
+                        if (v > 0 && v < n_rhs && (!is_rail || !is_rail [v]) &&
+                            __atomic_load_n (&is_fast [v], __ATOMIC_RELAXED) == 0)
+                            __atomic_store_n (&is_fast [v], (unsigned char) 2, __ATOMIC_RELAXED) ;
+                    }
+                }
+                #pragma omp for schedule(static)
+                for (int u = 1 ; u < n_rhs ; u++) {
+                    if (is_fast [u] == 2)
+                        is_fast [u] = 1 ;
+                }
+            }
+            return ;
+        }
+    }
+#endif
     for (int u = 1 ; u < n_rhs ; u++) {
         if (is_fast [u] != 1)
             continue ;
@@ -2776,14 +3017,16 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
 
     sc->tick++ ;
 
-    /* 1. Check 16-entry LRU cache for exact match OR tight superset match */
+    /* 1. Check adaptive LRU cache for exact match OR tight superset match */
+    int cache_slots = (sc->max_cache_slots > 0 && sc->max_cache_slots <= KLU_SUB_CACHE_SIZE)
+                    ? sc->max_cache_slots : KLU_SUB_CACHE_SIZE ;
     int lru_slot = 0 ;
     unsigned long long lru_best = ~0ULL ;
     int sup_limit = (int) (1.25 * (double) nF) + 32 ;
     if (sup_limit > max_nF) sup_limit = max_nF ;
     KLUsubEntry *best_sup = NULL ;
 
-    for (int s = 0 ; s < KLU_SUB_CACHE_SIZE ; s++) {
+    for (int s = 0 ; s < cache_slots ; s++) {
         KLUsubEntry *e = &sc->entries [s] ;
         if (e->valid) {
             if (e->hash == h && e->nF == nF &&
@@ -2858,7 +3101,7 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
             /* Re-check cache for the union set before allocating a duplicate! */
             int union_sup_lim = (int) (1.25 * (double) nF) + 32 ;
             if (union_sup_lim > max_nF) union_sup_lim = max_nF ;
-            for (int s = 0 ; s < KLU_SUB_CACHE_SIZE ; s++) {
+            for (int s = 0 ; s < cache_slots ; s++) {
                 KLUsubEntry *eu = &sc->entries [s] ;
                 if (!eu->valid) continue ;
                 if (eu->hash == h && eu->nF == nF &&
@@ -2911,44 +3154,127 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
         e->rail_node [r] = rail_nodes [r] ;
         e->rail_br_col [r] = -1 ;
     }
-    for (int j = 0 ; j < n && nr > 0 ; j++) {
+    int found_rails = 0 ;
+    for (int j = 0 ; j < n && found_rails < nr ; j++) {
         int rn = (int) map [j + 1] ;
         for (int r = 0 ; r < nr ; r++) {
-            if (rn == rail_nodes [r])
+            if (rn == rail_nodes [r] && rail_klu_row [r] < 0) {
                 rail_klu_row [r] = j ;
+                found_rails++ ;
+            }
         }
     }
 
     int sub_nz = 0, bnd_nz = 0 ;
-    for (int j = 0 ; j < n ; j++) {
-        int p0 = Ap [j], p1 = Ap [j + 1] ;
-        int col_rhs = (int) map [j + 1] ;
-        /* Skip branch-current columns (is_rail && col != rail_node) when counting rail row */
-        int col_is_rail_br = (is_rail && col_rhs > 0 && col_rhs < n_rhs && is_rail [col_rhs]) ? 1 : 0 ;
-        if (col_is_rail_br) {
-            for (int r = 0 ; r < nr ; r++) {
-                if (col_rhs == rail_nodes [r]) { col_is_rail_br = 0 ; break ; }
+    int prep_nt = 1 ;
+    int *t_sub_off = NULL, *t_bnd_off = NULL, *t_rail_off = NULL ;
+#ifdef USE_OMP
+    if (klu_sub_use_par (sc, n)) {
+        int cand_nt = klu_sub_par_threads (n, 8192) ;
+        if (cand_nt > 1) {
+            if (cand_nt > 64) cand_nt = 64 ;
+            t_sub_off  = (int *) calloc ((size_t) (cand_nt + 1), sizeof (int)) ;
+            t_bnd_off  = (int *) calloc ((size_t) (cand_nt + 1), sizeof (int)) ;
+            t_rail_off = (int *) calloc ((size_t) (cand_nt + 1) * KLU_SUB_MAX_RAILS, sizeof (int)) ;
+            if (t_sub_off && t_bnd_off && t_rail_off)
+                prep_nt = cand_nt ;
+            else {
+                free (t_sub_off) ; free (t_bnd_off) ; free (t_rail_off) ;
+                t_sub_off = t_bnd_off = t_rail_off = NULL ;
             }
         }
-        if (sub_idx [j] >= 0) {
-            for (int p = p0 ; p < p1 ; p++) {
-                int row = Ai [p] ;
-                if (sub_idx [row] >= 0)
-                    sub_nz++ ;
-                if (!col_is_rail_br) {
+    }
+#endif
+    if (prep_nt > 1) {
+#ifdef USE_OMP
+        #pragma omp parallel num_threads(prep_nt)
+        {
+            ngspice_heal_thread_affinity () ;
+            int tid = omp_get_thread_num () ;
+            int j0 = (int) ((long long) tid * (long long) n / (long long) prep_nt) ;
+            int j1 = (int) ((long long) (tid + 1) * (long long) n / (long long) prep_nt) ;
+            int l_sub = 0, l_bnd = 0 ;
+            int l_rail [KLU_SUB_MAX_RAILS] = {0} ;
+            for (int j = j0 ; j < j1 ; j++) {
+                int p0 = Ap [j], p1 = Ap [j + 1] ;
+                int col_rhs = (int) map [j + 1] ;
+                int col_is_rail_br = (is_rail && col_rhs > 0 && col_rhs < n_rhs && is_rail [col_rhs]) ? 1 : 0 ;
+                if (col_is_rail_br) {
                     for (int r = 0 ; r < nr ; r++) {
-                        if (row == rail_klu_row [r]) { rail_cnt [r]++ ; break ; }
+                        if (col_rhs == rail_nodes [r]) { col_is_rail_br = 0 ; break ; }
+                    }
+                }
+                if (sub_idx [j] >= 0) {
+                    for (int p = p0 ; p < p1 ; p++) {
+                        int row = Ai [p] ;
+                        if (sub_idx [row] >= 0)
+                            l_sub++ ;
+                        if (!col_is_rail_br && nr > 0) {
+                            for (int r = 0 ; r < nr ; r++) {
+                                if (row == rail_klu_row [r]) { l_rail [r]++ ; break ; }
+                            }
+                        }
+                    }
+                } else {
+                    for (int p = p0 ; p < p1 ; p++) {
+                        int row = Ai [p] ;
+                        if (sub_idx [row] >= 0)
+                            l_bnd++ ;
+                        if (!col_is_rail_br && nr > 0) {
+                            for (int r = 0 ; r < nr ; r++) {
+                                if (row == rail_klu_row [r]) { l_rail [r]++ ; break ; }
+                            }
+                        }
                     }
                 }
             }
-        } else {
-            for (int p = p0 ; p < p1 ; p++) {
-                int row = Ai [p] ;
-                if (sub_idx [row] >= 0)
-                    bnd_nz++ ;
-                if (!col_is_rail_br) {
-                    for (int r = 0 ; r < nr ; r++) {
-                        if (row == rail_klu_row [r]) { rail_cnt [r]++ ; break ; }
+            t_sub_off [tid + 1] = l_sub ;
+            t_bnd_off [tid + 1] = l_bnd ;
+            for (int r = 0 ; r < nr ; r++)
+                t_rail_off [(tid + 1) * KLU_SUB_MAX_RAILS + r] = l_rail [r] ;
+        }
+        for (int t = 0 ; t < prep_nt ; t++) {
+            t_sub_off [t + 1] += t_sub_off [t] ;
+            t_bnd_off [t + 1] += t_bnd_off [t] ;
+            for (int r = 0 ; r < nr ; r++)
+                t_rail_off [(t + 1) * KLU_SUB_MAX_RAILS + r] += t_rail_off [t * KLU_SUB_MAX_RAILS + r] ;
+        }
+        sub_nz = t_sub_off [prep_nt] ;
+        bnd_nz = t_bnd_off [prep_nt] ;
+        for (int r = 0 ; r < nr ; r++)
+            rail_cnt [r] = t_rail_off [prep_nt * KLU_SUB_MAX_RAILS + r] ;
+#endif
+    } else {
+        for (int j = 0 ; j < n ; j++) {
+            int p0 = Ap [j], p1 = Ap [j + 1] ;
+            int col_rhs = (int) map [j + 1] ;
+            /* Skip branch-current columns (is_rail && col != rail_node) when counting rail row */
+            int col_is_rail_br = (is_rail && col_rhs > 0 && col_rhs < n_rhs && is_rail [col_rhs]) ? 1 : 0 ;
+            if (col_is_rail_br) {
+                for (int r = 0 ; r < nr ; r++) {
+                    if (col_rhs == rail_nodes [r]) { col_is_rail_br = 0 ; break ; }
+                }
+            }
+            if (sub_idx [j] >= 0) {
+                for (int p = p0 ; p < p1 ; p++) {
+                    int row = Ai [p] ;
+                    if (sub_idx [row] >= 0)
+                        sub_nz++ ;
+                    if (!col_is_rail_br) {
+                        for (int r = 0 ; r < nr ; r++) {
+                            if (row == rail_klu_row [r]) { rail_cnt [r]++ ; break ; }
+                        }
+                    }
+                }
+            } else {
+                for (int p = p0 ; p < p1 ; p++) {
+                    int row = Ai [p] ;
+                    if (sub_idx [row] >= 0)
+                        bnd_nz++ ;
+                    if (!col_is_rail_br) {
+                        for (int r = 0 ; r < nr ; r++) {
+                            if (row == rail_klu_row [r]) { rail_cnt [r]++ ; break ; }
+                        }
                     }
                 }
             }
@@ -2989,6 +3315,7 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
         !e->BndRow || !e->BndColRhs || !e->BndAxMap ||
         !e->RailFAxMap || !e->RailFColRhs)
     {
+        free (t_sub_off) ; free (t_bnd_off) ; free (t_rail_off) ;
         e->valid = 1 ;
         klu_sub_free_entry (e) ;
         return 0 ;
@@ -3007,87 +3334,182 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
     for (int sf = 0 ; sf < nF ; sf++)
         e->SubDiag [sf] = -1 ;
 
-    int rail_pos [KLU_SUB_MAX_RAILS] ;
-    for (int r = 0 ; r < nr ; r++)
-        rail_pos [r] = e->rail_f_ptr [r] ;
-
     const double * restrict Ax_full = km->KLUmatrixAx ;
     double ** restrict Diag_full = km->KLUmatrixDiag ;
-    int sp = 0, bp = 0 ;
-    for (int j = 0 ; j < n ; j++) {
-        int p0 = Ap [j], p1 = Ap [j + 1] ;
-        int sc_col = sub_idx [j] ;
-        int col_rhs = (int) map [j + 1] ;
-        int col_is_rail_br = (is_rail && col_rhs > 0 && col_rhs < n_rhs && is_rail [col_rhs]) ? 1 : 0 ;
-        if (col_is_rail_br) {
-            for (int r = 0 ; r < nr ; r++) {
-                if (col_rhs == rail_nodes [r]) { col_is_rail_br = 0 ; break ; }
-            }
-        }
-        if (sc_col >= 0) {
-            e->SubAp [sc_col] = sp ;
-            for (int p = p0 ; p < p1 ; p++) {
-                int row = Ai [p] ;
-                int sr = sub_idx [row] ;
-                if (sr >= 0) {
-                    e->SubAi [sp] = sr ;
-                    e->SubAxMap [sp] = p ;
-                    if (sr == sc_col)
-                        e->SubDiag [sc_col] = sp ;
-                    sp++ ;
-                } else if (use_wake_scale) {
-                    int row_rhs = (int) map [row + 1] ;
-                    if (row_rhs > 0 && row_rhs < n_rhs && (!is_rail || !is_rail [row_rhs])) {
-                        double aij = fabs (Ax_full [p]) ;
-                        if (aij > 0.0) {
-                            double aii = (Diag_full && Diag_full [row]) ? fabs (*Diag_full [row]) : 0.0 ;
-                            double ratio = (aii > 0.0) ? (aij / aii) : 1.0 ;
-                            if (ratio > 1.0) ratio = 1.0 ;
-                            if (ratio > sc->tmp_wake_scale [sc_col]) {
-                                sc->tmp_wake_scale [sc_col] = ratio ;
-                                sc->tmp_wake_mark [sc_col] = 1 ;
+    if (prep_nt > 1) {
+#ifdef USE_OMP
+        #pragma omp parallel num_threads(prep_nt)
+        {
+            ngspice_heal_thread_affinity () ;
+            int tid = omp_get_thread_num () ;
+            int j0 = (int) ((long long) tid * (long long) n / (long long) prep_nt) ;
+            int j1 = (int) ((long long) (tid + 1) * (long long) n / (long long) prep_nt) ;
+            int sp = t_sub_off [tid] ;
+            int bp = t_bnd_off [tid] ;
+            int rpos [KLU_SUB_MAX_RAILS] ;
+            for (int r = 0 ; r < nr ; r++)
+                rpos [r] = e->rail_f_ptr [r] + t_rail_off [tid * KLU_SUB_MAX_RAILS + r] ;
+            for (int j = j0 ; j < j1 ; j++) {
+                int p0 = Ap [j], p1 = Ap [j + 1] ;
+                int sc_col = sub_idx [j] ;
+                int col_rhs = (int) map [j + 1] ;
+                int col_is_rail_br = (is_rail && col_rhs > 0 && col_rhs < n_rhs && is_rail [col_rhs]) ? 1 : 0 ;
+                if (col_is_rail_br) {
+                    for (int r = 0 ; r < nr ; r++) {
+                        if (col_rhs == rail_nodes [r]) { col_is_rail_br = 0 ; break ; }
+                    }
+                }
+                if (sc_col >= 0) {
+                    e->SubAp [sc_col] = sp ;
+                    for (int p = p0 ; p < p1 ; p++) {
+                        int row = Ai [p] ;
+                        int sr = sub_idx [row] ;
+                        if (sr >= 0) {
+                            e->SubAi [sp] = sr ;
+                            e->SubAxMap [sp] = p ;
+                            if (sr == sc_col)
+                                e->SubDiag [sc_col] = sp ;
+                            sp++ ;
+                        } else if (use_wake_scale) {
+                            int row_rhs = (int) map [row + 1] ;
+                            if (row_rhs > 0 && row_rhs < n_rhs && (!is_rail || !is_rail [row_rhs])) {
+                                double aij = fabs (Ax_full [p]) ;
+                                if (aij > 0.0) {
+                                    double aii = (Diag_full && Diag_full [row]) ? fabs (*Diag_full [row]) : 0.0 ;
+                                    double ratio = (aii > 0.0) ? (aij / aii) : 1.0 ;
+                                    if (ratio > 1.0) ratio = 1.0 ;
+                                    if (ratio > sc->tmp_wake_scale [sc_col]) {
+                                        sc->tmp_wake_scale [sc_col] = ratio ;
+                                        sc->tmp_wake_mark [sc_col] = 1 ;
+                                    }
+                                }
+                            }
+                        }
+                        if (!col_is_rail_br && nr > 0) {
+                            for (int r = 0 ; r < nr ; r++) {
+                                if (row == rail_klu_row [r]) {
+                                    int rp = rpos [r]++ ;
+                                    e->RailFAxMap [rp] = p ;
+                                    e->RailFColRhs [rp] = col_rhs ;
+                                    break ;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    int col_is_rail = (is_rail && col_rhs > 0 && col_rhs < n_rhs && is_rail [col_rhs]) ? 1 : 0 ;
+                    for (int p = p0 ; p < p1 ; p++) {
+                        int row = Ai [p] ;
+                        int sr = sub_idx [row] ;
+                        if (sr >= 0) {
+                            e->BndRow [bp] = sr ;
+                            e->BndColRhs [bp] = col_rhs ;
+                            e->BndAxMap [bp] = p ;
+                            bp++ ;
+                            if (!use_wake_scale && !col_is_rail)
+                                __atomic_store_n (&sc->tmp_wake_mark [sr], (unsigned char) 1, __ATOMIC_RELAXED) ;
+                        }
+                        if (!col_is_rail_br && nr > 0) {
+                            for (int r = 0 ; r < nr ; r++) {
+                                if (row == rail_klu_row [r]) {
+                                    int rp = rpos [r]++ ;
+                                    e->RailFAxMap [rp] = p ;
+                                    e->RailFColRhs [rp] = col_rhs ;
+                                    break ;
+                                }
                             }
                         }
                     }
                 }
-                if (!col_is_rail_br) {
-                    for (int r = 0 ; r < nr ; r++) {
-                        if (row == rail_klu_row [r]) {
-                            int rp = rail_pos [r]++ ;
-                            e->RailFAxMap [rp] = p ;
-                            e->RailFColRhs [rp] = col_rhs ;
-                            break ;
+            }
+        }
+#endif
+        e->SubAp [nF] = sub_nz ;
+        free (t_sub_off) ; free (t_bnd_off) ; free (t_rail_off) ;
+    } else {
+        int rail_pos [KLU_SUB_MAX_RAILS] ;
+        for (int r = 0 ; r < nr ; r++)
+            rail_pos [r] = e->rail_f_ptr [r] ;
+
+        int sp = 0, bp = 0 ;
+        for (int j = 0 ; j < n ; j++) {
+            int p0 = Ap [j], p1 = Ap [j + 1] ;
+            int sc_col = sub_idx [j] ;
+            int col_rhs = (int) map [j + 1] ;
+            int col_is_rail_br = (is_rail && col_rhs > 0 && col_rhs < n_rhs && is_rail [col_rhs]) ? 1 : 0 ;
+            if (col_is_rail_br) {
+                for (int r = 0 ; r < nr ; r++) {
+                    if (col_rhs == rail_nodes [r]) { col_is_rail_br = 0 ; break ; }
+                }
+            }
+            if (sc_col >= 0) {
+                e->SubAp [sc_col] = sp ;
+                for (int p = p0 ; p < p1 ; p++) {
+                    int row = Ai [p] ;
+                    int sr = sub_idx [row] ;
+                    if (sr >= 0) {
+                        e->SubAi [sp] = sr ;
+                        e->SubAxMap [sp] = p ;
+                        if (sr == sc_col)
+                            e->SubDiag [sc_col] = sp ;
+                        sp++ ;
+                    } else if (use_wake_scale) {
+                        int row_rhs = (int) map [row + 1] ;
+                        if (row_rhs > 0 && row_rhs < n_rhs && (!is_rail || !is_rail [row_rhs])) {
+                            double aij = fabs (Ax_full [p]) ;
+                            if (aij > 0.0) {
+                                double aii = (Diag_full && Diag_full [row]) ? fabs (*Diag_full [row]) : 0.0 ;
+                                double ratio = (aii > 0.0) ? (aij / aii) : 1.0 ;
+                                if (ratio > 1.0) ratio = 1.0 ;
+                                if (ratio > sc->tmp_wake_scale [sc_col]) {
+                                    sc->tmp_wake_scale [sc_col] = ratio ;
+                                    sc->tmp_wake_mark [sc_col] = 1 ;
+                                }
+                            }
+                        }
+                    }
+                    if (!col_is_rail_br) {
+                        for (int r = 0 ; r < nr ; r++) {
+                            if (row == rail_klu_row [r]) {
+                                int rp = rail_pos [r]++ ;
+                                e->RailFAxMap [rp] = p ;
+                                e->RailFColRhs [rp] = col_rhs ;
+                                break ;
+                            }
                         }
                     }
                 }
-            }
-        } else {
-            int col_is_rail = (is_rail && col_rhs > 0 && col_rhs < n_rhs && is_rail [col_rhs]) ? 1 : 0 ;
-            for (int p = p0 ; p < p1 ; p++) {
-                int row = Ai [p] ;
-                int sr = sub_idx [row] ;
-                if (sr >= 0) {
-                    e->BndRow [bp] = sr ;
-                    e->BndColRhs [bp] = col_rhs ;
-                    e->BndAxMap [bp] = p ;
-                    bp++ ;
-                    if (!use_wake_scale && !col_is_rail)
-                        sc->tmp_wake_mark [sr] = 1 ;
-                }
-                if (!col_is_rail_br) {
-                    for (int r = 0 ; r < nr ; r++) {
-                        if (row == rail_klu_row [r]) {
-                            int rp = rail_pos [r]++ ;
-                            e->RailFAxMap [rp] = p ;
-                            e->RailFColRhs [rp] = col_rhs ;
-                            break ;
+            } else {
+                int col_is_rail = (is_rail && col_rhs > 0 && col_rhs < n_rhs && is_rail [col_rhs]) ? 1 : 0 ;
+                for (int p = p0 ; p < p1 ; p++) {
+                    int row = Ai [p] ;
+                    int sr = sub_idx [row] ;
+                    if (sr >= 0) {
+                        e->BndRow [bp] = sr ;
+                        e->BndColRhs [bp] = col_rhs ;
+                        e->BndAxMap [bp] = p ;
+                        bp++ ;
+                        if (!use_wake_scale && !col_is_rail)
+                            sc->tmp_wake_mark [sr] = 1 ;
+                    }
+                    if (!col_is_rail_br) {
+                        for (int r = 0 ; r < nr ; r++) {
+                            if (row == rail_klu_row [r]) {
+                                int rp = rail_pos [r]++ ;
+                                e->RailFAxMap [rp] = p ;
+                                e->RailFColRhs [rp] = col_rhs ;
+                                break ;
+                            }
                         }
                     }
                 }
             }
         }
+        e->SubAp [nF] = sp ;
     }
-    e->SubAp [nF] = sp ;
+
+    if (sc->mt_enable && (sub_nz + bnd_nz) >= sc->par_nz_thresh)
+        klu_sub_build_csr (e) ;
 
     int n_wake = 0 ;
     for (int sf = 0 ; sf < nF ; sf++)
@@ -3112,7 +3534,14 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
 
     klu_defaults (&e->Common) ;
     e->Common.memgrow = km->KLUmatrixCommon->memgrow ;
+#ifdef USE_OMP
+    int prev_st_ana = g_klu_dd_sub_threads ;
+    g_klu_dd_sub_threads = (nF < 4096) ? 1 : 0 ;
+#endif
     e->Symbolic = klu_analyze (nF, e->SubAp, e->SubAi, &e->Common) ;
+#ifdef USE_OMP
+    g_klu_dd_sub_threads = prev_st_ana ;
+#endif
     if (!e->Symbolic) {
         e->valid = 1 ;
         klu_sub_free_entry (e) ;
@@ -3144,6 +3573,173 @@ SMPkluSubGetCachedLu (SMPmatrix *Matrix, double *lu_ag0_out, double *lu_gmin_out
     return 1 ;
 }
 
+static void
+klu_sub_refresh_base (KLUmatrix *km, KLUsubCache *sc, KLUsubEntry *e,
+                      const double * restrict res_base, const double * restrict cap_unit,
+                      const double * restrict lat_dc, const double * restrict lat_cap,
+                      double ag0)
+{
+    int snz = e->sub_nz ;
+    int bnz = e->bnd_nz ;
+    int rtot = (e->n_rails > 0) ? e->rail_f_ptr [e->n_rails] : 0 ;
+    int has_lat = (lat_dc != NULL && lat_cap != NULL) ? 1 : 0 ;
+    int flags = (res_base != NULL ? 1 : 0) | (cap_unit != NULL ? 2 : 0) | (has_lat ? 4 : 0) ;
+
+    if (e->base_valid && e->base_ag0 == ag0 &&
+        e->base_lat_ops == km->KLUmatrixLatentOps &&
+        e->base_lat_cnt == km->KLUmatrixLatentCount &&
+        e->base_flags == flags)
+    {
+        return ;
+    }
+
+    const int * restrict smap = e->SubAxMap ;
+    const int * restrict bmap = e->BndAxMap ;
+    const int * restrict rmap = e->RailFAxMap ;
+    double * restrict sbase = e->SubBaseAx ;
+    double * restrict bbase = e->BndBaseAx ;
+    double * restrict rbase = e->RailBaseAx ;
+    int tot_nz = snz + bnz + rtot ;
+
+#ifdef USE_OMP
+    if (klu_sub_use_par (sc, tot_nz)) {
+        int nt = klu_sub_par_threads (tot_nz, 4096) ;
+        if (nt > 1) {
+            #pragma omp parallel num_threads(nt)
+            {
+                ngspice_heal_thread_affinity () ;
+                if (has_lat) {
+                    if (res_base && cap_unit) {
+                        #pragma omp for schedule(static) nowait
+                        for (int k = 0 ; k < snz ; k++) {
+                            int p = smap [k] ;
+                            sbase [k] = (res_base [p] + lat_dc [p]) + ag0 * (cap_unit [p] + lat_cap [p]) ;
+                        }
+                        #pragma omp for schedule(static) nowait
+                        for (int k = 0 ; k < bnz ; k++) {
+                            int p = bmap [k] ;
+                            bbase [k] = (res_base [p] + lat_dc [p]) + ag0 * (cap_unit [p] + lat_cap [p]) ;
+                        }
+                        #pragma omp for schedule(static) nowait
+                        for (int k = 0 ; k < rtot ; k++) {
+                            int p = rmap [k] ;
+                            rbase [k] = (res_base [p] + lat_dc [p]) + ag0 * (cap_unit [p] + lat_cap [p]) ;
+                        }
+                    } else if (res_base) {
+                        #pragma omp for schedule(static) nowait
+                        for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = (res_base [p] + lat_dc [p]) + ag0 * lat_cap [p] ; }
+                        #pragma omp for schedule(static) nowait
+                        for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = (res_base [p] + lat_dc [p]) + ag0 * lat_cap [p] ; }
+                        #pragma omp for schedule(static) nowait
+                        for (int k = 0 ; k < rtot ; k++) { int p = rmap [k] ; rbase [k] = (res_base [p] + lat_dc [p]) + ag0 * lat_cap [p] ; }
+                    } else if (cap_unit) {
+                        #pragma omp for schedule(static) nowait
+                        for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = lat_dc [p] + ag0 * (cap_unit [p] + lat_cap [p]) ; }
+                        #pragma omp for schedule(static) nowait
+                        for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = lat_dc [p] + ag0 * (cap_unit [p] + lat_cap [p]) ; }
+                        #pragma omp for schedule(static) nowait
+                        for (int k = 0 ; k < rtot ; k++) { int p = rmap [k] ; rbase [k] = lat_dc [p] + ag0 * (cap_unit [p] + lat_cap [p]) ; }
+                    } else {
+                        #pragma omp for schedule(static) nowait
+                        for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = lat_dc [p] + ag0 * lat_cap [p] ; }
+                        #pragma omp for schedule(static) nowait
+                        for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = lat_dc [p] + ag0 * lat_cap [p] ; }
+                        #pragma omp for schedule(static) nowait
+                        for (int k = 0 ; k < rtot ; k++) { int p = rmap [k] ; rbase [k] = lat_dc [p] + ag0 * lat_cap [p] ; }
+                    }
+                } else if (res_base && cap_unit) {
+                    #pragma omp for schedule(static) nowait
+                    for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = res_base [p] + ag0 * cap_unit [p] ; }
+                    #pragma omp for schedule(static) nowait
+                    for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = res_base [p] + ag0 * cap_unit [p] ; }
+                    #pragma omp for schedule(static) nowait
+                    for (int k = 0 ; k < rtot ; k++) { int p = rmap [k] ; rbase [k] = res_base [p] + ag0 * cap_unit [p] ; }
+                } else if (res_base) {
+                    #pragma omp for schedule(static) nowait
+                    for (int k = 0 ; k < snz ; k++) sbase [k] = res_base [smap [k]] ;
+                    #pragma omp for schedule(static) nowait
+                    for (int k = 0 ; k < bnz ; k++) bbase [k] = res_base [bmap [k]] ;
+                    #pragma omp for schedule(static) nowait
+                    for (int k = 0 ; k < rtot ; k++) rbase [k] = res_base [rmap [k]] ;
+                } else if (cap_unit) {
+                    #pragma omp for schedule(static) nowait
+                    for (int k = 0 ; k < snz ; k++) sbase [k] = ag0 * cap_unit [smap [k]] ;
+                    #pragma omp for schedule(static) nowait
+                    for (int k = 0 ; k < bnz ; k++) bbase [k] = ag0 * cap_unit [bmap [k]] ;
+                    #pragma omp for schedule(static) nowait
+                    for (int k = 0 ; k < rtot ; k++) rbase [k] = ag0 * cap_unit [rmap [k]] ;
+                } else {
+                    #pragma omp for schedule(static) nowait
+                    for (int k = 0 ; k < snz ; k++) sbase [k] = 0.0 ;
+                    #pragma omp for schedule(static) nowait
+                    for (int k = 0 ; k < bnz ; k++) bbase [k] = 0.0 ;
+                    #pragma omp for schedule(static) nowait
+                    for (int k = 0 ; k < rtot ; k++) rbase [k] = 0.0 ;
+                }
+            }
+            e->base_ag0 = ag0 ;
+            e->base_lat_ops = km->KLUmatrixLatentOps ;
+            e->base_lat_cnt = km->KLUmatrixLatentCount ;
+            e->base_flags = flags ;
+            e->base_valid = 1 ;
+            return ;
+        }
+    }
+#else
+    (void) sc ; (void) tot_nz ;
+#endif
+
+    if (has_lat) {
+        if (res_base && cap_unit) {
+            for (int k = 0 ; k < snz ; k++) {
+                int p = smap [k] ;
+                sbase [k] = (res_base [p] + lat_dc [p]) + ag0 * (cap_unit [p] + lat_cap [p]) ;
+            }
+            for (int k = 0 ; k < bnz ; k++) {
+                int p = bmap [k] ;
+                bbase [k] = (res_base [p] + lat_dc [p]) + ag0 * (cap_unit [p] + lat_cap [p]) ;
+            }
+            for (int k = 0 ; k < rtot ; k++) {
+                int p = rmap [k] ;
+                rbase [k] = (res_base [p] + lat_dc [p]) + ag0 * (cap_unit [p] + lat_cap [p]) ;
+            }
+        } else if (res_base) {
+            for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = (res_base [p] + lat_dc [p]) + ag0 * lat_cap [p] ; }
+            for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = (res_base [p] + lat_dc [p]) + ag0 * lat_cap [p] ; }
+            for (int k = 0 ; k < rtot ; k++) { int p = rmap [k] ; rbase [k] = (res_base [p] + lat_dc [p]) + ag0 * lat_cap [p] ; }
+        } else if (cap_unit) {
+            for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = lat_dc [p] + ag0 * (cap_unit [p] + lat_cap [p]) ; }
+            for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = lat_dc [p] + ag0 * (cap_unit [p] + lat_cap [p]) ; }
+            for (int k = 0 ; k < rtot ; k++) { int p = rmap [k] ; rbase [k] = lat_dc [p] + ag0 * (cap_unit [p] + lat_cap [p]) ; }
+        } else {
+            for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = lat_dc [p] + ag0 * lat_cap [p] ; }
+            for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = lat_dc [p] + ag0 * lat_cap [p] ; }
+            for (int k = 0 ; k < rtot ; k++) { int p = rmap [k] ; rbase [k] = lat_dc [p] + ag0 * lat_cap [p] ; }
+        }
+    } else if (res_base && cap_unit) {
+        for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = res_base [p] + ag0 * cap_unit [p] ; }
+        for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = res_base [p] + ag0 * cap_unit [p] ; }
+        for (int k = 0 ; k < rtot ; k++) { int p = rmap [k] ; rbase [k] = res_base [p] + ag0 * cap_unit [p] ; }
+    } else if (res_base) {
+        for (int k = 0 ; k < snz ; k++) sbase [k] = res_base [smap [k]] ;
+        for (int k = 0 ; k < bnz ; k++) bbase [k] = res_base [bmap [k]] ;
+        for (int k = 0 ; k < rtot ; k++) rbase [k] = res_base [rmap [k]] ;
+    } else if (cap_unit) {
+        for (int k = 0 ; k < snz ; k++) sbase [k] = ag0 * cap_unit [smap [k]] ;
+        for (int k = 0 ; k < bnz ; k++) bbase [k] = ag0 * cap_unit [bmap [k]] ;
+        for (int k = 0 ; k < rtot ; k++) rbase [k] = ag0 * cap_unit [rmap [k]] ;
+    } else {
+        memset (sbase, 0, (size_t) snz * sizeof (double)) ;
+        memset (bbase, 0, (size_t) bnz * sizeof (double)) ;
+        memset (rbase, 0, (size_t) rtot * sizeof (double)) ;
+    }
+    e->base_ag0 = ag0 ;
+    e->base_lat_ops = km->KLUmatrixLatentOps ;
+    e->base_lat_cnt = km->KLUmatrixLatentCount ;
+    e->base_flags = flags ;
+    e->base_valid = 1 ;
+}
+
 void
 SMPkluSubInitLoad (SMPmatrix *Matrix, double * restrict ax_main, double * restrict rhs_main,
                    const double * restrict res_base, const double * restrict cap_unit,
@@ -3159,108 +3755,84 @@ SMPkluSubInitLoad (SMPmatrix *Matrix, double * restrict ax_main, double * restri
 
     const int * restrict smap = e->SubAxMap ;
     const int * restrict bmap = e->BndAxMap ;
+    const int * restrict rmap = e->RailFAxMap ;
     const int * restrict frhs = e->SubToRhs ;
     int snz = e->sub_nz ;
     int bnz = e->bnd_nz ;
     int nF  = e->nF ;
     int rtot = (e->n_rails > 0) ? e->rail_f_ptr [e->n_rails] : 0 ;
-    int has_lat = (lat_dc != NULL && lat_cap != NULL) ? 1 : 0 ;
-    int flags = (res_base != NULL ? 1 : 0) | (cap_unit != NULL ? 2 : 0) | (has_lat ? 4 : 0) ;
 
     /* Cache linear+latent base values per (ag0, latent_ops, flags) so Newton iters 2..K
      * scatter from ONE contiguous L1/L2 buffer instead of 4 scattered full-matrix arrays! */
-    double * restrict sbase = e->SubBaseAx ;
-    double * restrict bbase = e->BndBaseAx ;
-    double * restrict rbase = e->RailBaseAx ;
-    if (!e->base_valid || e->base_ag0 != ag0 ||
-        e->base_lat_ops != km->KLUmatrixLatentOps ||
-        e->base_lat_cnt != km->KLUmatrixLatentCount ||
-        e->base_flags != flags)
-    {
-        if (has_lat) {
-            if (res_base && cap_unit) {
-                for (int k = 0 ; k < snz ; k++) {
-                    int p = smap [k] ;
-                    sbase [k] = (res_base [p] + lat_dc [p]) + ag0 * (cap_unit [p] + lat_cap [p]) ;
-                }
-                for (int k = 0 ; k < bnz ; k++) {
-                    int p = bmap [k] ;
-                    bbase [k] = (res_base [p] + lat_dc [p]) + ag0 * (cap_unit [p] + lat_cap [p]) ;
-                }
-                for (int k = 0 ; k < rtot ; k++) {
-                    int p = e->RailFAxMap [k] ;
-                    rbase [k] = (res_base [p] + lat_dc [p]) + ag0 * (cap_unit [p] + lat_cap [p]) ;
-                }
-            } else if (res_base) {
-                for (int k = 0 ; k < snz ; k++) {
-                    int p = smap [k] ;
-                    sbase [k] = (res_base [p] + lat_dc [p]) + ag0 * lat_cap [p] ;
-                }
-                for (int k = 0 ; k < bnz ; k++) {
-                    int p = bmap [k] ;
-                    bbase [k] = (res_base [p] + lat_dc [p]) + ag0 * lat_cap [p] ;
-                }
-                for (int k = 0 ; k < rtot ; k++) {
-                    int p = e->RailFAxMap [k] ;
-                    rbase [k] = (res_base [p] + lat_dc [p]) + ag0 * lat_cap [p] ;
-                }
-            } else if (cap_unit) {
-                for (int k = 0 ; k < snz ; k++) {
-                    int p = smap [k] ;
-                    sbase [k] = lat_dc [p] + ag0 * (cap_unit [p] + lat_cap [p]) ;
-                }
-                for (int k = 0 ; k < bnz ; k++) {
-                    int p = bmap [k] ;
-                    bbase [k] = lat_dc [p] + ag0 * (cap_unit [p] + lat_cap [p]) ;
-                }
-                for (int k = 0 ; k < rtot ; k++) {
-                    int p = e->RailFAxMap [k] ;
-                    rbase [k] = lat_dc [p] + ag0 * (cap_unit [p] + lat_cap [p]) ;
-                }
-            } else {
-                for (int k = 0 ; k < snz ; k++) {
-                    int p = smap [k] ;
-                    sbase [k] = lat_dc [p] + ag0 * lat_cap [p] ;
-                }
-                for (int k = 0 ; k < bnz ; k++) {
-                    int p = bmap [k] ;
-                    bbase [k] = lat_dc [p] + ag0 * lat_cap [p] ;
-                }
-                for (int k = 0 ; k < rtot ; k++) {
-                    int p = e->RailFAxMap [k] ;
-                    rbase [k] = lat_dc [p] + ag0 * lat_cap [p] ;
+    klu_sub_refresh_base (km, sc, e, res_base, cap_unit, lat_dc, lat_cap, ag0) ;
+
+    const double * restrict sbase = e->SubBaseAx ;
+    const double * restrict bbase = e->BndBaseAx ;
+    const double * restrict rbase = e->RailBaseAx ;
+
+#ifdef USE_OMP
+    int tot_work = snz + bnz + rtot + nF ;
+    if (klu_sub_use_par (sc, tot_work)) {
+        int nt = klu_sub_par_threads (tot_work, 4096) ;
+        if (nt > 1) {
+            #pragma omp parallel num_threads(nt)
+            {
+                ngspice_heal_thread_affinity () ;
+                #pragma omp for schedule(static) nowait
+                for (int k = 0 ; k < snz ; k++)
+                    ax_main [smap [k]] = sbase [k] ;
+                #pragma omp for schedule(static) nowait
+                for (int k = 0 ; k < bnz ; k++)
+                    ax_main [bmap [k]] = bbase [k] ;
+                #pragma omp for schedule(static) nowait
+                for (int k = 0 ; k < rtot ; k++)
+                    ax_main [rmap [k]] = rbase [k] ;
+
+                if (lat_rhs_dc && lat_rhs_cap) {
+                    if (cap_rhs) {
+                        #pragma omp for schedule(static) nowait
+                        for (int sf = 0 ; sf < nF ; sf++) {
+                            int f = frhs [sf] ;
+                            rhs_main [f] = cap_rhs [f] + lat_rhs_dc [f] + ag0 * lat_rhs_cap [f] ;
+                        }
+                    } else {
+                        #pragma omp for schedule(static) nowait
+                        for (int sf = 0 ; sf < nF ; sf++) {
+                            int f = frhs [sf] ;
+                            rhs_main [f] = lat_rhs_dc [f] + ag0 * lat_rhs_cap [f] ;
+                        }
+                    }
+                } else if (cap_rhs) {
+                    #pragma omp for schedule(static) nowait
+                    for (int sf = 0 ; sf < nF ; sf++) {
+                        int f = frhs [sf] ;
+                        rhs_main [f] = cap_rhs [f] ;
+                    }
+                } else {
+                    #pragma omp for schedule(static) nowait
+                    for (int sf = 0 ; sf < nF ; sf++)
+                        rhs_main [frhs [sf]] = 0.0 ;
                 }
             }
-        } else if (res_base && cap_unit) {
-            for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = res_base [p] + ag0 * cap_unit [p] ; }
-            for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = res_base [p] + ag0 * cap_unit [p] ; }
-            for (int k = 0 ; k < rtot ; k++) { int p = e->RailFAxMap [k] ; rbase [k] = res_base [p] + ag0 * cap_unit [p] ; }
-        } else if (res_base) {
-            for (int k = 0 ; k < snz ; k++) sbase [k] = res_base [smap [k]] ;
-            for (int k = 0 ; k < bnz ; k++) bbase [k] = res_base [bmap [k]] ;
-            for (int k = 0 ; k < rtot ; k++) rbase [k] = res_base [e->RailFAxMap [k]] ;
-        } else if (cap_unit) {
-            for (int k = 0 ; k < snz ; k++) sbase [k] = ag0 * cap_unit [smap [k]] ;
-            for (int k = 0 ; k < bnz ; k++) bbase [k] = ag0 * cap_unit [bmap [k]] ;
-            for (int k = 0 ; k < rtot ; k++) rbase [k] = ag0 * cap_unit [e->RailFAxMap [k]] ;
-        } else {
-            memset (sbase, 0, (size_t) snz * sizeof (double)) ;
-            memset (bbase, 0, (size_t) bnz * sizeof (double)) ;
-            memset (rbase, 0, (size_t) rtot * sizeof (double)) ;
+            ax_main [km->KLUmatrixNZ] = 0.0 ;
+            for (int r = 0 ; r < e->n_rails ; r++) {
+                int u = e->rail_node [r] ;
+                double rval = (cap_rhs ? cap_rhs [u] : 0.0) ;
+                if (lat_rhs_dc && lat_rhs_cap)
+                    rval += lat_rhs_dc [u] + ag0 * lat_rhs_cap [u] ;
+                rhs_main [u] = rval ;
+            }
+            return ;
         }
-        e->base_ag0 = ag0 ;
-        e->base_lat_ops = km->KLUmatrixLatentOps ;
-        e->base_lat_cnt = km->KLUmatrixLatentCount ;
-        e->base_flags = flags ;
-        e->base_valid = 1 ;
     }
+#endif
 
     for (int k = 0 ; k < snz ; k++)
         ax_main [smap [k]] = sbase [k] ;
     for (int k = 0 ; k < bnz ; k++)
         ax_main [bmap [k]] = bbase [k] ;
     for (int k = 0 ; k < rtot ; k++)
-        ax_main [e->RailFAxMap [k]] = rbase [k] ;
+        ax_main [rmap [k]] = rbase [k] ;
     ax_main [km->KLUmatrixNZ] = 0.0 ;
 
     /* Initialize ONLY fast RHS entries */
@@ -3308,67 +3880,79 @@ SMPkluSubInitLoadRhsOnly (SMPmatrix *Matrix, double * restrict rhs_main,
     KLUsubEntry *e = sc ? sc->active : NULL ;
     if (!e) return ;
 
-    const int * restrict smap = e->SubAxMap ;
-    const int * restrict bmap = e->BndAxMap ;
     const int * restrict frhs = e->SubToRhs ;
-    int snz = e->sub_nz ;
     int bnz = e->bnd_nz ;
     int nF  = e->nF ;
-    int rtot = (e->n_rails > 0) ? e->rail_f_ptr [e->n_rails] : 0 ;
-    int has_lat = (lat_dc != NULL && lat_cap != NULL) ? 1 : 0 ;
-    int flags = (res_base != NULL ? 1 : 0) | (cap_unit != NULL ? 2 : 0) | (has_lat ? 4 : 0) ;
 
-    double * restrict sbase = e->SubBaseAx ;
-    double * restrict bbase = e->BndBaseAx ;
-    double * restrict rbase = e->RailBaseAx ;
-    if (!e->base_valid || e->base_ag0 != ag0 ||
-        e->base_lat_ops != km->KLUmatrixLatentOps ||
-        e->base_lat_cnt != km->KLUmatrixLatentCount ||
-        e->base_flags != flags)
-    {
-        if (has_lat) {
-            if (res_base && cap_unit) {
-                for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = (res_base [p] + lat_dc [p]) + ag0 * (cap_unit [p] + lat_cap [p]) ; }
-                for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = (res_base [p] + lat_dc [p]) + ag0 * (cap_unit [p] + lat_cap [p]) ; }
-                for (int k = 0 ; k < rtot ; k++) { int p = e->RailFAxMap [k] ; rbase [k] = (res_base [p] + lat_dc [p]) + ag0 * (cap_unit [p] + lat_cap [p]) ; }
-            } else if (res_base) {
-                for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = (res_base [p] + lat_dc [p]) + ag0 * lat_cap [p] ; }
-                for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = (res_base [p] + lat_dc [p]) + ag0 * lat_cap [p] ; }
-                for (int k = 0 ; k < rtot ; k++) { int p = e->RailFAxMap [k] ; rbase [k] = (res_base [p] + lat_dc [p]) + ag0 * lat_cap [p] ; }
-            } else if (cap_unit) {
-                for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = lat_dc [p] + ag0 * (cap_unit [p] + lat_cap [p]) ; }
-                for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = lat_dc [p] + ag0 * (cap_unit [p] + lat_cap [p]) ; }
-                for (int k = 0 ; k < rtot ; k++) { int p = e->RailFAxMap [k] ; rbase [k] = lat_dc [p] + ag0 * (cap_unit [p] + lat_cap [p]) ; }
-            } else {
-                for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = lat_dc [p] + ag0 * lat_cap [p] ; }
-                for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = lat_dc [p] + ag0 * lat_cap [p] ; }
-                for (int k = 0 ; k < rtot ; k++) { int p = e->RailFAxMap [k] ; rbase [k] = lat_dc [p] + ag0 * lat_cap [p] ; }
-            }
-        } else if (res_base && cap_unit) {
-            for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = res_base [p] + ag0 * cap_unit [p] ; }
-            for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = res_base [p] + ag0 * cap_unit [p] ; }
-            for (int k = 0 ; k < rtot ; k++) { int p = e->RailFAxMap [k] ; rbase [k] = res_base [p] + ag0 * cap_unit [p] ; }
-        } else if (res_base) {
-            for (int k = 0 ; k < snz ; k++) sbase [k] = res_base [smap [k]] ;
-            for (int k = 0 ; k < bnz ; k++) bbase [k] = res_base [bmap [k]] ;
-            for (int k = 0 ; k < rtot ; k++) rbase [k] = res_base [e->RailFAxMap [k]] ;
-        } else if (cap_unit) {
-            for (int k = 0 ; k < snz ; k++) sbase [k] = ag0 * cap_unit [smap [k]] ;
-            for (int k = 0 ; k < bnz ; k++) bbase [k] = ag0 * cap_unit [bmap [k]] ;
-            for (int k = 0 ; k < rtot ; k++) rbase [k] = ag0 * cap_unit [e->RailFAxMap [k]] ;
-        } else {
-            memset (sbase, 0, (size_t) snz * sizeof (double)) ;
-            memset (bbase, 0, (size_t) bnz * sizeof (double)) ;
-            memset (rbase, 0, (size_t) rtot * sizeof (double)) ;
-        }
-        e->base_ag0 = ag0 ;
-        e->base_lat_ops = km->KLUmatrixLatentOps ;
-        e->base_lat_cnt = km->KLUmatrixLatentCount ;
-        e->base_flags = flags ;
-        e->base_valid = 1 ;
-    }
+    klu_sub_refresh_base (km, sc, e, res_base, cap_unit, lat_dc, lat_cap, ag0) ;
 
+    const double * restrict sbase = e->SubBaseAx ;
+    const double * restrict bbase = e->BndBaseAx ;
+    const double * restrict rbase = e->RailBaseAx ;
     double * restrict srhs = e->SubRhs ;
+
+#ifdef USE_OMP
+    int snz = e->sub_nz ;
+    if (klu_sub_use_par (sc, snz + bnz)) {
+        if (!e->csr_built)
+            klu_sub_build_csr (e) ;
+        int nt = klu_sub_par_threads (snz + bnz, 4096) ;
+        if (e->csr_built && nt > 1) {
+            const int * restrict sub_rp   = e->SubRp ;
+            const int * restrict sub_ccol = e->SubCsrCol ;
+            const int * restrict sub_cpos = e->SubCsrPos ;
+            const int * restrict bnd_rp   = e->BndRp ;
+            const int * restrict bnd_ccol = e->BndCsrColRhs ;
+            const int * restrict bnd_bidx = e->BndCsrBaseIdx ;
+            int has_lat_rhs = (lat_rhs_dc != NULL && lat_rhs_cap != NULL) ? 1 : 0 ;
+
+            #pragma omp parallel num_threads(nt)
+            {
+                ngspice_heal_thread_affinity () ;
+                #pragma omp for schedule(guided, 256)
+                for (int sf = 0 ; sf < nF ; sf++) {
+                    int f = frhs [sf] ;
+                    double val = cap_rhs ? cap_rhs [f] : 0.0 ;
+                    if (has_lat_rhs)
+                        val += lat_rhs_dc [f] + ag0 * lat_rhs_cap [f] ;
+                    if (gmin != 0.0)
+                        val -= gmin * xold [f] ;
+                    int sp0 = sub_rp [sf], sp1 = sub_rp [sf + 1] ;
+                    for (int p = sp0 ; p < sp1 ; p++)
+                        val -= sbase [sub_cpos [p]] * xold [frhs [sub_ccol [p]]] ;
+                    int bp0 = bnd_rp [sf], bp1 = bnd_rp [sf + 1] ;
+                    for (int p = bp0 ; p < bp1 ; p++)
+                        val -= bbase [bnd_bidx [p]] * xold [bnd_ccol [p]] ;
+                    srhs [sf] = val ;
+                    rhs_main [f] = val ;
+                }
+            }
+            for (int r = 0 ; r < e->n_rails ; r++) {
+                int u = e->rail_node [r] ;
+                double rval = (cap_rhs ? cap_rhs [u] : 0.0) ;
+                if (has_lat_rhs)
+                    rval += lat_rhs_dc [u] + ag0 * lat_rhs_cap [u] ;
+                int p0 = e->rail_f_ptr [r], p1 = e->rail_f_ptr [r + 1] ;
+                int rlen = p1 - p0 ;
+                if (rlen >= 16384 && klu_sub_use_par (sc, rlen)) {
+                    double rsub = 0.0 ;
+                    int rnt = klu_sub_par_threads (rlen, 4096) ;
+                    const int * restrict rcol = e->RailFColRhs ;
+                    #pragma omp parallel for schedule(static) num_threads(rnt) reduction(+:rsub)
+                    for (int k = p0 ; k < p1 ; k++)
+                        rsub += rbase [k] * xold [rcol [k]] ;
+                    rval -= rsub ;
+                } else {
+                    for (int k = p0 ; k < p1 ; k++)
+                        rval -= rbase [k] * xold [e->RailFColRhs [k]] ;
+                }
+                rhs_main [u] = rval ;
+            }
+            return ;
+        }
+    }
+#endif
+
     if (lat_rhs_dc && lat_rhs_cap) {
         if (cap_rhs) {
             for (int sf = 0 ; sf < nF ; sf++) {
@@ -3440,14 +4024,53 @@ SMPkluSubDeltaSolve (SMPmatrix *Matrix, const double MinusF[], double *dx_norm_o
         e->rail_saved_rhs [r] = MinusF [e->rail_node [r]] ;
     e->rail_delta_valid = 1 ;
 
-    for (int sf = 0 ; sf < nF ; sf++)
-        srhs [sf] = MinusF [frhs [sf]] ;
+#ifdef USE_OMP
+    if (klu_sub_use_par (sc, nF)) {
+        int nt = klu_sub_par_threads (nF, 4096) ;
+        if (nt > 1) {
+            #pragma omp parallel for schedule(static) num_threads(nt)
+            for (int sf = 0 ; sf < nF ; sf++)
+                srhs [sf] = MinusF [frhs [sf]] ;
+        } else {
+            for (int sf = 0 ; sf < nF ; sf++)
+                srhs [sf] = MinusF [frhs [sf]] ;
+        }
+    } else
+#endif
+    {
+        for (int sf = 0 ; sf < nF ; sf++)
+            srhs [sf] = MinusF [frhs [sf]] ;
+    }
 
+#ifdef USE_OMP
+    int prev_st = g_klu_dd_sub_threads ;
+    g_klu_dd_sub_threads = (nF < 4096) ? 1 : 0 ;
+#endif
     int ret = klu_solve (e->Symbolic, e->Numeric, nF, 1, srhs, &e->Common) ;
+#ifdef USE_OMP
+    g_klu_dd_sub_threads = prev_st ;
+#endif
     if (ret == 0)
         return 0 ;
 
     double max_dx = 0.0 ;
+#ifdef USE_OMP
+    if (klu_sub_use_par (sc, nF)) {
+        int nt = klu_sub_par_threads (nF, 4096) ;
+        if (nt > 1) {
+            int bad = 0 ;
+            #pragma omp parallel for schedule(static) num_threads(nt) reduction(max:max_dx) reduction(|:bad)
+            for (int j = 0 ; j < nF ; j++) {
+                double a = fabs (srhs [j]) ;
+                if (!(a < 1.0e100)) bad = 1 ;
+                else if (a > max_dx) max_dx = a ;
+            }
+            if (bad) return 0 ;
+            *dx_norm_out = max_dx ;
+            return 1 ;
+        }
+    }
+#endif
     for (int j = 0 ; j < nF ; j++) {
         double a = fabs (srhs [j]) ;
         if (!(a < 1.0e100))
@@ -3463,10 +4086,33 @@ void
 SMPkluSubDeltaCommit (SMPmatrix *Matrix, double RHS[], const double Xold[], int rhs_len)
 {
     KLUmatrix *km = Matrix->SMPkluMatrix ;
-    KLUsubEntry *e = km->KLUmatrixSubCache->active ;
+    KLUsubCache *sc = km->KLUmatrixSubCache ;
+    KLUsubEntry *e = sc->active ;
     int nF = e->nF ;
     const int * restrict frhs = e->SubToRhs ;
     const double * restrict srhs = e->SubRhs ;
+#ifdef USE_OMP
+    if (klu_sub_use_par (sc, rhs_len)) {
+        int nt = klu_sub_par_threads (rhs_len, 8192) ;
+        if (nt > 1) {
+            #pragma omp parallel num_threads(nt)
+            {
+                ngspice_heal_thread_affinity () ;
+                #pragma omp for schedule(static)
+                for (int i = 0 ; i < rhs_len ; i++)
+                    RHS [i] = Xold [i] ;
+                #pragma omp for schedule(static)
+                for (int sf = 0 ; sf < nF ; sf++) {
+                    int idx = frhs [sf] ;
+                    RHS [idx] = Xold [idx] + srhs [sf] ;
+                }
+            }
+            return ;
+        }
+    }
+#else
+    (void) sc ;
+#endif
     memcpy (RHS, Xold, (size_t) rhs_len * sizeof (double)) ;
     for (int sf = 0 ; sf < nF ; sf++)
         RHS [frhs [sf]] = Xold [frhs [sf]] + srhs [sf] ;
@@ -3506,31 +4152,105 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
     for (int r = 0 ; r < e->n_rails ; r++)
         e->rail_saved_rhs [r] = RHS [e->rail_node [r]] ;
 
+    int use_par_snz = klu_sub_use_par (sc, snz) ;
+    int use_par_bnd = klu_sub_use_par (sc, nF + bnz) ;
+    int use_par_rhs = klu_sub_use_par (sc, rhs_len) ;
+#ifdef USE_OMP
+    if ((use_par_snz || use_par_bnd) && !e->csr_built)
+        klu_sub_build_csr (e) ;
+#endif
+
     /* 1. Gather A_FF into SubAx (+ Gmin on diagonal if active) & check bit-exact reuse */
     uint64_t sax_diff = 0ULL ;
     {
         const uint64_t * restrict ax_u64 = (const uint64_t *) ax_main ;
         uint64_t * restrict sax_u64      = (uint64_t *) sax ;
-        for (int k = 0 ; k < snz ; k++) {
-            uint64_t nv = ax_u64 [smap [k]] ;
-            sax_diff |= (nv ^ sax_u64 [k]) ;
-            sax_u64 [k] = nv ;
-        }
-    }
-    if (Gmin != 0.0) {
-        const int * restrict sdiag = e->SubDiag ;
-        for (int sf = 0 ; sf < nF ; sf++) {
-            int d = sdiag [sf] ;
-            if (d >= 0) sax [d] += Gmin ;
+#ifdef USE_OMP
+        if (use_par_snz) {
+            int nt = klu_sub_par_threads (snz, 4096) ;
+            if (nt > 1) {
+                #pragma omp parallel num_threads(nt) reduction(|:sax_diff)
+                {
+                    ngspice_heal_thread_affinity () ;
+                    #pragma omp for schedule(static)
+                    for (int k = 0 ; k < snz ; k++) {
+                        uint64_t nv = ax_u64 [smap [k]] ;
+                        sax_diff |= (nv ^ sax_u64 [k]) ;
+                        sax_u64 [k] = nv ;
+                    }
+                    if (Gmin != 0.0) {
+                        const int * restrict sdiag = e->SubDiag ;
+                        #pragma omp for schedule(static)
+                        for (int sf = 0 ; sf < nF ; sf++) {
+                            int d = sdiag [sf] ;
+                            if (d >= 0) sax [d] += Gmin ;
+                        }
+                    }
+                }
+            } else {
+                for (int k = 0 ; k < snz ; k++) {
+                    uint64_t nv = ax_u64 [smap [k]] ;
+                    sax_diff |= (nv ^ sax_u64 [k]) ;
+                    sax_u64 [k] = nv ;
+                }
+                if (Gmin != 0.0) {
+                    const int * restrict sdiag = e->SubDiag ;
+                    for (int sf = 0 ; sf < nF ; sf++) {
+                        int d = sdiag [sf] ;
+                        if (d >= 0) sax [d] += Gmin ;
+                    }
+                }
+            }
+        } else
+#endif
+        {
+            for (int k = 0 ; k < snz ; k++) {
+                uint64_t nv = ax_u64 [smap [k]] ;
+                sax_diff |= (nv ^ sax_u64 [k]) ;
+                sax_u64 [k] = nv ;
+            }
+            if (Gmin != 0.0) {
+                const int * restrict sdiag = e->SubDiag ;
+                for (int sf = 0 ; sf < nF ; sf++) {
+                    int d = sdiag [sf] ;
+                    if (d >= 0) sax [d] += Gmin ;
+                }
+            }
         }
     }
     if (sax_diff != 0ULL || Gmin != 0.0 || e->sax_factored_gmin != 0.0)
         e->sax_factored_valid = 0 ;
 
     /* 2. Build effective RHS: b_eff = b_F - A_FS * x_S */
-    for (int sf = 0 ; sf < nF ; sf++)
-        srhs [sf] = RHS [frhs [sf]] ;
+#ifdef USE_OMP
+    if (use_par_bnd && e->csr_built) {
+        int nt = klu_sub_par_threads (nF + bnz, 4096) ;
+        if (nt > 1) {
+            const int * restrict bnd_rp   = e->BndRp ;
+            const int * restrict bnd_ccol = e->BndCsrColRhs ;
+            const int * restrict bnd_amap = e->BndCsrAxMap ;
+            #pragma omp parallel for schedule(guided, 256) num_threads(nt)
+            for (int sf = 0 ; sf < nF ; sf++) {
+                double val = RHS [frhs [sf]] ;
+                int bp0 = bnd_rp [sf], bp1 = bnd_rp [sf + 1] ;
+                for (int p = bp0 ; p < bp1 ; p++)
+                    val -= ax_main [bnd_amap [p]] * Xold [bnd_ccol [p]] ;
+                srhs [sf] = val ;
+            }
+        } else {
+            for (int sf = 0 ; sf < nF ; sf++)
+                srhs [sf] = RHS [frhs [sf]] ;
+            const int * restrict brow = e->BndRow ;
+            const int * restrict bcol = e->BndColRhs ;
+            const int * restrict bmap = e->BndAxMap ;
+            for (int k = 0 ; k < bnz ; k++)
+                srhs [brow [k]] -= ax_main [bmap [k]] * Xold [bcol [k]] ;
+        }
+    } else
+#endif
     {
+        for (int sf = 0 ; sf < nF ; sf++)
+            srhs [sf] = RHS [frhs [sf]] ;
         const int * restrict brow = e->BndRow ;
         const int * restrict bcol = e->BndColRhs ;
         const int * restrict bmap = e->BndAxMap ;
@@ -3562,23 +4282,83 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
         {
             double t0 = sec_fn ? sec_fn () : 0.0 ;
             /* Residual r = b_eff - A_FF * x_F_old */
-            const int * restrict sap = e->SubAp ;
-            const int * restrict sai = e->SubAi ;
-            for (int j = 0 ; j < nF ; j++) {
-                double xj = Xold [frhs [j]] ;
-                if (xj == 0.0) continue ;
-                int p0 = sap [j], p1 = sap [j + 1] ;
-                for (int p = p0 ; p < p1 ; p++)
-                    srhs [sai [p]] -= sax [p] * xj ;
+#ifdef USE_OMP
+            if (use_par_snz && e->csr_built) {
+                int nt = klu_sub_par_threads (snz, 4096) ;
+                if (nt > 1) {
+                    const int * restrict sub_rp   = e->SubRp ;
+                    const int * restrict sub_ccol = e->SubCsrCol ;
+                    const int * restrict sub_cpos = e->SubCsrPos ;
+                    #pragma omp parallel for schedule(guided, 256) num_threads(nt)
+                    for (int sf = 0 ; sf < nF ; sf++) {
+                        double val = srhs [sf] ;
+                        int sp0 = sub_rp [sf], sp1 = sub_rp [sf + 1] ;
+                        for (int p = sp0 ; p < sp1 ; p++)
+                            val -= sax [sub_cpos [p]] * Xold [frhs [sub_ccol [p]]] ;
+                        srhs [sf] = val ;
+                    }
+                } else {
+                    const int * restrict sap = e->SubAp ;
+                    const int * restrict sai = e->SubAi ;
+                    for (int j = 0 ; j < nF ; j++) {
+                        double xj = Xold [frhs [j]] ;
+                        if (xj == 0.0) continue ;
+                        int p0 = sap [j], p1 = sap [j + 1] ;
+                        for (int p = p0 ; p < p1 ; p++)
+                            srhs [sai [p]] -= sax [p] * xj ;
+                    }
+                }
+            } else
+#endif
+            {
+                const int * restrict sap = e->SubAp ;
+                const int * restrict sai = e->SubAi ;
+                for (int j = 0 ; j < nF ; j++) {
+                    double xj = Xold [frhs [j]] ;
+                    if (xj == 0.0) continue ;
+                    int p0 = sap [j], p1 = sap [j + 1] ;
+                    for (int p = p0 ; p < p1 ; p++)
+                        srhs [sai [p]] -= sax [p] * xj ;
+                }
             }
+#ifdef USE_OMP
+            int prev_st_ch = g_klu_dd_sub_threads ;
+            g_klu_dd_sub_threads = (nF < 4096) ? 1 : 0 ;
+#endif
             int ret = klu_solve (e->Symbolic, e->Numeric, nF, 1, srhs, &e->Common) ;
+#ifdef USE_OMP
+            g_klu_dd_sub_threads = prev_st_ch ;
+#endif
             if (ret != 0) {
                 double max_dx = 0.0 ;
                 int ok = 1 ;
-                for (int j = 0 ; j < nF ; j++) {
-                    double a = fabs (srhs [j]) ;
-                    if (!(a < 1.0e100)) { ok = 0 ; break ; }
-                    if (a > max_dx) max_dx = a ;
+#ifdef USE_OMP
+                if (klu_sub_use_par (sc, nF)) {
+                    int nt = klu_sub_par_threads (nF, 4096) ;
+                    if (nt > 1) {
+                        int bad = 0 ;
+                        #pragma omp parallel for schedule(static) num_threads(nt) reduction(max:max_dx) reduction(|:bad)
+                        for (int j = 0 ; j < nF ; j++) {
+                            double a = fabs (srhs [j]) ;
+                            if (!(a < 1.0e100)) bad = 1 ;
+                            else if (a > max_dx) max_dx = a ;
+                        }
+                        if (bad) ok = 0 ;
+                    } else {
+                        for (int j = 0 ; j < nF ; j++) {
+                            double a = fabs (srhs [j]) ;
+                            if (!(a < 1.0e100)) { ok = 0 ; break ; }
+                            if (a > max_dx) max_dx = a ;
+                        }
+                    }
+                } else
+#endif
+                {
+                    for (int j = 0 ; j < nF ; j++) {
+                        double a = fabs (srhs [j]) ;
+                        if (!(a < 1.0e100)) { ok = 0 ; break ; }
+                        if (a > max_dx) max_dx = a ;
+                    }
                 }
                 int accept = 0 ;
                 if (ok) {
@@ -3596,9 +4376,34 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
                     }
                 }
                 if (accept) {
-                    memcpy (RHS, Xold, (size_t) rhs_len * sizeof (double)) ;
-                    for (int sf = 0 ; sf < nF ; sf++)
-                        RHS [frhs [sf]] = Xold [frhs [sf]] + srhs [sf] ;
+#ifdef USE_OMP
+                    if (use_par_rhs) {
+                        int nt = klu_sub_par_threads (rhs_len, 8192) ;
+                        if (nt > 1) {
+                            #pragma omp parallel num_threads(nt)
+                            {
+                                ngspice_heal_thread_affinity () ;
+                                #pragma omp for schedule(static)
+                                for (int i = 0 ; i < rhs_len ; i++)
+                                    RHS [i] = Xold [i] ;
+                                #pragma omp for schedule(static)
+                                for (int sf = 0 ; sf < nF ; sf++) {
+                                    int idx = frhs [sf] ;
+                                    RHS [idx] = Xold [idx] + srhs [sf] ;
+                                }
+                            }
+                        } else {
+                            memcpy (RHS, Xold, (size_t) rhs_len * sizeof (double)) ;
+                            for (int sf = 0 ; sf < nF ; sf++)
+                                RHS [frhs [sf]] = Xold [frhs [sf]] + srhs [sf] ;
+                        }
+                    } else
+#endif
+                    {
+                        memcpy (RHS, Xold, (size_t) rhs_len * sizeof (double)) ;
+                        for (int sf = 0 ; sf < nF ; sf++)
+                            RHS [frhs [sf]] = Xold [frhs [sf]] + srhs [sf] ;
+                    }
                     if (solve_time_out && sec_fn) *solve_time_out = sec_fn () - t0 ;
                     if (used_chord_out) *used_chord_out = 1 ;
                     if (dx_norm_out) *dx_norm_out = max_dx ;
@@ -3607,18 +4412,50 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
                 }
             }
             /* Chord did not contract enough: rebuild b_eff and fall through to refactor */
-            for (int sf = 0 ; sf < nF ; sf++)
-                srhs [sf] = RHS [frhs [sf]] ;
-            const int * restrict brow = e->BndRow ;
-            const int * restrict bcol = e->BndColRhs ;
-            const int * restrict bmap = e->BndAxMap ;
-            for (int k = 0 ; k < bnz ; k++)
-                srhs [brow [k]] -= ax_main [bmap [k]] * Xold [bcol [k]] ;
+#ifdef USE_OMP
+            if (use_par_bnd && e->csr_built) {
+                int nt = klu_sub_par_threads (nF + bnz, 4096) ;
+                if (nt > 1) {
+                    const int * restrict bnd_rp   = e->BndRp ;
+                    const int * restrict bnd_ccol = e->BndCsrColRhs ;
+                    const int * restrict bnd_amap = e->BndCsrAxMap ;
+                    #pragma omp parallel for schedule(guided, 256) num_threads(nt)
+                    for (int sf = 0 ; sf < nF ; sf++) {
+                        double val = RHS [frhs [sf]] ;
+                        int bp0 = bnd_rp [sf], bp1 = bnd_rp [sf + 1] ;
+                        for (int p = bp0 ; p < bp1 ; p++)
+                            val -= ax_main [bnd_amap [p]] * Xold [bnd_ccol [p]] ;
+                        srhs [sf] = val ;
+                    }
+                } else {
+                    for (int sf = 0 ; sf < nF ; sf++)
+                        srhs [sf] = RHS [frhs [sf]] ;
+                    const int * restrict brow = e->BndRow ;
+                    const int * restrict bcol = e->BndColRhs ;
+                    const int * restrict bmap = e->BndAxMap ;
+                    for (int k = 0 ; k < bnz ; k++)
+                        srhs [brow [k]] -= ax_main [bmap [k]] * Xold [bcol [k]] ;
+                }
+            } else
+#endif
+            {
+                for (int sf = 0 ; sf < nF ; sf++)
+                    srhs [sf] = RHS [frhs [sf]] ;
+                const int * restrict brow = e->BndRow ;
+                const int * restrict bcol = e->BndColRhs ;
+                const int * restrict bmap = e->BndAxMap ;
+                for (int k = 0 ; k < bnz ; k++)
+                    srhs [brow [k]] -= ax_main [bmap [k]] * Xold [bcol [k]] ;
+            }
         }
     }
 
     /* 4. Refactor or Factor the small nF x nF submatrix */
     double t0 = sec_fn ? sec_fn () : 0.0 ;
+#ifdef USE_OMP
+    int prev_st_fac = g_klu_dd_sub_threads ;
+    g_klu_dd_sub_threads = (nF < 4096) ? 1 : 0 ;
+#endif
     int fac_ok = 0 ;
     if (e->numeric_valid && e->Numeric &&
         e->sax_factored_valid && Gmin == 0.0 && e->sax_factored_gmin == 0.0 &&
@@ -3645,6 +4482,9 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
             if (e->Numeric)
                 klu_free_numeric (&e->Numeric, &e->Common) ;
             e->numeric_valid = 0 ;
+#ifdef USE_OMP
+            g_klu_dd_sub_threads = prev_st_fac ;
+#endif
             if (lu_valid_io) *lu_valid_io = 0 ;
             if (decomp_time_out && sec_fn) *decomp_time_out = sec_fn () - t0 ;
             return E_SINGULAR ;
@@ -3666,16 +4506,99 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
     e->lu_ag0 = ag0 ;
     e->lu_gmin = Gmin ;
 
-    /* 5. Backsolve nF x nF system */
+    /* 5. Backsolve nF x nF system (with 1-step IR if parallel KLU approx refactor active) */
+#if defined(USE_OMP) && NGSPICE_OPT_KLU_PAR
+    int need_sub_ir = (nF >= 4096 && klu_par_refactor_is_approx (e->Numeric)) ? 1 : 0 ;
+    if (need_sub_ir) {
+        if (!e->IrBsave) e->IrBsave = (double *) malloc ((size_t) nF * sizeof (double)) ;
+        if (!e->IrRes)   e->IrRes   = (double *) malloc ((size_t) nF * sizeof (double)) ;
+        if (e->IrBsave && e->IrRes)
+            memcpy (e->IrBsave, srhs, (size_t) nF * sizeof (double)) ;
+        else
+            need_sub_ir = 0 ;
+    }
+#endif
     int sret = klu_solve (e->Symbolic, e->Numeric, nF, 1, srhs, &e->Common) ;
+#if defined(USE_OMP) && NGSPICE_OPT_KLU_PAR
+    if (sret != 0 && need_sub_ir) {
+        double * restrict rbuf = e->IrRes ;
+        const double * restrict bsv = e->IrBsave ;
+        if (e->csr_built && use_par_snz) {
+            int nt = klu_sub_par_threads (snz, 4096) ;
+            const int * restrict sub_rp   = e->SubRp ;
+            const int * restrict sub_ccol = e->SubCsrCol ;
+            const int * restrict sub_cpos = e->SubCsrPos ;
+            #pragma omp parallel for schedule(guided, 256) num_threads(nt)
+            for (int sf = 0 ; sf < nF ; sf++) {
+                double rv = bsv [sf] ;
+                for (int p = sub_rp [sf] ; p < sub_rp [sf + 1] ; p++)
+                    rv -= sax [sub_cpos [p]] * srhs [sub_ccol [p]] ;
+                rbuf [sf] = rv ;
+            }
+        } else {
+            memcpy (rbuf, bsv, (size_t) nF * sizeof (double)) ;
+            const int * restrict sap = e->SubAp ;
+            const int * restrict sai = e->SubAi ;
+            for (int j = 0 ; j < nF ; j++) {
+                double xj = srhs [j] ;
+                if (xj == 0.0) continue ;
+                for (int p = sap [j] ; p < sap [j + 1] ; p++)
+                    rbuf [sai [p]] -= sax [p] * xj ;
+            }
+        }
+        if (klu_solve (e->Symbolic, e->Numeric, nF, 1, rbuf, &e->Common) != 0) {
+            for (int sf = 0 ; sf < nF ; sf++)
+                srhs [sf] += rbuf [sf] ;
+        }
+    }
+#endif
+#ifdef USE_OMP
+    g_klu_dd_sub_threads = prev_st_fac ;
+#endif
     if (sret == 0) {
         if (solve_time_out && sec_fn) *solve_time_out = sec_fn () - t1 ;
         return E_SINGULAR ;
     }
 
     /* 6. Scatter fast solution while keeping slow nodes bit-identical to Xold */
-    memcpy (RHS, Xold, (size_t) rhs_len * sizeof (double)) ;
     double max_dx = 0.0 ;
+#ifdef USE_OMP
+    if (use_par_rhs) {
+        int nt = klu_sub_par_threads (rhs_len, 8192) ;
+        if (nt > 1) {
+            int bad = 0 ;
+            #pragma omp parallel num_threads(nt) reduction(max:max_dx) reduction(|:bad)
+            {
+                ngspice_heal_thread_affinity () ;
+                #pragma omp for schedule(static)
+                for (int i = 0 ; i < rhs_len ; i++)
+                    RHS [i] = Xold [i] ;
+                #pragma omp for schedule(static)
+                for (int sf = 0 ; sf < nF ; sf++) {
+                    int idx = frhs [sf] ;
+                    double v = srhs [sf] ;
+                    if (!(fabs (v) < 1.0e100)) {
+                        bad = 1 ;
+                    } else {
+                        double d = fabs (v - Xold [idx]) ;
+                        if (d > max_dx) max_dx = d ;
+                        RHS [idx] = v ;
+                    }
+                }
+            }
+            if (bad) {
+                if (solve_time_out && sec_fn) *solve_time_out = sec_fn () - t1 ;
+                return E_SINGULAR ;
+            }
+            if (solve_time_out && sec_fn) *solve_time_out = sec_fn () - t1 ;
+            if (dx_norm_out) *dx_norm_out = max_dx ;
+            return spOKAY ;
+        }
+    }
+#else
+    (void) use_par_snz ; (void) use_par_bnd ; (void) use_par_rhs ;
+#endif
+    memcpy (RHS, Xold, (size_t) rhs_len * sizeof (double)) ;
     for (int sf = 0 ; sf < nF ; sf++) {
         int idx = frhs [sf] ;
         double v = srhs [sf] ;
@@ -3704,6 +4627,30 @@ SMPkluSubCheckWake (SMPmatrix *Matrix, const double * restrict rhs_now,
     const int * restrict wr = e->WakeRhs ;
     const double * restrict ws = e->WakeScale ;
     int nw = e->n_wake ;
+#ifdef USE_OMP
+    if (klu_sub_use_par (sc, nw)) {
+        int nt = klu_sub_par_threads (nw, 4096) ;
+        if (nt > 1) {
+            int woke = 0 ;
+            if (ws) {
+                #pragma omp parallel for schedule(static) num_threads(nt) reduction(|:woke)
+                for (int i = 0 ; i < nw ; i++) {
+                    int u = wr [i] ;
+                    if (ws [i] * fabs (rhs_now [u] - v_macro [u]) > v_wake)
+                        woke = 1 ;
+                }
+            } else {
+                #pragma omp parallel for schedule(static) num_threads(nt) reduction(|:woke)
+                for (int i = 0 ; i < nw ; i++) {
+                    int u = wr [i] ;
+                    if (fabs (rhs_now [u] - v_macro [u]) > v_wake)
+                        woke = 1 ;
+                }
+            }
+            return woke ;
+        }
+    }
+#endif
     if (ws) {
         for (int i = 0 ; i < nw ; i++) {
             int u = wr [i] ;
@@ -3744,11 +4691,66 @@ SMPkluSubRailUpdate (SMPmatrix *Matrix, const double * restrict ax_main,
         }
         double sum = e->rail_saved_rhs [r] ;
         int p0 = e->rail_f_ptr [r], p1 = e->rail_f_ptr [r + 1] ;
-        for (int k = p0 ; k < p1 ; k++)
-            sum -= ax_main [e->RailFAxMap [k]] * x_sol [e->RailFColRhs [k]] ;
+#ifdef USE_OMP
+        int rlen = p1 - p0 ;
+        if (rlen >= 16384 && klu_sub_use_par (sc, rlen)) {
+            int rnt = klu_sub_par_threads (rlen, 4096) ;
+            const int * restrict rmap = e->RailFAxMap ;
+            const int * restrict rcol = e->RailFColRhs ;
+            double rsub = 0.0 ;
+            #pragma omp parallel for schedule(static) num_threads(rnt) reduction(+:rsub)
+            for (int k = p0 ; k < p1 ; k++)
+                rsub += ax_main [rmap [k]] * x_sol [rcol [k]] ;
+            sum -= rsub ;
+        } else
+#endif
+        {
+            for (int k = p0 ; k < p1 ; k++)
+                sum -= ax_main [e->RailFAxMap [k]] * x_sol [e->RailFColRhs [k]] ;
+        }
         x_sol [rail_br [r]] = rail_sgn [r] * sum ;
     }
 }
+
+#if NGSPICE_OPT_LATENCY
+int
+SMPkluSubSetMtConfig (SMPmatrix *Matrix, int mt_enable, int par_nz_thresh)
+{
+    if (!Matrix || !Matrix->CKTkluMODE || !Matrix->SMPkluMatrix)
+        return 0 ;
+    KLUmatrix *km = Matrix->SMPkluMatrix ;
+    KLUsubCache *sc = klu_sub_ensure_cache (km) ;
+    if (!sc)
+        return 0 ;
+    klu_sub_spin_lock (&sc->lock) ;
+    sc->mt_enable = mt_enable ? 1 : 0 ;
+    if (par_nz_thresh >= 2048)
+        sc->par_nz_thresh = par_nz_thresh ;
+    klu_sub_spin_unlock (&sc->lock) ;
+    return 1 ;
+}
+
+void
+SMPkluDdSetLatencyConfig (SMPmatrix *Matrix, int enable, double rhs_tol, double sep_tol)
+{
+    KLUmatrix *km = (Matrix && Matrix->CKTkluMODE) ? Matrix->SMPkluMatrix : NULL ;
+    klu_dd_set_latency_config (km, enable, rhs_tol, sep_tol) ;
+}
+
+int
+SMPkluDdGetLatencyStats (SMPmatrix *Matrix, LatDdSolveStats *out)
+{
+    if (!out)
+        return 0 ;
+    memset (out, 0, sizeof (*out)) ;
+    KLUmatrix *km = (Matrix && Matrix->CKTkluMODE) ? Matrix->SMPkluMatrix : NULL ;
+    if (!km)
+        return 0 ;
+    return klu_dd_get_latency_stats (km, &out->dom_solve_total,
+                                     &out->dom_solve_skipped,
+                                     &out->fallback_exact) ;
+}
+#endif /* NGSPICE_OPT_LATENCY */
 #endif
 
 #ifdef CIDER
