@@ -481,8 +481,9 @@ Implemented in `src/misc/opt_runtime.c` (`ngspice_opt_apply_profile()`):
 | `NGSPICE_NO_APPLE_METAL_KLU` / `NGSPICE_NO_APPLE_METAL_LU` | `1` to disable | Disable Metal 4 GPU GEMM or hybrid CPU-SME2 + GPU-Metal blocked LU |
 | `NGSPICE_METAL_{MAX_GPU_CORES,LU_GPU_PCT,HEAVY_DEN}` | int / float | Persistent-TG GPU core cap, CPU/GPU LU split %, and density threshold |
 | `NGSPICE_NO_CUDA_KLU` / `NGSPICE_NO_CUDA_TRSV` | `1` to disable | Disable CUDA dense-tail KLU offload or GPU triangular solve |
-| `NGSPICE_CUDA_MODE` | `fp32\|ozaki\|fp64` (default `fp32`) | Select CUDA dense-tail precision (`fp32`+IR, cuBLAS Ozaki FP64, or native IEEE FP64) |
-| `NGSPICE_CUDA_{OZAKI_BITS,SM_COUNT,TAIL_DENS}` | int | Ozaki mantissa bits (48–96), `cublasSetSmCountTarget` SM cap, and tail density threshold |
+| `NGSPICE_CUDA_MODE` | `tf32\|fp32\|ozaki\|fp64` (default `tf32` on `sm >= 8.0`, else `fp32`) | Select CUDA dense-tail precision (`tf32`/`fp32`+IR, cuBLAS 13+ Ozaki-II FP64, or native IEEE FP64) |
+| `NGSPICE_CUDA_{MIN_TAIL,MAX_TAIL,TAIL_DENS}` | int (`512`, `6144`, `20`) | Min/max separator suffix dimension `S` and density % (blocks `< 512` cleanly auto-skip GPU to avoid tiny-tail overhead/instability) |
+| `NGSPICE_CUDA_{OZAKI_BITS,SM_COUNT,NO_UM}` | int / `1` | Ozaki mantissa bits (48–96), `cublasSetSmCountTarget` SM cap, or disable Unified Memory zero-copy fast path |
 
 ### 6.7 Legacy Environment Variable Compatibility Aliases
 

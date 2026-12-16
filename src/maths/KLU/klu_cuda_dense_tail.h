@@ -16,7 +16,7 @@
 #include <arm_neon.h>
 #endif
 
-#define KLU_CUDA_MIN_TAIL        128
+#define KLU_CUDA_MIN_TAIL        512
 #define KLU_CUDA_MAX_TAIL        6144
 #define KLU_CUDA_KC              512
 #define KLU_CUDA_INC_MAX_STREAK  64
@@ -307,10 +307,20 @@ static KLUDenseTailCUDA *klu_cuda_dense_tail_build
     Int nk, Int n_sep, const Int *sep_cols, int all_sorted
 )
 {
-    if (!all_sorted || n_sep < KLU_CUDA_MIN_TAIL || getenv ("NGSPICE_NO_CUDA_KLU") != NULL)
+    if (!all_sorted || getenv ("NGSPICE_NO_CUDA_KLU") != NULL)
         return NULL ;
 
     int prof = (getenv ("NGSPICE_KLU_PROF") != NULL) ? 1 : 0 ;
+
+    Int min_tail = KLU_CUDA_MIN_TAIL ;
+    const char *env_min = getenv ("NGSPICE_CUDA_MIN_TAIL") ;
+    if (env_min != NULL)
+    {
+        int v = atoi (env_min) ;
+        if (v >= 64 && v <= 4096) min_tail = (Int) v ;
+    }
+    if (n_sep < min_tail)
+        return NULL ;
 
     /* Allow scanning across sep_gaps by default (disable via NGSPICE_CUDA_NO_GAPS=1) */
     int allow_gaps = (getenv ("NGSPICE_CUDA_NO_GAPS") == NULL) ? 1 : 0 ;
@@ -357,7 +367,7 @@ static KLUDenseTailCUDA *klu_cuda_dense_tail_build
         }
         cum_l_nnz += ll ;
         S++ ;
-        if (S >= KLU_CUDA_MIN_TAIL)
+        if (S >= min_tail)
         {
             long long tri = (long long) S * (long long) (S - 1) / 2LL ;
             if (tri > 0 && cum_l_nnz * 100LL >= tri * cum_pct)
@@ -372,14 +382,14 @@ static KLUDenseTailCUDA *klu_cuda_dense_tail_build
         long long nnz_b = 0 ;
         for (Int si = n_sep - best_S ; si < n_sep ; si++) nnz_b += Llen [sep_cols [si]] ;
         fprintf (stderr,
-            "[KLU_CUDA_DIAG] n_sep=%d nk=%d allow_gaps=%d max_tail=%d cum_pct=%lld | scan_S=%d best_S=%d (L22_dens=%.1f%%) break=%s(si=%d k=%d ll=%d rem=%d)\n",
-            (int) n_sep, (int) nk, allow_gaps, (int) max_tail, cum_pct,
+            "[KLU_CUDA_DIAG] n_sep=%d nk=%d allow_gaps=%d min_tail=%d max_tail=%d cum_pct=%lld | scan_S=%d best_S=%d (L22_dens=%.1f%%) break=%s(si=%d k=%d ll=%d rem=%d)\n",
+            (int) n_sep, (int) nk, allow_gaps, (int) min_tail, (int) max_tail, cum_pct,
             (int) S, (int) best_S, 100.0 * (double) nnz_b / (double) tri_b,
             break_why, (int) break_si, (int) break_k, (int) break_ll, (int) break_rem) ;
     }
 
     S = best_S ;
-    if (S < KLU_CUDA_MIN_TAIL) return NULL ;
+    if (S < min_tail) return NULL ;
 
     Int si_start = n_sep - S ;
     Int k_d = sep_cols [si_start] ;
@@ -427,7 +437,7 @@ static KLUDenseTailCUDA *klu_cuda_dense_tail_build
                      (int) bad_c, (int) tail_cols [bad_c], (int) S, (int) (S - (bad_c + 1))) ;
         Int drop = bad_c + 1 ;
         S -= drop ;
-        if (S < KLU_CUDA_MIN_TAIL) { free (tail_cols) ; free (col_to_tail) ; return NULL ; }
+        if (S < min_tail) { free (tail_cols) ; free (col_to_tail) ; return NULL ; }
         si_start = n_sep - S ;
         k_d = sep_cols [si_start] ;
         for (Int i = 0 ; i < nk ; i++) col_to_tail [i] = -1 ;
