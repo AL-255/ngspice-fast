@@ -11,11 +11,92 @@
 #include "ngspice/bsim4_avx512_core.h"
 #include "ngspice/bsim4_ckt_compat.h"
 #include "ngspice/bsim4_lut_avx512.h"
+#if NGSPICE_OPT_LATENCY_PERIODIC
+#include "ngspice/periodic_latency.h"
+#endif
 #ifdef USE_OMP
 extern int ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work);
 #endif
 
 int B4P(AvxNeedAosSync) = 0;
+
+static inline int
+B4P(cktPerLatActive)(const CKTcircuit *ckt)
+{
+#if NGSPICE_OPT_GENERAL && NGSPICE_OPT_LATENCY_PERIODIC
+    return (ckt && ckt->CKTperLatActive && ckt->CKTperReplayV != NULL) ? 1 : 0;
+#else
+    (void)ckt;
+    return 0;
+#endif
+}
+
+static inline int
+B4P(getPerOscList)(const CKTcircuit *ckt, const int **osc_out, int *n_osc_out)
+{
+    *osc_out = NULL;
+    *n_osc_out = 0;
+#if NGSPICE_OPT_GENERAL && NGSPICE_OPT_LATENCY_PERIODIC
+    if (B4P(cktPerLatActive)(ckt)) {
+        const PerLatEngine *pl = (const PerLatEngine *)ckt->CKTperLat;
+        if (!pl)
+            return 0;
+        if (pl->per_osc_list != NULL && pl->n_per_osc_list > 0) {
+            *osc_out = pl->per_osc_list;
+            *n_osc_out = pl->n_per_osc_list;
+            return 1;
+        }
+        return (pl->n_per_latent == 0) ? 1 : 0;
+    }
+#else
+    (void)ckt;
+#endif
+    return 1;
+}
+
+static const BSIM4AvxLatentState *B4P(g_cf_aux_lat) = NULL;
+static int B4P(g_cf_aux_all_init) = 0;
+
+static inline void
+B4P(reseedPerHistAvx)(const BSIM4Avx512Dyn * restrict d, CKTcircuit *ckt)
+{
+    double *s1 = ckt->CKTstate1;
+    double *s2 = ckt->CKTstate2;
+    double *s3 = ckt->CKTstates[3];
+    double *s4 = ckt->CKTstates[4];
+    double a_vds[8], a_vgs[8], a_vbs[8], a_qb[8], a_qg[8], a_qd[8];
+    v8_store(a_vds, d->base_vds);
+    v8_store(a_vgs, d->base_vgs);
+    v8_store(a_vbs, d->base_vbs);
+    v8_store(a_qb,  d->qb_st);
+    v8_store(a_qg,  d->qg_st);
+    v8_store(a_qd,  d->qd_st);
+    int nact = d->n_active;
+    for (int lane = 0; lane < nact; lane++) {
+        int st = d->stateBase[lane];
+        double vds = a_vds[lane], vgs = a_vgs[lane], vbs = a_vbs[lane];
+        double vbd = vbs - vds;
+        double qb = a_qb[lane], qg = a_qg[lane], qd = a_qd[lane];
+        if (s1) {
+            s1[st + 0]  = vbd; s1[st + 1]  = vbs; s1[st + 2]  = vgs; s1[st + 3]  = vds;
+            s1[st + 11] = qb;  s1[st + 12] = 0.0;
+            s1[st + 13] = qg;  s1[st + 14] = 0.0;
+            s1[st + 15] = qd;  s1[st + 16] = 0.0;
+        }
+        if (s2) {
+            s2[st + 0]  = vbd; s2[st + 1]  = vbs; s2[st + 2]  = vgs; s2[st + 3]  = vds;
+            s2[st + 11] = qb;  s2[st + 12] = 0.0;
+            s2[st + 13] = qg;  s2[st + 14] = 0.0;
+            s2[st + 15] = qd;  s2[st + 16] = 0.0;
+        }
+        if (s3) {
+            s3[st + 11] = qb; s3[st + 13] = qg; s3[st + 15] = qd;
+        }
+        if (s4) {
+            s4[st + 11] = qb; s4[st + 13] = qg; s4[st + 15] = qd;
+        }
+    }
+}
 
 static B4P(instance) **B4P(sort_inst_arr) = NULL;
 static const int16_t  *B4P(sort_geom_id)  = NULL;
@@ -47,6 +128,10 @@ B4P(freeAvxLatent)(void *p)
     free(lat->cfFastList);
     free(lat->cfIsFastBlk);
     free(lat->isAnalogNode);
+    if (B4P(g_cf_aux_lat) == lat) {
+        B4P(g_cf_aux_lat) = NULL;
+        B4P(g_cf_aux_all_init) = 0;
+    }
     free(lat->wakeTol);
     free(lat);
 }
@@ -1562,6 +1647,7 @@ B4P(syncAvxDynFromInst)(B4P(model) *head)
     const BSIM4Avx512Block *blocks = (const BSIM4Avx512Block *)head->B4P(AvxBlocks);
     BSIM4Avx512Dyn *dyn = (BSIM4Avx512Dyn *)head->B4P(AvxDyn);
     B4P(instance) **InstArray = head->B4P(InstanceArray);
+    B4P(instance) **InstArray = head->B4P(InstanceArray);
     int nBlocks = head->B4P(AvxBlockCount);
     for (int bi = 0; bi < nBlocks; bi++) {
         double von_a[8];
@@ -2752,10 +2838,17 @@ B4P(evalAvxBlock)(
     }
 
     /* Tier 2 (exp_fast): evaluate rail-tied z=0 digital standard-cell block via zero-gather 2D Hermite LUT */
+    int want_per_reseed = (!dc_only && dyn->last_time == -2.0) ? 1 : 0;
     if (!dc_only && !need_aos && B4_CKT_EXP_FAST(ckt) && blk->m_lut_elig && blk->lutSet) {
         if (b4_lut2d_eval_block((BSIM4AvxLutSet *)blk->lutSet, blk, dyn, vds, vgs, vbs,
                                 ckt->CKTgmin, same_step, ag0, ag1, ag2, ag3,
                                 is_gear3, is_gear2, is_trap2, s0, s1, s2, s3)) {
+            if (__builtin_expect(want_per_reseed, 0)) {
+                B4P(reseedPerHistAvx)(dyn, ckt);
+                bsim4_avx512_integrate_and_assemble(blk, dyn, vds, vgs, vbs, 0, same_step,
+                                                    ag0, ag1, ag2, ag3,
+                                                    is_gear3, is_gear2, is_trap2, s0, s1, s2, s3);
+            }
             dyn->last_time = ckt->CKTtime;
             dyn->last_ag0 = ag0; dyn->last_ag1 = ag1; dyn->last_ag2 = ag2; dyn->last_ag3 = ag3;
             dyn->last_gmin = ckt->CKTgmin;
@@ -2790,6 +2883,12 @@ B4P(evalAvxBlock)(
                 InstArray[blk->instIdx[lane]]->B4P(von) = out.von[lane];
         }
     } else {
+        if (__builtin_expect(want_per_reseed, 0)) {
+            B4P(reseedPerHistAvx)(dyn, ckt);
+            bsim4_avx512_integrate_and_assemble(blk, dyn, vds, vgs, vbs, 0, same_step,
+                                                ag0, ag1, ag2, ag3,
+                                                is_gear3, is_gear2, is_trap2, s0, s1, s2, s3);
+        }
         dyn->last_time = ckt->CKTtime;
         dyn->last_ag0 = ag0; dyn->last_ag1 = ag1; dyn->last_ag2 = ag2; dyn->last_ag3 = ag3;
         dyn->last_gmin = ckt->CKTgmin;
@@ -3491,16 +3590,24 @@ B4P(flushCompactQueue16)(
 
 #ifdef KLU
 static inline int
-B4P(collectUniqueNodes)(const BSIM4Avx512Dyn * restrict d, int N, int out[32])
+B4P(collectUniqueNodes)(const BSIM4Avx512Block * restrict blk,
+                        const BSIM4Avx512Dyn * restrict d,
+                        B4P(instance) * const *InstArray, int N, int out[48])
 {
     int nu = 0;
     int nact = d->n_active;
     for (int lane = 0; lane < nact; lane++) {
-        int nd[4] = {
+        int nd[6] = {
             d->dNodePrime[lane], d->gNodePrime[lane],
-            d->sNodePrime[lane], d->bNodePrime[lane]
+            d->sNodePrime[lane], d->bNodePrime[lane], 0, 0
         };
-        for (int t = 0; t < 4; t++) {
+        int n_cand = 4;
+        if (blk && InstArray) {
+            const B4P(instance) *h = InstArray[blk->instIdx[lane]];
+            if (h->B4P(dNode) != d->dNodePrime[lane]) nd[n_cand++] = h->B4P(dNode);
+            if (h->B4P(sNode) != d->sNodePrime[lane]) nd[n_cand++] = h->B4P(sNode);
+        }
+        for (int t = 0; t < n_cand; t++) {
             int u = nd[t];
             if (u <= 0 || u >= N) continue;
             int dup = 0;
@@ -3733,6 +3840,7 @@ B4P(latentUnfreezeAll)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
         return;
     const BSIM4Avx512Block *blocks = (const BSIM4Avx512Block *)head->B4P(AvxBlocks);
     BSIM4Avx512Dyn *dyn = (BSIM4Avx512Dyn *)head->B4P(AvxDyn);
+    B4P(instance) **InstArray = head->B4P(InstanceArray);
     int nBlocks = lat->nBlocks;
     int sync_s0 = ((ckt->CKTmode & MODETRAN) && !(ckt->CKTmode & MODEINITPRED));
     double ag0 = ckt->CKTag[0];
@@ -3859,12 +3967,14 @@ B4P(ensureLatentState)(B4P(model) *head, CKTcircuit *ckt)
             lat->wakeTol[i] = 1.0e30;
     }
 
+    const BSIM4Avx512Block *blocks = (const BSIM4Avx512Block *)head->B4P(AvxBlocks);
     const BSIM4Avx512Dyn *dyn = (const BSIM4Avx512Dyn *)head->B4P(AvxDyn);
-    int uniq[32];
+    B4P(instance) **InstArray = head->B4P(InstanceArray);
+    int uniq[48];
     for (int bi = 0; bi < nBlocks; bi++) {
         lat->activeList[bi] = bi;
         lat->activePos[bi] = bi;
-        int nu = B4P(collectUniqueNodes)(&dyn[bi], N, uniq);
+        int nu = B4P(collectUniqueNodes)(blocks ? &blocks[bi] : NULL, &dyn[bi], InstArray, N, uniq);
         int is_ana = !dyn[bi].is_digital_blk;
         for (int k = 0; k < nu; k++) {
             lat->nodeBlkPtr[uniq[k] + 1]++;
@@ -3879,7 +3989,7 @@ B4P(ensureLatentState)(B4P(model) *head, CKTcircuit *ckt)
     int *cur = (int *)malloc((size_t)(N + 1) * sizeof(int));
     memcpy(cur, lat->nodeBlkPtr, (size_t)(N + 1) * sizeof(int));
     for (int bi = 0; bi < nBlocks; bi++) {
-        int nu = B4P(collectUniqueNodes)(&dyn[bi], N, uniq);
+        int nu = B4P(collectUniqueNodes)(blocks ? &blocks[bi] : NULL, &dyn[bi], InstArray, N, uniq);
         for (int k = 0; k < nu; k++)
             lat->nodeBlkIdx[cur[uniq[k]]++] = bi;
     }
@@ -3902,14 +4012,95 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
         BSIM4Avx512Dyn *dyn = (BSIM4Avx512Dyn *)head->B4P(AvxDyn);
         int nBlocks = lat_cur->nBlocks;
         int sync_s0 = ((ckt->CKTmode & MODETRAN) && !(ckt->CKTmode & MODEINITPRED));
+        int was_periodic = (lat_cur->cfNeedsSync == 2);
+        int acc_wake = ckt->CKTstat->STATaccepted;
         double cf_vtol_ana = B4P(mrLatentVtol)(ckt, 0);
         double cf_vtol_dig = B4P(mrLatentVtol)(ckt, 1);
-        for (int bi = 0; bi < nBlocks; bi++) {
-            if (!lat_cur->cfIsFastBlk[bi] && !dyn[bi].latent_frozen && dyn[bi].phys_valid) {
-                if (ckt->CKTmode & MODETRAN)
-                    B4P(syncFrozenStateOnWake)(&dyn[bi], ckt, sync_s0);
-                B4P(clearStaleReanchorOnWake)(&dyn[bi], (B4_CKT_EXP_FAST(ckt) && dyn[bi].is_digital_blk) ? cf_vtol_dig : cf_vtol_ana);
-                dyn[bi].last_time = -1.0;
+        if (was_periodic) {
+#if NGSPICE_OPT_GENERAL
+            const double * restrict v1 = (ckt->CKTmrVprev1 != NULL) ? ckt->CKTmrVprev1 : ckt->CKTrhsOld;
+            const double * restrict v2 = (ckt->CKTmrVprev2 != NULL) ? ckt->CKTmrVprev2 : v1;
+#else
+            const double * restrict v1 = ckt->CKTrhsOld;
+            const double * restrict v2 = ckt->CKTrhsOld;
+#endif
+            double *s0 = ckt->CKTstate0;
+            double *s1 = ckt->CKTstate1;
+            double *s2 = ckt->CKTstate2;
+            int is_tran = ((ckt->CKTmode & MODETRAN) != 0);
+#ifdef USE_OMP
+            #pragma omp parallel for schedule(static) if(nBlocks >= 4096 && !omp_in_parallel())
+#endif
+            for (int bi = 0; bi < nBlocks; bi++) {
+                if (!lat_cur->cfIsFastBlk[bi] && !dyn[bi].latent_frozen) {
+                    BSIM4Avx512Dyn *d = &dyn[bi];
+                    int nact = d->n_active;
+                    __mmask8 active_mask = (__mmask8)((1u << nact) - 1u);
+                    v8d vds1, vgs1, vbs1;
+                    B4P(gatherRawVoltages)(d, v1, &vds1, &vgs1, &vbs1);
+                    int near_pre = 0;
+                    if (d->phys_valid) {
+                        v8d dv = v8_max(v8_abs(vds1 - d->base_vds),
+                                 v8_max(v8_abs(vgs1 - d->base_vgs), v8_abs(vbs1 - d->base_vbs)));
+                        if ((v8_le(dv, v8_set1(1.0e-3)) & active_mask) == active_mask)
+                            near_pre = 1;
+                    }
+                    if (near_pre) {
+                        if (is_tran)
+                            B4P(syncFrozenStateOnWake)(d, ckt, sync_s0);
+                        B4P(clearStaleReanchorOnWake)(d, (B4_CKT_EXP_FAST(ckt) && d->is_digital_blk) ? cf_vtol_dig : cf_vtol_ana);
+                        d->last_time = -1.0;
+                    } else {
+                        if (is_tran) {
+                            double a_vds1[8], a_vgs1[8], a_vbs1[8];
+                            double a_vds2[8], a_vgs2[8], a_vbs2[8];
+                            v8_store(a_vds1, vds1); v8_store(a_vgs1, vgs1); v8_store(a_vbs1, vbs1);
+                            if (s2) {
+                                v8d vds2, vgs2, vbs2;
+                                B4P(gatherRawVoltages)(d, v2, &vds2, &vgs2, &vbs2);
+                                v8_store(a_vds2, vds2); v8_store(a_vgs2, vgs2); v8_store(a_vbs2, vbs2);
+                            }
+                            for (int lane = 0; lane < nact; lane++) {
+                                int st = d->stateBase[lane];
+                                double vbd1 = a_vbs1[lane] - a_vds1[lane];
+                                if (s1) {
+                                    s1[st + 0] = vbd1;         s1[st + 1] = a_vbs1[lane];
+                                    s1[st + 2] = a_vgs1[lane]; s1[st + 3] = a_vds1[lane];
+                                }
+                                if (s2) {
+                                    s2[st + 0] = a_vbs2[lane] - a_vds2[lane];
+                                    s2[st + 1] = a_vbs2[lane];
+                                    s2[st + 2] = a_vgs2[lane];
+                                    s2[st + 3] = a_vds2[lane];
+                                }
+                                if (sync_s0 && s0) {
+                                    s0[st + 0] = vbd1;         s0[st + 1] = a_vbs1[lane];
+                                    s0[st + 2] = a_vgs1[lane]; s0[st + 3] = a_vds1[lane];
+                                }
+                            }
+                        }
+                        d->phys_valid = 0;
+                        d->phys_mask = 0;
+                        d->stamp_valid = 0;
+                        d->f32_mask = 0;
+                        d->reanchor_cnt = 0;
+                        d->reanchor_drift = 0.0f;
+                        d->last_active_step = acc_wake;
+                        d->last_time = is_tran ? -2.0 : -1.0;
+                    }
+                }
+            }
+        } else {
+#ifdef USE_OMP
+            #pragma omp parallel for schedule(static) if(nBlocks >= 4096 && !omp_in_parallel())
+#endif
+            for (int bi = 0; bi < nBlocks; bi++) {
+                if (!lat_cur->cfIsFastBlk[bi] && !dyn[bi].latent_frozen && dyn[bi].phys_valid) {
+                    if (ckt->CKTmode & MODETRAN)
+                        B4P(syncFrozenStateOnWake)(&dyn[bi], ckt, sync_s0);
+                    B4P(clearStaleReanchorOnWake)(&dyn[bi], (B4_CKT_EXP_FAST(ckt) && dyn[bi].is_digital_blk) ? cf_vtol_dig : cf_vtol_ana);
+                    dyn[bi].last_time = -1.0;
+                }
             }
         }
         lat_cur->cfNeedsSync = 0;
@@ -3948,6 +4139,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
 
     const BSIM4Avx512Block *blocks = (const BSIM4Avx512Block *)head->B4P(AvxBlocks);
     BSIM4Avx512Dyn *dyn = (BSIM4Avx512Dyn *)head->B4P(AvxDyn);
+    B4P(instance) **InstArray = head->B4P(InstanceArray);
     int N = lat->nNodes;
     int acc = ckt->CKTstat->STATaccepted;
     double ag0 = ckt->CKTag[0];
@@ -4000,10 +4192,15 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
             double * restrict wtol = lat->wakeTol;
             const int * restrict nbptr = lat->nodeBlkPtr;
             const int * restrict nbidx = lat->nodeBlkIdx;
-            int uniq[32];
+            int uniq[48];
             int woke_any = 0;
 
-            int sub_only = (cf_active && B4_CKT_MR_FAST_NODES(ckt) && B4_CKT_MR_SUB_NFAST(ckt) > 0);
+            /* Keep O(nF + n_osc) sub_only scan even during CKTperLatActive using per_osc_list! */
+            const int *per_osc = NULL;
+            int n_per_osc = 0;
+            int osc_ok = B4P(getPerOscList)(ckt, &per_osc, &n_per_osc);
+            int sub_only = (cf_active && osc_ok &&
+                            B4_CKT_MR_FAST_NODES(ckt) && B4_CKT_MR_SUB_NFAST(ckt) > 0);
             if (!sub_only && wtol != NULL) {
                 const __m512i v_abs_mask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
                 int u = 1;
@@ -4027,7 +4224,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                                 BSIM4Avx512Dyn *d = &dyn[bi];
                                 if (!d->latent_frozen) continue;
                                 B4P(stampFrozenDelta)(&blocks[bi], d, km, ag0, -1.0);
-                                int nu = B4P(collectUniqueNodes)(d, N, uniq);
+                                int nu = B4P(collectUniqueNodes)(&blocks[bi], d, InstArray, N, uniq);
                                 for (int k = 0; k < nu; k++) {
                                     int uk = uniq[k];
                                     if (--lat->nodeFrozenCnt[uk] == 0)
@@ -4061,7 +4258,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                         BSIM4Avx512Dyn *d = &dyn[bi];
                         if (!d->latent_frozen) continue;
                         B4P(stampFrozenDelta)(&blocks[bi], d, km, ag0, -1.0);
-                        int nu = B4P(collectUniqueNodes)(d, N, uniq);
+                        int nu = B4P(collectUniqueNodes)(&blocks[bi], d, InstArray, N, uniq);
                         for (int k = 0; k < nu; k++) {
                             int uk = uniq[k];
                             if (--lat->nodeFrozenCnt[uk] == 0)
@@ -4083,9 +4280,13 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                     }
                 }
             } else {
-                int n_loop = sub_only ? B4_CKT_MR_SUB_NFAST(ckt) : (N - 1);
+                int mr_nfast = B4_CKT_MR_SUB_NFAST(ckt);
+                const int *mr_fn = B4_CKT_MR_FAST_NODES(ckt);
+                int n_loop = sub_only ? (mr_nfast + n_per_osc) : (N - 1);
                 for (int li = 0; li < n_loop; li++) {
-                    int node = sub_only ? B4_CKT_MR_FAST_NODES(ckt)[li] : (li + 1);
+                    int node = sub_only
+                        ? ((li < mr_nfast) ? mr_fn[li] : per_osc[li - mr_nfast])
+                        : (li + 1);
                     if (node <= 0 || node >= N || fcnt[node] == 0) continue;
                     double vnow = rhsOld[node];
                     double hw = is_ana_node[node] ? half_wake_ana : half_wake_dig;
@@ -4097,7 +4298,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                         BSIM4Avx512Dyn *d = &dyn[bi];
                         if (!d->latent_frozen) continue;
                         B4P(stampFrozenDelta)(&blocks[bi], d, km, ag0, -1.0);
-                        int nu = B4P(collectUniqueNodes)(d, N, uniq);
+                        int nu = B4P(collectUniqueNodes)(&blocks[bi], d, InstArray, N, uniq);
                         for (int k = 0; k < nu; k++) {
                             int uk = uniq[k];
                             if (--lat->nodeFrozenCnt[uk] == 0 && wtol)
@@ -4176,7 +4377,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 if (icap_floor_dig < s_dit_fl)
                     icap_floor_dig = s_dit_fl;
             }
-            int uniq[32];
+            int uniq[48];
             int froze_any = 0;
 
             for (int ai = lat->nActive - 1; ai >= 0; ai--) {
@@ -4287,7 +4488,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 if ((int)d->latent_streak < streak_req)
                     continue;
 
-                int nu = B4P(collectUniqueNodes)(d, N, uniq);
+                int nu = B4P(collectUniqueNodes)(&blocks[bi], d, InstArray, N, uniq);
                 int slew_ok = 1, snap_ok = 1;
                 const int check_slew = can_reanchor;
                 const double slew_fac = (lat_ef == 2) ? 0.30 : 0.20;
@@ -4393,7 +4594,18 @@ build_cf_list:
     if (cf_active && B4_CKT_MR_FAST_NODES(ckt) && B4_CKT_MR_SUB_NFAST(ckt) > 0 &&
         lat->cfEpoch != B4_CKT_MR_SUB_EPOCH(ckt))
     {
-        memset(lat->cfIsFastBlk, 0, (size_t)nBlocks);
+        if (B4P(g_cf_aux_lat) != lat) {
+            B4P(g_cf_aux_lat) = lat;
+            B4P(g_cf_aux_all_init) = 0;
+        }
+        if (lat->cfEpoch != 0 && lat->nFrozen == 0 && lat->cfNFast >= 0 && lat->cfNFast < (nBlocks >> 3)) {
+            const int * restrict prev_fl = lat->cfFastList;
+            int prev_nf = lat->cfNFast;
+            for (int k = 0; k < prev_nf; k++)
+                lat->cfIsFastBlk[prev_fl[k]] = 0;
+        } else {
+            memset(lat->cfIsFastBlk, 0, (size_t)nBlocks);
+        }
         const int * restrict fn = B4_CKT_MR_FAST_NODES(ckt);
         int nF = B4_CKT_MR_SUB_NFAST(ckt);
         const int * restrict nbptr = lat->nodeBlkPtr;
@@ -4412,17 +4624,30 @@ build_cf_list:
                 }
             }
         }
-        /* Include any non-frozen block that has never been evaluated yet */
-        for (int bi = 0; bi < nBlocks; bi++) {
-            if (!lat->cfIsFastBlk[bi] && !dyn[bi].latent_frozen && dyn[bi].last_s0 == NULL) {
-                lat->cfIsFastBlk[bi] = 1;
-                lat->cfFastList[n_fast_blk++] = bi;
+        /* Include any non-frozen block that has never been evaluated yet (skipped once all_init==1) */
+        if (!B4P(g_cf_aux_all_init)) {
+            int uninit_cnt = 0;
+            for (int bi = 0; bi < nBlocks; bi++) {
+                if (dyn[bi].last_s0 == NULL) {
+                    uninit_cnt++;
+                    if (!lat->cfIsFastBlk[bi] && !dyn[bi].latent_frozen) {
+                        lat->cfIsFastBlk[bi] = 1;
+                        lat->cfFastList[n_fast_blk++] = bi;
+                    }
+                }
             }
+            if (uninit_cnt == 0)
+                B4P(g_cf_aux_all_init) = 1;
         }
         lat->cfNFast = n_fast_blk;
         lat->cfEpoch = B4_CKT_MR_SUB_EPOCH(ckt);
-        if (n_fast_blk < nBlocks - lat->nFrozen)
-            lat->cfNeedsSync = 1;
+        if (n_fast_blk < nBlocks - lat->nFrozen) {
+            int want_sync = B4P(cktPerLatActive)(ckt) ? 2 : 1;
+            if (want_sync > lat->cfNeedsSync)
+                lat->cfNeedsSync = want_sync;
+        }
+    } else if (cf_active && B4P(cktPerLatActive)(ckt) && lat->cfNeedsSync == 1) {
+        lat->cfNeedsSync = 2;
     }
 }
 #endif /* KLU */
@@ -5227,6 +5452,7 @@ B4P(loadKluParStep0Delta)(GENmodel *inModel, CKTcircuit *ckt,
     B4P(model) *head = (B4P(model) *)inModel;
     const BSIM4Avx512Block *blocks = (const BSIM4Avx512Block *)head->B4P(AvxBlocks);
     BSIM4Avx512Dyn *dyn = (BSIM4Avx512Dyn *)head->B4P(AvxDyn);
+    B4P(instance) **InstArray = head->B4P(InstanceArray);
     int nBlocks = head->B4P(AvxBlockCount);
     B4P(instance) **InstArray = head->B4P(InstanceArray);
     const int *act_list = NULL;
@@ -7359,13 +7585,27 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
     double vtol = B4P(avxBypassTol)(ckt);
     const int allow_vsig_skip = (mr_trunc_en && vtol > 0.0 && vtol <= 1.0e-4 && ckt->CKTrhsOld != NULL);
 
+    const BSIM4AvxLatentState *lat_t = (const BSIM4AvxLatentState *)head->B4P(AvxLatent);
+    const int *act_list = NULL;
+    int n_iter = nBlocks;
+    int sub_mode = 0;
+    if (B4_CKT_MR_SUB_ACTIVE(ckt) && lat_t && lat_t->cfEpoch == B4_CKT_MR_SUB_EPOCH(ckt)) {
+        act_list = lat_t->cfFastList;
+        n_iter = lat_t->cfNFast;
+        sub_mode = 1;
+    } else if (lat_t && lat_t->nFrozen > 0) {
+        act_list = lat_t->activeList;
+        n_iter = lat_t->nActive;
+    }
+
     double minStep = *timeStep;
 #ifdef USE_OMP
-    int eff_tr = ngspice_get_circuit_omp_threads(ckt, nBlocks * 8, 4096);
+    int eff_tr = ngspice_get_circuit_omp_threads(ckt, n_iter * 8, 4096);
     if (eff_tr > 32) eff_tr = 32;
-    if (nBlocks > 32 && eff_tr > 1) {
+    if (n_iter > 32 && eff_tr > 1) {
         #pragma omp parallel for num_threads(eff_tr) schedule(static, 64) reduction(min:minStep)
-        for (int bi = 0; bi < nBlocks; bi++) {
+        for (int ii = 0; ii < n_iter; ii++) {
+            int bi = act_list ? act_list[ii] : ii;
             if (mr_trunc_en && dyn[bi].phys_valid && dyn[bi].last_active_step < active_cutoff)
                 continue;
             minStep = B4P(terrBlock8)(&dyn[bi], s0, s1, s2, s3, s4, ord,
@@ -7376,19 +7616,6 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
     } else
 #endif
     {
-        const BSIM4AvxLatentState *lat = (const BSIM4AvxLatentState *)head->B4P(AvxLatent);
-        const int *act_list = NULL;
-        int n_iter = nBlocks;
-        int sub_mode = 0;
-        if (B4_CKT_MR_SUB_ACTIVE(ckt) && lat && lat->cfEpoch == B4_CKT_MR_SUB_EPOCH(ckt)) {
-            act_list = lat->cfFastList;
-            n_iter = lat->cfNFast;
-            sub_mode = 1;
-        } else if (lat && lat->nFrozen > 0) {
-            act_list = lat->activeList;
-            n_iter = lat->nActive;
-        }
-
         B4P(TruncFrontier) *front = (allow_vsig_skip && nBlocks >= 64)
             ? B4P(get_trunc_frontier)(head, ckt, dyn, nBlocks, vtol) : NULL;
 

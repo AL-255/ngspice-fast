@@ -2078,6 +2078,20 @@ if test "x$ng_have_klu" = xyes ; then
 fi
 AC_DEFINE_UNQUOTED([CONFIG_OPT_LATENCY], [$ng_opt_latency], [Layer 3: FastSPICE event-driven multirate latency engine])
 
+# 26. Periodic-latency waveform caching & synchronized envelope engine (requires opt-latency)
+AC_ARG_ENABLE([opt-latency-periodic],
+    [AS_HELP_STRING([--disable-opt-latency-periodic],
+        [Disable periodic-latency waveform caching & synchronized envelope engine (default: tracks opt-latency)])],
+    [],
+    [enable_opt_latency_periodic=auto])
+ng_opt_latency_periodic=0
+if test "x$ng_opt_latency" = x1 ; then
+    ng_opt_latency_periodic=1
+    if test "x$enable_opt_latency_periodic" = xyes ; then ng_opt_latency_periodic=1
+    elif test "x$enable_opt_latency_periodic" = xno ; then ng_opt_latency_periodic=0 ; fi
+fi
+AC_DEFINE_UNQUOTED([CONFIG_OPT_LATENCY_PERIODIC], [$ng_opt_latency_periodic], [Layer 3: Periodic-latency waveform caching & synchronized envelope engine])
+
 # Output Files
 # ------------
 

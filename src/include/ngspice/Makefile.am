@@ -117,6 +117,7 @@ noinst_HEADERS = \
 	optndefs.h	\
 	osdiitf.h       \
 	outpdefs.h	\
+	periodic_latency.h \
 	plot.h		\
 	pnode.h		\
 	profile.h	\

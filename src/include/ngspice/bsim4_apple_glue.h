@@ -22,6 +22,9 @@
 #if NGSPICE_OPT_BSIM4_FP32
 #include "ngspice/bsim4_arm64_fp32.h"
 #endif
+#if NGSPICE_OPT_LATENCY_PERIODIC
+#include "ngspice/periodic_latency.h"
+#endif
 
 #define B4S_MAX_SG 8
 #ifndef B4S_MAX_W
@@ -48,6 +51,51 @@ b4a_use_soa12_here(void)
 }
 
 #define B4A_PF_HIST_VALID 1u
+#define B4A_PF_PER_RESEED 2u
+
+static inline int
+B4P(cktPerLatActive)(const CKTcircuit *ckt)
+{
+#if NGSPICE_OPT_GENERAL && NGSPICE_OPT_LATENCY_PERIODIC
+    return (ckt && ckt->CKTperLatActive && ckt->CKTperReplayV != NULL) ? 1 : 0;
+#else
+    (void)ckt;
+    return 0;
+#endif
+}
+
+static inline int
+B4P(getPerOscList)(const CKTcircuit *ckt, const int **osc_out, int *n_osc_out)
+{
+    *osc_out = NULL;
+    *n_osc_out = 0;
+#if NGSPICE_OPT_GENERAL && NGSPICE_OPT_LATENCY_PERIODIC
+    if (B4P(cktPerLatActive)(ckt)) {
+        const PerLatEngine *pl = (const PerLatEngine *)ckt->CKTperLat;
+        if (!pl)
+            return 0;
+        if (pl->per_osc_list != NULL && pl->n_per_osc_list > 0) {
+            *osc_out = pl->per_osc_list;
+            *n_osc_out = pl->n_per_osc_list;
+            return 1;
+        }
+        return (pl->n_per_latent == 0) ? 1 : 0;
+    }
+#else
+    (void)ckt;
+#endif
+    return 1;
+}
+
+typedef struct {
+    const BSIM4AppleLatentState *lat_key;
+    int  all_phys_valid;
+    int *cf_act_groups;
+    int  cf_act_cap;
+    int  cf_n_act_groups;
+} B4P(CfAuxState);
+
+static B4P(CfAuxState) B4P(g_cf_aux) = { NULL, 0, NULL, 0, 0 };
 
 #ifdef USE_OMP
 typedef struct {
@@ -189,6 +237,14 @@ B4P(freeAvxLatent)(void *p)
     free(lat->cfFastList);
     free(lat->cfGrpStart);
     free(lat->cfGrpCnt);
+    if (B4P(g_cf_aux).lat_key == lat) {
+        free(B4P(g_cf_aux).cf_act_groups);
+        B4P(g_cf_aux).lat_key = NULL;
+        B4P(g_cf_aux).all_phys_valid = 0;
+        B4P(g_cf_aux).cf_act_groups = NULL;
+        B4P(g_cf_aux).cf_act_cap = 0;
+        B4P(g_cf_aux).cf_n_act_groups = 0;
+    }
     free(lat->cfIsFastInst);
     free(lat);
 }
@@ -2376,11 +2432,18 @@ B4P(scatterAosOne)(B4P(instance) *here, const BSIM4AppleOut *out, int lane)
 
 #ifdef KLU
 static inline int
-B4P(collectUniqueNodesInst)(const BSIM4AppleCheck * restrict c, int N, int out[4])
+B4P(collectUniqueNodesInst)(const BSIM4AppleCheck * restrict c,
+                            B4P(instance) * const *InstArray, int N, int out[6])
 {
     int nu = 0;
-    int nd[4] = { c->dNodePrime, c->gNodePrime, c->sNodePrime, c->bNodePrime };
-    for (int t = 0; t < 4; t++) {
+    int nd[6] = { c->dNodePrime, c->gNodePrime, c->sNodePrime, c->bNodePrime, 0, 0 };
+    int n_cand = 4;
+    if (__builtin_expect((c->has_dint | c->has_sint) && InstArray != NULL, 0)) {
+        const B4P(instance) *here = InstArray[c->instIdx];
+        if (c->has_dint) nd[n_cand++] = here->B4P(dNode);
+        if (c->has_sint) nd[n_cand++] = here->B4P(sNode);
+    }
+    for (int t = 0; t < n_cand; t++) {
         int u = nd[t];
         if (u <= 0 || u >= N) continue;
         int dup = 0;
@@ -2736,11 +2799,12 @@ B4P(ensureLatentState)(B4P(model) *head, CKTcircuit *ckt)
         }
     }
 
-    int uniq[4];
+    B4P(instance) **InstArray = head->B4P(InstanceArray);
+    int uniq[6];
     for (int i = 0; i < nElig; i++) {
         lat->activeList[i] = i;
         lat->activePos[i] = i;
-        int nu = B4P(collectUniqueNodesInst)(&checks[i], N, uniq);
+        int nu = B4P(collectUniqueNodesInst)(&checks[i], InstArray, N, uniq);
         int is_ana_inst = !pack->stamps[i].is_digital;
         for (int k = 0; k < nu; k++) {
             lat->nodeInstPtr[uniq[k] + 1]++;
@@ -2760,7 +2824,7 @@ B4P(ensureLatentState)(B4P(model) *head, CKTcircuit *ckt)
     }
     memcpy(cur, lat->nodeInstPtr, (size_t)(N + 1) * sizeof(int));
     for (int i = 0; i < nElig; i++) {
-        int nu = B4P(collectUniqueNodesInst)(&checks[i], N, uniq);
+        int nu = B4P(collectUniqueNodesInst)(&checks[i], InstArray, N, uniq);
         for (int k = 0; k < nu; k++)
             lat->nodeInstIdx[cur[uniq[k]]++] = i;
     }
@@ -2782,14 +2846,92 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
     int cf_just_synced = 0;
     if (!cf_active && lat_cur && lat_cur->cfNeedsSync && pack) {
         BSIM4AppleCheck *checks = pack->checks;
+        BSIM4AppleStamp *stamps_mut = pack->stamps;
         const BSIM4AppleL2 *l2s = pack->l2s;
         int nElig = lat_cur->nElig;
         int sync_s0 = ((ckt->CKTmode & MODETRAN) && !(ckt->CKTmode & MODEINITPRED));
-        for (int i = 0; i < nElig; i++) {
-            if (!lat_cur->cfIsFastInst[i] && !lat_cur->latentFrozen[i]) {
-                if (checks[i].phys_valid && (ckt->CKTmode & MODETRAN))
-                    B4P(syncFrozenStateOnWake)(&checks[i], &l2s[i], ckt, sync_s0);
-                checks[i].stamp_valid = 0;
+        int was_periodic = (lat_cur->cfNeedsSync == 2);
+        int acc_wake = ckt->CKTstat->STATaccepted;
+        if (was_periodic) {
+#if NGSPICE_OPT_GENERAL
+            const double * restrict v1 = (ckt->CKTmrVprev1 != NULL) ? ckt->CKTmrVprev1 : ckt->CKTrhsOld;
+            const double * restrict v2 = (ckt->CKTmrVprev2 != NULL) ? ckt->CKTmrVprev2 : v1;
+#else
+            const double * restrict v1 = ckt->CKTrhsOld;
+            const double * restrict v2 = ckt->CKTrhsOld;
+#endif
+            double *s0 = ckt->CKTstate0;
+            double *s1 = ckt->CKTstate1;
+            double *s2 = ckt->CKTstate2;
+            int is_tran = ((ckt->CKTmode & MODETRAN) != 0);
+            int cleared_phys = 0;
+#ifdef USE_OMP
+            #pragma omp parallel for schedule(static) reduction(|:cleared_phys) if(nElig >= 16384 && !omp_in_parallel())
+#endif
+            for (int i = 0; i < nElig; i++) {
+                if (!lat_cur->cfIsFastInst[i] && !lat_cur->latentFrozen[i]) {
+                    BSIM4AppleCheck *c = &checks[i];
+                    double t = c->type;
+                    double vs1 = v1[c->sNodePrime];
+                    double vds1 = (v1[c->dNodePrime] - vs1) * t;
+                    double vgs1 = (v1[c->gNodePrime] - vs1) * t;
+                    double vbs1 = (v1[c->bNodePrime] - vs1) * t;
+                    int near_pre = 0;
+                    if (c->phys_valid) {
+                        double d0 = fabs(vds1 - l2s[i].a_vds);
+                        double d1 = fabs(vgs1 - l2s[i].a_vgs);
+                        double d2 = fabs(vbs1 - l2s[i].a_vbs);
+                        if (d0 <= 1.0e-3 && d1 <= 1.0e-3 && d2 <= 1.0e-3)
+                            near_pre = 1;
+                    }
+                    if (near_pre) {
+                        if (is_tran)
+                            B4P(syncFrozenStateOnWake)(c, &l2s[i], ckt, sync_s0);
+                        c->stamp_valid = 0;
+                    } else {
+                        int st = c->stateBase;
+                        double vbd1 = vbs1 - vds1;
+                        if (is_tran) {
+                            if (s1) {
+                                s1[st + 0] = vbd1; s1[st + 1] = vbs1;
+                                s1[st + 2] = vgs1; s1[st + 3] = vds1;
+                            }
+                            if (s2) {
+                                double vs2 = v2[c->sNodePrime];
+                                double vds2 = (v2[c->dNodePrime] - vs2) * t;
+                                double vgs2 = (v2[c->gNodePrime] - vs2) * t;
+                                double vbs2 = (v2[c->bNodePrime] - vs2) * t;
+                                s2[st + 0] = vbs2 - vds2; s2[st + 1] = vbs2;
+                                s2[st + 2] = vgs2;        s2[st + 3] = vds2;
+                            }
+                            if (sync_s0 && s0) {
+                                s0[st + 0] = vbd1; s0[st + 1] = vbs1;
+                                s0[st + 2] = vgs1; s0[st + 3] = vds1;
+                            }
+                        }
+                        c->phys_valid = 0;
+                        c->stamp_valid = 0;
+                        c->last_active_step = acc_wake;
+                        stamps_mut[i].f32_used = 0;
+                        stamps_mut[i].reanchor_cnt = 0;
+                        stamps_mut[i].reanchor_drift = 0.0f;
+                        stamps_mut[i].pad_flags = is_tran ? B4A_PF_PER_RESEED : 0u;
+                        cleared_phys = 1;
+                    }
+                }
+            }
+            if (cleared_phys && B4P(g_cf_aux).lat_key == lat_cur)
+                B4P(g_cf_aux).all_phys_valid = 0;
+        } else {
+#ifdef USE_OMP
+            #pragma omp parallel for schedule(static) if(nElig >= 16384 && !omp_in_parallel())
+#endif
+            for (int i = 0; i < nElig; i++) {
+                if (!lat_cur->cfIsFastInst[i] && !lat_cur->latentFrozen[i]) {
+                    if (checks[i].phys_valid && (ckt->CKTmode & MODETRAN))
+                        B4P(syncFrozenStateOnWake)(&checks[i], &l2s[i], ckt, sync_s0);
+                    checks[i].stamp_valid = 0;
+                }
             }
         }
         lat_cur->cfNeedsSync = 0;
@@ -2804,9 +2946,10 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
 #ifdef USE_OMP
     nthreads = omp_get_max_threads();
 #endif
+    int lat_ok = (lat_en && nthreads == 1);
     int eligible = (head->B4P(AvxBuilt) && head->B4P(AvxDynValid) && pack &&
                     B4P(isAvxEligibleTran)(ckt) && !B4P(AvxNeedAosSync) &&
-                    pack->nElig > 32 && nFb == 0 && nthreads == 1 &&
+                    pack->nElig > 32 && nFb == 0 && (lat_ok || cf_active) &&
                     ckt->CKTtime > 0.0 && ckt->CKTsenInfo == NULL);
     if (!eligible) {
         if (lat_en)
@@ -2827,7 +2970,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
     int acc = ckt->CKTstat->STATaccepted;
     double ag0 = ckt->CKTag[0];
 
-    if (lat_en) {
+    if (lat_ok) {
         int rhs_len = (int)km->KLUmatrixNrhs + 1;
         if (rhs_len < ckt->CKTmaxEqNum + 1) rhs_len = ckt->CKTmaxEqNum + 1;
         if (!B4P(ensureLatentBuffers)(km, rhs_len))
@@ -2861,16 +3004,23 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
             double * restrict vsnap = lat->vSnap;
             const int * restrict niptr = lat->nodeInstPtr;
             const int * restrict niidx = lat->nodeInstIdx;
-            int uniq[4];
+            int uniq[6];
             int woke_any = 0;
 
             const int *mr_fn = B4_CKT_MR_FAST_NODES(ckt);
             int mr_nfast = B4_CKT_MR_SUB_NFAST(ckt);
-            int sub_only = (cf_active && mr_fn && mr_nfast > 0);
-            int n_loop = sub_only ? mr_nfast : (N - 1);
+            const int *per_osc = NULL;
+            int n_per_osc = 0;
+            /* Keep O(nF + n_osc) sub_only scan even during CKTperLatActive using the compact
+             * per_osc_list (eliminating 1.10M-node scan per NR iter on SLS!). */
+            int osc_ok = B4P(getPerOscList)(ckt, &per_osc, &n_per_osc);
+            int sub_only = (cf_active && osc_ok && mr_fn && mr_nfast > 0);
+            int n_loop = sub_only ? (mr_nfast + n_per_osc) : (N - 1);
             const int exp_fast_l = B4_CKT_EXP_FAST(ckt);
             for (int li = 0; li < n_loop; li++) {
-                int node = sub_only ? mr_fn[li] : (li + 1);
+                int node = sub_only
+                    ? ((li < mr_nfast) ? mr_fn[li] : per_osc[li - mr_nfast])
+                    : (li + 1);
                 if (node <= 0 || node >= N || fcnt[node] == 0) continue;
                 double vnow = rhsOld[node];
                 double dv_n = fabs(vnow - vsnap[node]);
@@ -2884,7 +3034,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                     if (!lat->latentFrozen[idx]) continue;
                     BSIM4AppleCheck *c = &checks[idx];
                     B4P(stampFrozenDelta)(c, &stamps[idx], &l2s[idx], InstArray, km, ag0, -1.0);
-                    int nu = B4P(collectUniqueNodesInst)(c, N, uniq);
+                    int nu = B4P(collectUniqueNodesInst)(c, InstArray, N, uniq);
                     for (int k = 0; k < nu; k++)
                         lat->nodeFrozenCnt[uniq[k]]--;
                     B4P(syncFrozenStateOnWake)(c, &l2s[idx], ckt, !is_pred);
@@ -2895,6 +3045,8 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                     if (stamps_mut[idx].f32_used) {
                         c->phys_valid = 0;
                         stamps_mut[idx].f32_used = 0;
+                        if (B4P(g_cf_aux).lat_key == lat)
+                            B4P(g_cf_aux).all_phys_valid = 0;
                     }
                     c->last_active_step = acc;
                     lat->activePos[idx] = lat->nActive;
@@ -2980,7 +3132,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                     icap_floor_dig = s_dit_fl;
             }
             int pack_gmin_ok = (pack->step_valid && pack->last_gmin == ckt->CKTgmin);
-            int uniq[4];
+            int uniq[6];
             int froze_any = 0;
 
             for (int ai = lat->nActive - 1; ai >= 0; ai--) {
@@ -3073,7 +3225,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 if ((int)lat->latentStreak[idx] < inst_streak_req)
                     continue;
 
-                int nu = B4P(collectUniqueNodesInst)(c, N, uniq);
+                int nu = B4P(collectUniqueNodesInst)(c, InstArray, N, uniq);
                 int slew_ok = 1, snap_ok = 1;
                 const int check_slew = can_reanchor;
                 const double slew_fac = (lat_ef == 2) ? 0.30 : 0.20;
@@ -3119,6 +3271,8 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                         if (sp->reanchor_cnt >= 4 || (double)sp->reanchor_drift + step_drift > 2.5 * inst_vtol) {
                             c->phys_valid = 0;
                             c->stamp_valid = 0;
+                            if (B4P(g_cf_aux).lat_key == lat)
+                                B4P(g_cf_aux).all_phys_valid = 0;
                             sp->reanchor_cnt = 0;
                             sp->reanchor_drift = 0.0f;
                             lat->latentStreak[idx] = 0;
@@ -3191,8 +3345,32 @@ build_cf_list:
     if (cf_active && B4_CKT_MR_FAST_NODES(ckt) && B4_CKT_MR_SUB_NFAST(ckt) > 0 &&
         lat->cfEpoch != B4_CKT_MR_SUB_EPOCH(ckt))
     {
-        memset(lat->cfIsFastInst, 0, (size_t)nElig);
-        memset(lat->cfGrpCnt, 0, (size_t)nGroups * sizeof(int));
+        if (B4P(g_cf_aux).lat_key != lat) {
+            B4P(g_cf_aux).lat_key = lat;
+            B4P(g_cf_aux).all_phys_valid = 0;
+            B4P(g_cf_aux).cf_n_act_groups = 0;
+        }
+        if (B4P(g_cf_aux).cf_act_cap < nGroups) {
+            free(B4P(g_cf_aux).cf_act_groups);
+            B4P(g_cf_aux).cf_act_groups = (int *)malloc((size_t)nGroups * sizeof(int));
+            B4P(g_cf_aux).cf_act_cap = B4P(g_cf_aux).cf_act_groups ? nGroups : 0;
+        }
+        /* Clear cfIsFastInst in O(prev_cfNFast) when no frozen instances exist, avoiding O(nElig) memset */
+        if (lat->cfEpoch != 0 && lat->nFrozen == 0 && lat->cfNFast >= 0 && lat->cfNFast < (nElig >> 3)) {
+            const int * restrict prev_fl = lat->cfFastList;
+            int prev_nf = lat->cfNFast;
+            for (int k = 0; k < prev_nf; k++)
+                lat->cfIsFastInst[prev_fl[k]] = 0;
+            if (B4P(g_cf_aux).cf_act_groups && B4P(g_cf_aux).cf_n_act_groups < (nGroups >> 2)) {
+                for (int agi = 0; agi < B4P(g_cf_aux).cf_n_act_groups; agi++)
+                    lat->cfGrpCnt[B4P(g_cf_aux).cf_act_groups[agi]] = 0;
+            } else {
+                memset(lat->cfGrpCnt, 0, (size_t)nGroups * sizeof(int));
+            }
+        } else {
+            memset(lat->cfIsFastInst, 0, (size_t)nElig);
+            memset(lat->cfGrpCnt, 0, (size_t)nGroups * sizeof(int));
+        }
         const int * restrict fn = B4_CKT_MR_FAST_NODES(ckt);
         int nF = B4_CKT_MR_SUB_NFAST(ckt);
         const int * restrict niptr = lat->nodeInstPtr;
@@ -3214,21 +3392,37 @@ build_cf_list:
                 }
             }
         }
-        /* Include any non-frozen instance that has never been evaluated yet */
-        for (int idx = 0; idx < nElig; idx++) {
-            if (!lat->cfIsFastInst[idx] && !lat->latentFrozen[idx] && !checks[idx].phys_valid) {
-                lat->cfIsFastInst[idx] = 1;
-                tmp[n_fast_inst++] = idx;
-                lat->cfGrpCnt[lat->instGroup[idx]]++;
+        /* Include any non-frozen instance that has never been evaluated yet (skipped once allPhysValid==1!) */
+        if (!B4P(g_cf_aux).all_phys_valid) {
+            int uninit_cnt = 0;
+            for (int idx = 0; idx < nElig; idx++) {
+                if (!checks[idx].phys_valid) {
+                    uninit_cnt++;
+                    if (!lat->cfIsFastInst[idx] && !lat->latentFrozen[idx]) {
+                        lat->cfIsFastInst[idx] = 1;
+                        tmp[n_fast_inst++] = idx;
+                        lat->cfGrpCnt[lat->instGroup[idx]]++;
+                    }
+                }
+            }
+            if (uninit_cnt == 0)
+                B4P(g_cf_aux).all_phys_valid = 1;
+        }
+        /* Bucket fast non-frozen instances by group & build compact active-group index list */
+        int pos = 0;
+        int n_act_grp = 0;
+        int * restrict act_g = B4P(g_cf_aux).cf_act_groups;
+        for (int gi = 0; gi < nGroups; gi++) {
+            int gc = lat->cfGrpCnt[gi];
+            lat->cfGrpStart[gi] = pos;
+            if (gc > 0) {
+                pos += gc;
+                lat->cfGrpCnt[gi] = 0;
+                if (act_g)
+                    act_g[n_act_grp++] = gi;
             }
         }
-        /* Bucket fast non-frozen instances by group for dense 2-wide NEON batching */
-        int pos = 0;
-        for (int gi = 0; gi < nGroups; gi++) {
-            lat->cfGrpStart[gi] = pos;
-            pos += lat->cfGrpCnt[gi];
-            lat->cfGrpCnt[gi] = 0;
-        }
+        B4P(g_cf_aux).cf_n_act_groups = n_act_grp;
         for (int k = 0; k < n_fast_inst; k++) {
             int idx = tmp[k];
             int gi = lat->instGroup[idx];
@@ -3236,8 +3430,13 @@ build_cf_list:
         }
         lat->cfNFast = n_fast_inst;
         lat->cfEpoch = B4_CKT_MR_SUB_EPOCH(ckt);
-        if (n_fast_inst < nElig - lat->nFrozen)
-            lat->cfNeedsSync = 1;
+        if (n_fast_inst < nElig - lat->nFrozen) {
+            int want_sync = B4P(cktPerLatActive)(ckt) ? 2 : 1;
+            if (want_sync > lat->cfNeedsSync)
+                lat->cfNeedsSync = want_sync;
+        }
+    } else if (cf_active && B4P(cktPerLatActive)(ckt) && lat->cfNeedsSync == 1) {
+        lat->cfNeedsSync = 2;
     }
 }
 #endif /* KLU */
@@ -3345,6 +3544,13 @@ B4P(flushSgPoolBucket)(
 #endif
 
     for (int l = 0; l < nact; l++) {
+        if (__builtin_expect((spts[l]->pad_flags & B4A_PF_PER_RESEED) != 0, 0)) {
+            spts[l]->pad_flags &= (uint8_t)~B4A_PF_PER_RESEED;
+            B4P(syncFrozenStateOnWake)(cpts[l], l2pts[l], ckt, 0);
+            bsim4_apple_l2_assemble_one(cpts[l], l2pts[l], spts[l], bvds[l], bvgs[l], bvbs[l], 0,
+                                        ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+                                        ckt->CKTstate0, ckt->CKTstate1, ckt->CKTstate2, ckt->CKTstate3);
+        }
         spts[l]->f32_used = 0;
         spts[l]->reanchor_cnt = 0;
         spts[l]->reanchor_drift = 0.0f;
@@ -3440,6 +3646,13 @@ B4P(flushLutBatchFull)(
     int ne = *n_eval_io;
     for (int l = 0; l < n_lut; l++) {
         if (hit_mask[l]) {
+            if (__builtin_expect((spts[l]->pad_flags & B4A_PF_PER_RESEED) != 0, 0)) {
+                spts[l]->pad_flags &= (uint8_t)~B4A_PF_PER_RESEED;
+                B4P(syncFrozenStateOnWake)(cpts[l], l2pts[l], ckt, 0);
+                bsim4_apple_l2_assemble_one(cpts[l], l2pts[l], spts[l], lut_vds[l], lut_vgs[l], lut_vbs[l], 0,
+                                            ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+                                            ckt->CKTstate0, ckt->CKTstate1, ckt->CKTstate2, ckt->CKTstate3);
+            }
             cpts[l]->last_active_step = acc;
             cpts[l]->phys_valid = 1;
             cpts[l]->stamp_valid = 1;
@@ -3809,6 +4022,13 @@ B4P(evalAppleGroupList)(
             }
 
             for (int l = 0; l < nact; l++) {
+                if (__builtin_expect(!dc_only && (spts[l]->pad_flags & B4A_PF_PER_RESEED) != 0, 0)) {
+                    spts[l]->pad_flags &= (uint8_t)~B4A_PF_PER_RESEED;
+                    B4P(syncFrozenStateOnWake)(cpts[l], l2pts[l], ckt, 0);
+                    bsim4_apple_l2_assemble_one(cpts[l], l2pts[l], spts[l], bvds[l], bvgs[l], bvbs[l], 0,
+                                                ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+                                                s0, s1, s2, s3);
+                }
                 spts[l]->f32_used = 0;
                 spts[l]->reanchor_cnt = 0;
                 spts[l]->reanchor_drift = 0.0f;
@@ -3876,6 +4096,13 @@ B4P(evalAppleGroupList)(
                 s0, s1, s2, s3, need_aos ? &out : NULL, need_aos, dc_only);
 
             for (int l = 0; l < nact; l++) {
+                if (__builtin_expect(!dc_only && (spts[l]->pad_flags & B4A_PF_PER_RESEED) != 0, 0)) {
+                    spts[l]->pad_flags &= (uint8_t)~B4A_PF_PER_RESEED;
+                    B4P(syncFrozenStateOnWake)(cpts[l], l2pts[l], ckt, 0);
+                    bsim4_apple_l2_assemble_one(cpts[l], l2pts[l], spts[l], bvds[l], bvgs[l], bvbs[l], 0,
+                                                ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
+                                                s0, s1, s2, s3);
+                }
                 spts[l]->f32_used = 0;
                 spts[l]->reanchor_cnt = 0;
                 spts[l]->reanchor_drift = 0.0f;
@@ -3962,23 +4189,51 @@ B4P(runApplePackEx)(
         double tvg[B4A_MAX_GROUP_CHUNK + 4];
         double tvb[B4A_MAX_GROUP_CHUNK + 4];
         const BSIM4AppleLatentState *lat_p = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
-        int use_lat_p = (stamp_mode == 1 && !dc_only && lat_p && lat_p->nFrozen > 0);
-        #pragma omp for schedule(guided, 1) nowait
-        for (int gi = 0; gi < nGroups; gi++) {
-            if (use_lat_p) {
-                int gcnt = lat_p->grpActiveCnt[gi];
+        int use_cf_p = ((stamp_mode == 1 || stamp_mode == 5) && !dc_only &&
+                        B4_CKT_MR_SUB_ACTIVE(ckt) && lat_p &&
+                        lat_p->cfEpoch == B4_CKT_MR_SUB_EPOCH(ckt));
+        int use_lat_p = (!use_cf_p && stamp_mode == 1 && !dc_only && lat_p && lat_p->nFrozen > 0);
+        if (use_cf_p && B4P(g_cf_aux).lat_key == lat_p && B4P(g_cf_aux).cf_act_groups != NULL) {
+            const int * restrict act_g = B4P(g_cf_aux).cf_act_groups;
+            int n_ag = B4P(g_cf_aux).cf_n_act_groups;
+            #pragma omp for schedule(guided, 1) nowait
+            for (int agi = 0; agi < n_ag; agi++) {
+                int gi = act_g[agi];
+                int gcnt = lat_p->cfGrpCnt[gi];
                 if (gcnt <= 0) continue;
-                B4P(evalAppleGroupList)(pack, gi, lat_p->grpActiveList + pack->groups[gi].offset, gcnt,
-                                        InstArray, ckt, my_ax, my_rhs,
-                                        stamp_mode, dc_only, force_aos,
-                                        l1_step_ok, l2_gmin_ok, tq, tvd, tvg, tvb, NULL, NULL);
-            } else {
-                B4P(evalAppleGroupList)(pack, gi, NULL, pack->groups[gi].count,
+                B4P(evalAppleGroupList)(pack, gi, lat_p->cfFastList + lat_p->cfGrpStart[gi], gcnt,
                                         InstArray, ckt, my_ax, my_rhs,
                                         stamp_mode, dc_only, force_aos,
                                         l1_step_ok, l2_gmin_ok, tq, tvd, tvg, tvb, NULL, NULL);
             }
+        } else {
+            #pragma omp for schedule(guided, 1) nowait
+            for (int gi = 0; gi < nGroups; gi++) {
+                if (use_cf_p) {
+                    int gcnt = lat_p->cfGrpCnt[gi];
+                    if (gcnt <= 0) continue;
+                    B4P(evalAppleGroupList)(pack, gi, lat_p->cfFastList + lat_p->cfGrpStart[gi], gcnt,
+                                            InstArray, ckt, my_ax, my_rhs,
+                                            stamp_mode, dc_only, force_aos,
+                                            l1_step_ok, l2_gmin_ok, tq, tvd, tvg, tvb, NULL, NULL);
+                } else if (use_lat_p) {
+                    int gcnt = lat_p->grpActiveCnt[gi];
+                    if (gcnt <= 0) continue;
+                    B4P(evalAppleGroupList)(pack, gi, lat_p->grpActiveList + pack->groups[gi].offset, gcnt,
+                                            InstArray, ckt, my_ax, my_rhs,
+                                            stamp_mode, dc_only, force_aos,
+                                            l1_step_ok, l2_gmin_ok, tq, tvd, tvg, tvb, NULL, NULL);
+                } else {
+                    B4P(evalAppleGroupList)(pack, gi, NULL, pack->groups[gi].count,
+                                            InstArray, ckt, my_ax, my_rhs,
+                                            stamp_mode, dc_only, force_aos,
+                                            l1_step_ok, l2_gmin_ok, tq, tvd, tvg, tvb, NULL, NULL);
+                }
+            }
         }
+        /* Synchronize before updating pack->last_* so slower threads never observe
+         * cur_time/step_valid from the current iter and falsely set l1_step_ok=1! */
+        #pragma omp barrier
         #pragma omp single nowait
         {
             if (dc_only) {
@@ -4005,15 +4260,31 @@ B4P(runApplePackEx)(
 
     const BSIM4AppleLatentState *lat = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
     if ((stamp_mode == 1 || stamp_mode == 5) && !dc_only && B4_CKT_MR_SUB_ACTIVE(ckt) && lat && lat->cfEpoch == B4_CKT_MR_SUB_EPOCH(ckt)) {
-        for (int gi = 0; gi < nGroups; gi++) {
-            int gcnt = lat->cfGrpCnt[gi];
-            if (gcnt <= 0) continue;
-            B4P(evalAppleGroupList)(pack, gi, lat->cfFastList + lat->cfGrpStart[gi], gcnt,
-                                    InstArray, ckt, my_ax, my_rhs,
-                                    stamp_mode, dc_only, force_aos,
-                                    l1_step_ok, l2_gmin_ok,
-                                    pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs,
-                                    cancel_risk_out, sg_pool);
+        if (B4P(g_cf_aux).lat_key == lat && B4P(g_cf_aux).cf_act_groups != NULL) {
+            const int * restrict act_g = B4P(g_cf_aux).cf_act_groups;
+            int n_ag = B4P(g_cf_aux).cf_n_act_groups;
+            for (int agi = 0; agi < n_ag; agi++) {
+                int gi = act_g[agi];
+                int gcnt = lat->cfGrpCnt[gi];
+                if (gcnt <= 0) continue;
+                B4P(evalAppleGroupList)(pack, gi, lat->cfFastList + lat->cfGrpStart[gi], gcnt,
+                                        InstArray, ckt, my_ax, my_rhs,
+                                        stamp_mode, dc_only, force_aos,
+                                        l1_step_ok, l2_gmin_ok,
+                                        pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs,
+                                        cancel_risk_out, sg_pool);
+            }
+        } else {
+            for (int gi = 0; gi < nGroups; gi++) {
+                int gcnt = lat->cfGrpCnt[gi];
+                if (gcnt <= 0) continue;
+                B4P(evalAppleGroupList)(pack, gi, lat->cfFastList + lat->cfGrpStart[gi], gcnt,
+                                        InstArray, ckt, my_ax, my_rhs,
+                                        stamp_mode, dc_only, force_aos,
+                                        l1_step_ok, l2_gmin_ok,
+                                        pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs,
+                                        cancel_risk_out, sg_pool);
+            }
         }
     } else if ((stamp_mode == 1 || stamp_mode == 5) && !dc_only && lat && lat->nFrozen > 0) {
         for (int gi = 0; gi < nGroups; gi++) {
@@ -4701,22 +4972,48 @@ B4P(runApplePackRhsOnly)(
         double tvb[B4A_MAX_GROUP_CHUNK + 4];
         uint8_t tsame[B4A_MAX_GROUP_CHUNK + 4];
         const BSIM4AppleLatentState *lat_p = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
-        int use_lat_p = (lat_p && lat_p->nFrozen > 0);
-        #pragma omp for schedule(guided, 1) nowait
-        for (int gi = 0; gi < nGroups; gi++) {
-            int g_f32 = (use_f32 && (!ro_f32_dig_only || pack->groups[gi].is_digital));
-            if (use_lat_p) {
-                int gcnt = lat_p->grpActiveCnt[gi];
+        int use_cf_p = (B4_CKT_MR_SUB_ACTIVE(ckt) && lat_p &&
+                        lat_p->cfEpoch == B4_CKT_MR_SUB_EPOCH(ckt));
+        int use_lat_p = (!use_cf_p && lat_p && lat_p->nFrozen > 0);
+        if (use_cf_p && B4P(g_cf_aux).lat_key == lat_p && B4P(g_cf_aux).cf_act_groups != NULL) {
+            const int * restrict act_g = B4P(g_cf_aux).cf_act_groups;
+            int n_ag = B4P(g_cf_aux).cf_n_act_groups;
+            #pragma omp for schedule(guided, 1) nowait
+            for (int agi = 0; agi < n_ag; agi++) {
+                int gi = act_g[agi];
+                int gcnt = lat_p->cfGrpCnt[gi];
                 if (gcnt <= 0) continue;
-                B4P(evalAppleGroupListRhsOnly)(pack, gi, lat_p->grpActiveList + pack->groups[gi].offset, gcnt,
-                                               InstArray, ckt, my_rhs, l1_step_ok, l2_gmin_ok, g_f32,
-                                               tq, tvd, tvg, tvb, tsame);
-            } else {
-                B4P(evalAppleGroupListRhsOnly)(pack, gi, NULL, pack->groups[gi].count,
+                int g_f32 = (use_f32 && (!ro_f32_dig_only || pack->groups[gi].is_digital));
+                B4P(evalAppleGroupListRhsOnly)(pack, gi, lat_p->cfFastList + lat_p->cfGrpStart[gi], gcnt,
                                                InstArray, ckt, my_rhs, l1_step_ok, l2_gmin_ok, g_f32,
                                                tq, tvd, tvg, tvb, tsame);
             }
+        } else {
+            #pragma omp for schedule(guided, 1) nowait
+            for (int gi = 0; gi < nGroups; gi++) {
+                int g_f32 = (use_f32 && (!ro_f32_dig_only || pack->groups[gi].is_digital));
+                if (use_cf_p) {
+                    int gcnt = lat_p->cfGrpCnt[gi];
+                    if (gcnt <= 0) continue;
+                    B4P(evalAppleGroupListRhsOnly)(pack, gi, lat_p->cfFastList + lat_p->cfGrpStart[gi], gcnt,
+                                                   InstArray, ckt, my_rhs, l1_step_ok, l2_gmin_ok, g_f32,
+                                                   tq, tvd, tvg, tvb, tsame);
+                } else if (use_lat_p) {
+                    int gcnt = lat_p->grpActiveCnt[gi];
+                    if (gcnt <= 0) continue;
+                    B4P(evalAppleGroupListRhsOnly)(pack, gi, lat_p->grpActiveList + pack->groups[gi].offset, gcnt,
+                                                   InstArray, ckt, my_rhs, l1_step_ok, l2_gmin_ok, g_f32,
+                                                   tq, tvd, tvg, tvb, tsame);
+                } else {
+                    B4P(evalAppleGroupListRhsOnly)(pack, gi, NULL, pack->groups[gi].count,
+                                                   InstArray, ckt, my_rhs, l1_step_ok, l2_gmin_ok, g_f32,
+                                                   tq, tvd, tvg, tvb, tsame);
+                }
+            }
         }
+        /* Synchronize before updating pack->last_* so slower threads never observe
+         * cur_time/step_valid from the current iter and falsely set l1_step_ok=1! */
+        #pragma omp barrier
         #pragma omp single nowait
         {
             pack->last_time = cur_time; pack->last_gmin = cur_gmin;
@@ -4732,13 +5029,27 @@ B4P(runApplePackRhsOnly)(
     uint8_t tsame[B4A_MAX_GROUP_CHUNK + 4];
     const BSIM4AppleLatentState *lat = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
     if (B4_CKT_MR_SUB_ACTIVE(ckt) && lat && lat->cfEpoch == B4_CKT_MR_SUB_EPOCH(ckt)) {
-        for (int gi = 0; gi < nGroups; gi++) {
-            int gcnt = lat->cfGrpCnt[gi];
-            if (gcnt <= 0) continue;
-            int g_f32 = (use_f32 && (!ro_f32_dig_only || pack->groups[gi].is_digital));
-            B4P(evalAppleGroupListRhsOnly)(pack, gi, lat->cfFastList + lat->cfGrpStart[gi], gcnt,
-                                           InstArray, ckt, my_rhs, l1_step_ok, l2_gmin_ok, g_f32,
-                                           pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs, tsame);
+        if (B4P(g_cf_aux).lat_key == lat && B4P(g_cf_aux).cf_act_groups != NULL) {
+            const int * restrict act_g = B4P(g_cf_aux).cf_act_groups;
+            int n_ag = B4P(g_cf_aux).cf_n_act_groups;
+            for (int agi = 0; agi < n_ag; agi++) {
+                int gi = act_g[agi];
+                int gcnt = lat->cfGrpCnt[gi];
+                if (gcnt <= 0) continue;
+                int g_f32 = (use_f32 && (!ro_f32_dig_only || pack->groups[gi].is_digital));
+                B4P(evalAppleGroupListRhsOnly)(pack, gi, lat->cfFastList + lat->cfGrpStart[gi], gcnt,
+                                               InstArray, ckt, my_rhs, l1_step_ok, l2_gmin_ok, g_f32,
+                                               pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs, tsame);
+            }
+        } else {
+            for (int gi = 0; gi < nGroups; gi++) {
+                int gcnt = lat->cfGrpCnt[gi];
+                if (gcnt <= 0) continue;
+                int g_f32 = (use_f32 && (!ro_f32_dig_only || pack->groups[gi].is_digital));
+                B4P(evalAppleGroupListRhsOnly)(pack, gi, lat->cfFastList + lat->cfGrpStart[gi], gcnt,
+                                               InstArray, ckt, my_rhs, l1_step_ok, l2_gmin_ok, g_f32,
+                                               pack->eval_q, pack->eval_vds, pack->eval_vgs, pack->eval_vbs, tsame);
+            }
         }
     } else if (lat && lat->nFrozen > 0) {
         for (int gi = 0; gi < nGroups; gi++) {
@@ -4800,7 +5111,7 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
     }
 
 #ifdef USE_OMP
-    if (!act_list && n_iter >= 4096) {
+    if (n_iter >= 4096) {
         int max_t = omp_get_max_threads();
         int cap = (n_iter < 65536) ? 8 : ((n_iter < 262144) ? 16 : 32);
         int eff = (max_t < cap) ? max_t : cap;
@@ -4811,9 +5122,10 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
             {
                 ngspice_heal_thread_affinity();
                 #pragma omp for schedule(guided, 256)
-                for (int i = 0; i < n_iter; i++) {
+                for (int ii = 0; ii < n_iter; ii++) {
                     if (__atomic_load_n(&noncon, __ATOMIC_RELAXED))
                         continue;
+                    int i = act_list ? act_list[ii] : ii;
                     const BSIM4AppleCheck * restrict c = &checks[i];
                     double vs = rhsOld[c->sNodePrime];
                     double t  = c->type;
@@ -5024,25 +5336,39 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
     }
     int active_cutoff = mr_trunc_en ? (ckt->CKTstat->STATaccepted - (ord + 2)) : -1000000;
 
+    const BSIM4AppleLatentState *lat_t = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
+    const int *act_list = NULL;
+    int n_iter = nElig;
+    if (B4_CKT_MR_SUB_ACTIVE(ckt) && lat_t && lat_t->cfEpoch == B4_CKT_MR_SUB_EPOCH(ckt)) {
+        act_list = lat_t->cfFastList;
+        n_iter = lat_t->cfNFast;
+    } else if (lat_t && lat_t->nFrozen > 0) {
+        act_list = lat_t->activeList;
+        n_iter = lat_t->nActive;
+    }
+
     double minStep = *timeStep;
 #ifdef USE_OMP
     int max_t = omp_get_max_threads();
-    int cap = (nElig < 65536) ? 8 : ((nElig < 262144) ? 16 : 32);
+    int cap = (n_iter < 65536) ? 8 : ((n_iter < 262144) ? 16 : 32);
     int eff = (max_t < cap) ? max_t : cap;
     eff = ngspice_topo_clamp_load_threads(eff, ckt->CKTmaxEqNum);
-    if (nElig >= 4096 && eff > 1) {
+    if (n_iter >= 4096 && eff > 1) {
         #pragma omp parallel num_threads(eff) reduction(min:minStep)
         {
             ngspice_heal_thread_affinity();
             #pragma omp for schedule(guided, 256)
-            for (int i = 0; i < nElig; i += 2) {
-                int a0 = !(mr_trunc_en && checks[i].phys_valid && checks[i].last_active_step < active_cutoff);
-                int a1 = (i + 1 < nElig) &&
-                         !(mr_trunc_en && checks[i + 1].phys_valid && checks[i + 1].last_active_step < active_cutoff);
+            for (int ii = 0; ii < n_iter; ii += 2) {
+                int i0 = act_list ? act_list[ii] : ii;
+                int has1 = (ii + 1 < n_iter);
+                int i1 = has1 ? (act_list ? act_list[ii + 1] : (ii + 1)) : i0;
+                int a0 = !(mr_trunc_en && checks[i0].phys_valid && checks[i0].last_active_step < active_cutoff);
+                int a1 = has1 &&
+                         !(mr_trunc_en && checks[i1].phys_valid && checks[i1].last_active_step < active_cutoff);
                 if (!a0 && !a1)
                     continue;
-                int st0 = a0 ? checks[i].stateBase : checks[i + 1].stateBase;
-                int st1 = (a0 && a1) ? checks[i + 1].stateBase : st0;
+                int st0 = a0 ? checks[i0].stateBase : checks[i1].stateBase;
+                int st1 = (a0 && a1) ? checks[i1].stateBase : st0;
                 int nact = (a0 && a1) ? 2 : 1;
                 minStep = B4P(terrPairNeon)(st0, st1, nact, s0, s1, s2, s3, s4, ord, &tp, minStep);
             }
@@ -5050,16 +5376,6 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
     } else
 #endif
     {
-        const BSIM4AppleLatentState *lat = (const BSIM4AppleLatentState *)head->B4P(AvxLatent);
-        const int *act_list = NULL;
-        int n_iter = nElig;
-        if (B4_CKT_MR_SUB_ACTIVE(ckt) && lat && lat->cfEpoch == B4_CKT_MR_SUB_EPOCH(ckt)) {
-            act_list = lat->cfFastList;
-            n_iter = lat->cfNFast;
-        } else if (lat && lat->nFrozen > 0) {
-            act_list = lat->activeList;
-            n_iter = lat->nActive;
-        }
         int pend_st = -1;
         for (int ii = 0; ii < n_iter; ii++) {
             int i = act_list ? act_list[ii] : ii;

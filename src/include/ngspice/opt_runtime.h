@@ -29,7 +29,8 @@ typedef enum {
     NGSPICE_PROF_SLS_MC,        /* sls-mc */
     NGSPICE_PROF_SLS_MANYCORE,  /* sls-manycore / sls-dd */
     NGSPICE_PROF_SLS_GPU,       /* sls-gpu */
-    NGSPICE_PROF_LATENCY        /* latency / fastspice */
+    NGSPICE_PROF_LATENCY,       /* latency / fastspice */
+    NGSPICE_PROF_LATENCY_PERIODIC /* latency-periodic / periodic / per-lat */
 } ngspice_opt_profile_id_t;
 
 typedef struct {
@@ -54,6 +55,9 @@ typedef struct {
     int                      mr_compfast;
     int                      mr_compfast_mt;
     int                      latency;
+    int                      lat_periodic;
+    int                      per_envelope;
+    int                      per_stats;
     int                      dd_lat_solve;
 
     /* Solvers (KLU, JIT, DD, Sparse) */
@@ -91,7 +95,7 @@ typedef struct {
 /* Reconcile legacy env aliases & initialize runtime config from NGSPICE_OPT_PROFILE / env. */
 void ngspice_opt_init_from_env(void);
 
-/* Apply one of the 9 named user-facing profiles (returns 0 on success, -1 on unknown name). */
+/* Apply one of the 10 named user-facing profiles (returns 0 on success, -1 on unknown name). */
 int ngspice_opt_apply_profile(const char *name);
 
 /* Return immutable pointer to active runtime configuration (auto-initializes if needed). */
@@ -100,7 +104,7 @@ const ngspice_opt_cfg_t *ngspice_opt_get_cfg(void);
 /* Return canonical name string for a profile ID. */
 const char *ngspice_opt_profile_name(ngspice_opt_profile_id_t id);
 
-/* Print the 9 supported task profiles and their aliases/descriptions. */
+/* Print the 10 supported task profiles and their aliases/descriptions. */
 void ngspice_opt_print_profiles(FILE *fp);
 
 /* Print compiled Layer 1/2/3 configuration + live OptPlatformTopology summary. */

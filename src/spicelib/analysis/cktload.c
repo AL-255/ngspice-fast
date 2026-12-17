@@ -18,6 +18,9 @@ Modified: 2000 AlansFixes
 #include "ngspice/cktdefs.h"
 #include "ngspice/devdefs.h"
 #include "ngspice/sperror.h"
+#if NGSPICE_OPT_LATENCY_PERIODIC && defined(KLU)
+#include "ngspice/periodic_latency.h"
+#endif
 #include <string.h>
 #ifdef USE_OMP
 #include <omp.h>
@@ -38,6 +41,33 @@ static int ZeroNoncurRow(SMPmatrix *matrix, CKTnode *nodes, int rownum);
 #if NGSPICE_OPT_GENERAL && defined(KLU) && defined(USE_OMP)
 extern void ngspice_note_circuit_work(const void *ckt, int work, int nz);
 extern int  ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work);
+extern void SMPkluSubZeroTls(SMPmatrix *Matrix, double *my_ax, double *my_rhs);
+extern void SMPkluSubAccumTls(SMPmatrix *Matrix, double *ax_main, double *rhs_main,
+                              const double *ax_tls_base, const double *rhs_tls_base,
+                              size_t ax_stride, size_t rhs_stride, int eff_tls);
+
+static inline void
+ckt_sub_init_load(CKTcircuit *ckt, double *ax_main, double *rhs_main,
+                  const double *res_base, const double *cap_unit,
+                  const double *cap_rhs, const double *lat_dc,
+                  const double *lat_cap, const double *lat_rhs_dc,
+                  const double *lat_rhs_cap, double cap_ag0)
+{
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    if (ckt->CKTperLatActive && ckt->CKTperReplayV != NULL) {
+        SMPkluSubInitLoadPeriodic(ckt->CKTmatrix, ax_main, rhs_main,
+                                  ckt->CKTperReplayV, ckt->CKTperReplayVprev,
+                                  res_base, cap_unit, cap_rhs,
+                                  lat_dc, lat_cap, lat_rhs_dc, lat_rhs_cap,
+                                  cap_ag0);
+        return;
+    }
+#endif
+    SMPkluSubInitLoad(ckt->CKTmatrix, ax_main, rhs_main,
+                      res_base, cap_unit, cap_rhs,
+                      lat_dc, lat_cap, lat_rhs_dc, lat_rhs_cap,
+                      cap_ag0);
+}
 
 /* Lightweight CSR view of KLU CSC pattern for lock-free parallel SpMV in CKTloadRhsOnly */
 typedef struct {
@@ -370,10 +400,20 @@ CKTload(CKTcircuit *ckt)
         int clamped_tls = (tls_work > 0x7FFFFFFFLL) ? 0x7FFFFFFF : (int)tls_work;
         int eff_tls = 1;
         if (tls_count > 0) {
-            ngspice_ensure_big_first();
-            ngspice_note_circuit_work(ckt, clamped_tls, nz);
-            eff_tls = ngspice_get_circuit_omp_threads(ckt, clamped_tls, 128);
-            eff_tls = ngspice_topo_clamp_load_threads(eff_tls, size);
+            if (ckt->CKTmrSubActive && ckt->CKTmrSubNFast < 2048) {
+                eff_tls = 1;
+            } else {
+                int eff_work = clamped_tls;
+                int min_pw = 128;
+                if (ckt->CKTmrSubActive && ckt->CKTmrSubNFast > 0 && ckt->CKTmrSubNFast < eff_work) {
+                    eff_work = ckt->CKTmrSubNFast;
+                    min_pw = 1024;
+                }
+                ngspice_ensure_big_first();
+                ngspice_note_circuit_work(ckt, clamped_tls, nz);
+                eff_tls = ngspice_get_circuit_omp_threads(ckt, eff_work, min_pw);
+                eff_tls = ngspice_topo_clamp_load_threads(eff_tls, size);
+            }
         }
         int par_error = 0;
 
@@ -404,6 +444,29 @@ CKTload(CKTcircuit *ckt)
             const double * restrict lat_rhs_dc  = (want_latent && km->KLUmatrixRhsLatentLen >= rhs_len) ? km->KLUmatrixRhsLatentDC : NULL;
             const double * restrict lat_rhs_cap = (want_latent && km->KLUmatrixRhsLatentLen >= rhs_len) ? km->KLUmatrixRhsLatentCap : NULL;
 
+            if (ckt->CKTmrSubActive) {
+                ckt_sync_km_latent_epoch(km);
+                ckt_sub_init_load(ckt, ax_main, rhs_main,
+                                  res_base, cap_unit, cap_rhs,
+                                  lat_dc, lat_cap, lat_rhs_dc, lat_rhs_cap,
+                                  cap_ag0);
+                #pragma omp parallel num_threads(eff_tls) reduction(|:par_error)
+                {
+                    ngspice_heal_thread_affinity();
+                    for (int k = 0; k < tls_count; k++) {
+                        int di = tls_devs[k];
+                        if (ckt_can_direct_stamp_dev(ckt, di)) {
+                            int e = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, ax_main, rhs_main);
+                            if (e) par_error |= e;
+                        }
+                    }
+                    for (int k = 0; k < state_count; k++) {
+                        int sdi = state_devs[k];
+                        int se = DEVices[sdi]->DEVkluLoadPar(ckt->CKThead[sdi], ckt, NULL, NULL);
+                        if (se) par_error |= se;
+                    }
+                }
+            } else {
             #pragma omp parallel num_threads(eff_tls) reduction(|:par_error)
             {
                 ngspice_heal_thread_affinity();
@@ -525,6 +588,7 @@ CKTload(CKTcircuit *ckt)
                     if (se) par_error |= se;
                 }
             }
+            } /* !ckt->CKTmrSubActive */
             for (int k = 0; k < tls_count; k++) {
                 int di = tls_devs[k];
                 if (!ckt_can_direct_stamp_dev(ckt, di)) {
@@ -556,6 +620,36 @@ CKTload(CKTcircuit *ckt)
             const double * restrict lat_rhs_cap = (want_latent && km->KLUmatrixRhsLatentLen >= rhs_len) ? km->KLUmatrixRhsLatentCap : NULL;
 #endif
 
+            if (ckt->CKTmrSubActive) {
+                ckt_sync_km_latent_epoch(km);
+                ckt_sub_init_load(ckt, ax_main, rhs_main,
+                                  res_base, cap_unit, cap_rhs,
+                                  lat_dc, lat_cap, lat_rhs_dc, lat_rhs_cap,
+                                  cap_ag0);
+                #pragma omp parallel num_threads(eff_tls) reduction(|:par_error)
+                {
+                    ngspice_heal_thread_affinity();
+                    int tid = omp_get_thread_num();
+                    double * restrict my_ax  = ax_tls_base  + (size_t)tid * ax_stride;
+                    double * restrict my_rhs = rhs_tls_base + (size_t)tid * rhs_stride;
+                    SMPkluSubZeroTls(ckt->CKTmatrix, my_ax, my_rhs);
+
+                    for (int k = 0; k < tls_count; k++) {
+                        int di = tls_devs[k];
+                        int e = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, my_ax, my_rhs);
+                        if (e) par_error |= e;
+                    }
+                    for (int k = 0; k < state_count; k++) {
+                        int di = state_devs[k];
+                        int e = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, my_ax, my_rhs);
+                        if (e) par_error |= e;
+                    }
+
+                    #pragma omp barrier
+                    SMPkluSubAccumTls(ckt->CKTmatrix, ax_main, rhs_main,
+                                      ax_tls_base, rhs_tls_base, ax_stride, rhs_stride, eff_tls);
+                }
+            } else {
             #pragma omp parallel num_threads(eff_tls) reduction(|:par_error)
             {
                 ngspice_heal_thread_affinity();
@@ -656,6 +750,7 @@ CKTload(CKTcircuit *ckt)
                     }
                 }
             }
+            } /* !ckt->CKTmrSubActive */
             ax_main[nz] = 0.0;
             if (ckt->CKTnoncon)
                 ckt->CKTtroubleNode = 0;
@@ -955,7 +1050,7 @@ CKTload(CKTcircuit *ckt)
             ckt_sync_km_latent_epoch(km);
             if (ckt->CKTmrSubActive) {
                 km->KLUmatrixStep0Valid = 0;
-                SMPkluSubInitLoad(ckt->CKTmatrix, ax_main, rhs_main,
+                ckt_sub_init_load(ckt, ax_main, rhs_main,
                                   res_base, cap_unit, cap_rhs,
                                   lat_dc, lat_cap, lat_rhs_dc, lat_rhs_cap,
                                   cap_ag0);
@@ -1766,10 +1861,20 @@ CKTloadRhsOnly(CKTcircuit *ckt)
     int clamped_tls = (tls_work > 0x7FFFFFFFLL) ? 0x7FFFFFFF : (int)tls_work;
     int eff_tls = 1;
     if (tls_count > 0) {
-        ngspice_ensure_big_first();
-        ngspice_note_circuit_work(ckt, clamped_tls, (int)nz);
-        eff_tls = ngspice_get_circuit_omp_threads(ckt, clamped_tls, 512);
-        eff_tls = ngspice_topo_clamp_load_threads(eff_tls, size);
+        if (ckt->CKTmrSubActive && ckt->CKTmrSubNFast < 2048) {
+            eff_tls = 1;
+        } else {
+            int eff_work = clamped_tls;
+            int min_pw = 512;
+            if (ckt->CKTmrSubActive && ckt->CKTmrSubNFast > 0 && ckt->CKTmrSubNFast < eff_work) {
+                eff_work = ckt->CKTmrSubNFast;
+                min_pw = 1024;
+            }
+            ngspice_ensure_big_first();
+            ngspice_note_circuit_work(ckt, clamped_tls, (int)nz);
+            eff_tls = ngspice_get_circuit_omp_threads(ckt, eff_work, min_pw);
+            eff_tls = ngspice_topo_clamp_load_threads(eff_tls, size);
+        }
     }
 
 #if NGSPICE_OPT_BSIM4_SIMD

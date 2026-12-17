@@ -43,6 +43,15 @@ __thread int g_klu_dd_sub_threads = 0 ;
 #if NGSPICE_OPT_LATENCY
 #include "ngspice/latency_engine.h"
 #endif
+#if NGSPICE_OPT_LATENCY_PERIODIC
+#include "ngspice/periodic_latency.h"
+#if NGSPICE_OPT_GENERAL
+static void klu_per_lu_full_on_reorder (KLUmatrix *km, double Gmin) ;
+static void klu_per_lu_full_post_reorder (KLUmatrix *km, double Gmin) ;
+static int  klu_per_lu_full_try_factor_bucket (KLUmatrix *km, double Gmin) ;
+static void klu_per_lu_full_note_chord_commit (KLUmatrix *km) ;
+#endif
+#endif
 
 static int
 CircuitIsDigital (void)
@@ -852,8 +861,22 @@ SMPluFac (SMPmatrix *Matrix, double PivTol, double Gmin)
             }
         }
 #endif
+#if NGSPICE_OPT_LATENCY_PERIODIC && NGSPICE_OPT_GENERAL
+        {
+            int per_res = klu_per_lu_full_try_factor_bucket (Matrix->SMPkluMatrix, Gmin) ;
+            if (per_res > 0)
+                return 0 ;
+            if (per_res < 0) {
+                ret = 0 ;
+            } else {
+                ret = klu_refactor (Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi, Matrix->SMPkluMatrix->KLUmatrixAx,
+                                    Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
+            }
+        }
+#else
         ret = klu_refactor (Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi, Matrix->SMPkluMatrix->KLUmatrixAx,
                             Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
+#endif
 
         if (ret == 0)
         {
@@ -1032,6 +1055,9 @@ SMPreorder (SMPmatrix *Matrix, double PivTol, double PivRel, double Gmin)
         }
         Matrix->SMPkluMatrix->KLUmatrixCommon->tol = PivRel ;
 
+#if NGSPICE_OPT_LATENCY_PERIODIC && NGSPICE_OPT_GENERAL
+        klu_per_lu_full_on_reorder (Matrix->SMPkluMatrix, Gmin) ;
+#endif
         if (Matrix->SMPkluMatrix->KLUmatrixNumeric != NULL) {
             klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
         }
@@ -1078,6 +1104,9 @@ SMPreorder (SMPmatrix *Matrix, double PivTol, double PivRel, double Gmin)
             }
             return 1 ;
         } else {
+#if NGSPICE_OPT_LATENCY_PERIODIC && NGSPICE_OPT_GENERAL
+            klu_per_lu_full_post_reorder (Matrix->SMPkluMatrix, Gmin) ;
+#endif
             return 0 ;
         }
     } else {
@@ -2340,6 +2369,9 @@ void
 SMPkluChordCommit (SMPmatrix *Matrix, double RHS[], const double Xold[])
 {
     KLUmatrix *km = Matrix->SMPkluMatrix ;
+#if NGSPICE_OPT_LATENCY_PERIODIC && NGSPICE_OPT_GENERAL
+    klu_per_lu_full_note_chord_commit (km) ;
+#endif
     unsigned int n = km->KLUmatrixN ;
     const unsigned int * restrict map = km->KLUmatrixNodeCollapsingNewToOld ;
     const double * restrict dx = km->KLUmatrixIntermediate ;
@@ -2441,12 +2473,23 @@ SMPkluChordCommit (SMPmatrix *Matrix, double RHS[], const double Xold[])
 
 #define KLU_SUB_CACHE_SIZE 128
 #define KLU_SUB_MAX_RAILS  8
+#if NGSPICE_OPT_LATENCY_PERIODIC
+#define KLU_PER_LU_MAX_BUCKETS 32
+
+typedef struct sKLUperLuSlot {
+    klu_numeric *Numeric ;
+    double       lu_ag0 ;
+    double       lu_gmin ;
+    int          valid ;
+} KLUperLuSlot ;
+#endif
 
 typedef struct sKLUsubEntry {
     unsigned long long hash ;
     unsigned long long last_tick ;
     int valid ;
     int numeric_valid ;
+    int is_periodic ;
     int nF ;
     int sub_nz ;
     int bnd_nz ;
@@ -2501,6 +2544,16 @@ typedef struct sKLUsubEntry {
     /* Optional scratch for 1-step IR when parallel KLU approx refactor is active */
     double *IrBsave ;    /* [nF] */
     double *IrRes ;      /* [nF] */
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    /* Phase-Indexed Periodic LU cache for this active submatrix */
+    KLUperLuSlot *PerLu ;
+    int           per_lu_cap ;
+    int           cur_per_bucket ; /* bucket currently checked out in e->Numeric (-1 if none) */
+    int           per_sub_steps ;  /* count of periodic micro-step solves on this submatrix */
+    int           per_lu_hits ;    /* per-entry hits for adaptive auto-throttle */
+    int           per_lu_misses ;  /* per-entry misses for adaptive auto-throttle */
+    int           per_lu_disabled ;/* 1 if auto-throttled due to low hit rate */
+#endif
 } KLUsubEntry ;
 
 typedef struct sKLUsubCache {
@@ -2523,6 +2576,27 @@ typedef struct sKLUsubCache {
     int par_nz_thresh ;  /* parallel work threshold (default 32768) */
     int max_cache_slots ;/* adaptive LRU capacity to bound memory for N > 100k */
     volatile int lock ;  /* lightweight spinlock for cache/adj initialization */
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    /* Periodic-Replay active-submatrix boundary state (COMPFAST-Periodic) */
+    int                  per_enable ;
+    int                  per_n_rhs ;
+    const double        *per_v_replay ;
+    const double        *per_v_replay_prev ;
+    const unsigned char *per_is_replayed ;
+    /* Phase-Indexed Periodic LU / Chord Cache (both submatrix & full-circuit) */
+    int                  per_lu_enable ;
+    int                  per_lu_full_enable ;
+    int                  per_lu_nbuckets ;
+    int                  per_lu_bucket ;
+    unsigned long long   per_lu_hits ;
+    unsigned long long   per_lu_misses ;
+    KLUperLuSlot        *full_per_lu ;
+    int                  full_per_lu_cap ;
+    int                  full_cur_bucket ;
+    double               full_cur_gmin ;
+    int                  full_per_lu_swapped ;
+    klu_symbolic        *full_per_lu_sym ;
+#endif
 } KLUsubCache ;
 
 static inline void
@@ -2578,6 +2652,15 @@ klu_sub_free_entry (KLUsubEntry *e)
         return ;
     if (e->Numeric)
         klu_free_numeric (&e->Numeric, &e->Common) ;
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    if (e->PerLu) {
+        for (int b = 0 ; b < e->per_lu_cap ; b++) {
+            if (e->PerLu [b].Numeric)
+                klu_free_numeric (&e->PerLu [b].Numeric, &e->Common) ;
+        }
+        free (e->PerLu) ;
+    }
+#endif
     if (e->Symbolic)
         klu_free_symbolic (&e->Symbolic, &e->Common) ;
     free (e->SubToRhs) ;
@@ -2618,6 +2701,16 @@ SMPkluSubDestroy (KLUmatrix *km)
     KLUsubCache *sc = km->KLUmatrixSubCache ;
     for (int i = 0 ; i < KLU_SUB_CACHE_SIZE ; i++)
         klu_sub_free_entry (&sc->entries [i]) ;
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    if (sc->full_per_lu) {
+        for (int b = 0 ; b < sc->full_per_lu_cap ; b++) {
+            if (sc->full_per_lu [b].Numeric)
+                klu_free_numeric (&sc->full_per_lu [b].Numeric, km->KLUmatrixCommon) ;
+        }
+        free (sc->full_per_lu) ;
+        sc->full_per_lu = NULL ;
+    }
+#endif
     free (sc->adj_p) ;
     free (sc->adj_i) ;
     free (sc->sub_idx) ;
@@ -2644,7 +2737,8 @@ klu_sub_ensure_cache (KLUmatrix *km)
         mt_en = (atoi (em) > 0) ? 1 : 0 ;
     } else {
         const char *el = getenv ("NGSPICE_LATENCY") ;
-        if (el && atoi (el) > 0)
+        const char *ep_lat = getenv ("NGSPICE_LAT_PERIODIC") ;
+        if ((el && atoi (el) > 0) || (ep_lat && atoi (ep_lat) > 0))
             mt_en = 1 ;
     }
     int par_nz = 32768 ;
@@ -2657,9 +2751,172 @@ klu_sub_ensure_cache (KLUmatrix *km)
     sc->mt_enable = mt_en ;
     sc->par_nz_thresh = par_nz ;
     sc->max_cache_slots = (n >= 500000) ? 16 : ((n >= 100000) ? 32 : KLU_SUB_CACHE_SIZE) ;
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    sc->per_lu_bucket = -1 ;
+    sc->full_cur_bucket = -1 ;
+    {
+        const char *ef = getenv ("NGSPICE_PER_LU_FULL") ;
+        sc->per_lu_full_enable = (ef && atoi (ef) > 0) ? 1 : 0 ;
+    }
+#endif
     __atomic_store_n (&km->KLUmatrixSubCache, sc, __ATOMIC_RELEASE) ;
     return sc ;
 }
+
+#if NGSPICE_OPT_LATENCY_PERIODIC
+static inline int
+klu_per_lu_map_bucket (int raw_bucket, int nbuckets, int cap)
+{
+    if (raw_bucket < 0 || cap <= 0)
+        return -1 ;
+    if (nbuckets <= 0 || cap >= nbuckets)
+        return (raw_bucket < cap) ? raw_bucket : (raw_bucket % cap) ;
+    int b = (raw_bucket * cap) / nbuckets ;
+    if (b >= cap) b = cap - 1 ;
+    return b ;
+}
+
+static void
+klu_per_lu_free_full_slots (KLUmatrix *km, KLUsubCache *sc)
+{
+    if (!km || !sc)
+        return ;
+    if (sc->full_per_lu) {
+        for (int b = 0 ; b < sc->full_per_lu_cap ; b++) {
+            if (sc->full_per_lu [b].Numeric)
+                klu_free_numeric (&sc->full_per_lu [b].Numeric, km->KLUmatrixCommon) ;
+            sc->full_per_lu [b].valid = 0 ;
+        }
+    }
+    sc->full_cur_bucket = -1 ;
+    sc->full_per_lu_swapped = 0 ;
+    sc->full_per_lu_sym = km->KLUmatrixSymbolic ;
+}
+
+static void
+klu_per_lu_full_on_reorder (KLUmatrix *km, double Gmin)
+{
+    if (!km || !km->KLUmatrixSubCache)
+        return ;
+    KLUsubCache *sc = km->KLUmatrixSubCache ;
+    klu_per_lu_free_full_slots (km, sc) ;
+    sc->full_cur_gmin = Gmin ;
+}
+
+static void
+klu_per_lu_full_post_reorder (KLUmatrix *km, double Gmin)
+{
+    if (!km || !km->KLUmatrixSubCache)
+        return ;
+    KLUsubCache *sc = km->KLUmatrixSubCache ;
+    sc->full_cur_gmin = Gmin ;
+    sc->full_per_lu_sym = km->KLUmatrixSymbolic ;
+    sc->full_per_lu_swapped = 0 ;
+    if (sc->per_lu_enable && sc->per_lu_full_enable &&
+        sc->per_lu_bucket >= 0 && sc->per_lu_nbuckets > 0 &&
+        km->KLUmatrixN <= 100000u && km->KLUmatrixIsComplex == KLUmatrixReal)
+    {
+        if (!sc->full_per_lu) {
+            int cap = sc->per_lu_nbuckets ;
+            if (cap > KLU_PER_LU_MAX_BUCKETS) cap = KLU_PER_LU_MAX_BUCKETS ;
+            if (km->KLUmatrixNZ > 1000000u && cap > 8) cap = 8 ;
+            else if (km->KLUmatrixNZ > 300000u && cap > 16) cap = 16 ;
+            if (cap < 1) cap = 1 ;
+            sc->full_per_lu = (KLUperLuSlot *) calloc ((size_t) cap, sizeof (KLUperLuSlot)) ;
+            if (sc->full_per_lu)
+                sc->full_per_lu_cap = cap ;
+        }
+        if (sc->full_per_lu && sc->full_per_lu_cap > 0)
+            sc->full_cur_bucket = klu_per_lu_map_bucket (sc->per_lu_bucket, sc->per_lu_nbuckets, sc->full_per_lu_cap) ;
+    } else {
+        sc->full_cur_bucket = -1 ;
+    }
+}
+
+static int
+klu_per_lu_full_try_factor_bucket (KLUmatrix *km, double Gmin)
+{
+    if (!km || !km->KLUmatrixSubCache || km->KLUmatrixN > 100000u ||
+        km->KLUmatrixIsComplex != KLUmatrixReal || !km->KLUmatrixSymbolic)
+        return 0 ;
+#if NGSPICE_OPT_KLU_DD
+    if (klu_dd_is_active (km))
+        return 0 ;
+#endif
+    KLUsubCache *sc = km->KLUmatrixSubCache ;
+    if (!sc->per_lu_enable || !sc->per_lu_full_enable ||
+        sc->per_lu_bucket < 0 || sc->per_lu_nbuckets <= 0)
+        return 0 ;
+    if (sc->full_per_lu_sym != km->KLUmatrixSymbolic)
+        klu_per_lu_free_full_slots (km, sc) ;
+    if (!sc->full_per_lu) {
+        int cap = sc->per_lu_nbuckets ;
+        if (cap > KLU_PER_LU_MAX_BUCKETS) cap = KLU_PER_LU_MAX_BUCKETS ;
+        if (km->KLUmatrixNZ > 1000000u && cap > 8) cap = 8 ;
+        else if (km->KLUmatrixNZ > 300000u && cap > 16) cap = 16 ;
+        if (cap < 1) cap = 1 ;
+        sc->full_per_lu = (KLUperLuSlot *) calloc ((size_t) cap, sizeof (KLUperLuSlot)) ;
+        if (!sc->full_per_lu)
+            return 0 ;
+        sc->full_per_lu_cap = cap ;
+    }
+    int pb = klu_per_lu_map_bucket (sc->per_lu_bucket, sc->per_lu_nbuckets, sc->full_per_lu_cap) ;
+    if (pb < 0 || pb >= sc->full_per_lu_cap)
+        return 0 ;
+    sc->full_per_lu_swapped = 0 ;
+    if (sc->full_cur_bucket == pb) {
+        sc->full_cur_gmin = Gmin ;
+        return 0 ; /* refactor current bucket in-place */
+    }
+    /* Park the outgoing bucket's Numeric so we preserve it for the next cycle */
+    if (km->KLUmatrixNumeric != NULL && sc->full_cur_bucket >= 0 && sc->full_cur_bucket < sc->full_per_lu_cap) {
+        int old_b = sc->full_cur_bucket ;
+        if (sc->full_per_lu [old_b].Numeric)
+            klu_free_numeric (&sc->full_per_lu [old_b].Numeric, km->KLUmatrixCommon) ;
+        sc->full_per_lu [old_b].Numeric = km->KLUmatrixNumeric ;
+        sc->full_per_lu [old_b].lu_gmin = sc->full_cur_gmin ;
+        sc->full_per_lu [old_b].valid   = 1 ;
+        km->KLUmatrixNumeric = NULL ;
+    }
+    if (sc->full_per_lu [pb].valid && sc->full_per_lu [pb].Numeric != NULL) {
+        /* Target bucket already has a factor: swap it in and let SMPluFac klu_refactor in-place */
+        if (km->KLUmatrixNumeric != NULL)
+            klu_free_numeric (&km->KLUmatrixNumeric, km->KLUmatrixCommon) ;
+        km->KLUmatrixNumeric = sc->full_per_lu [pb].Numeric ;
+        sc->full_per_lu [pb].Numeric = NULL ;
+        sc->full_per_lu [pb].valid   = 0 ;
+        sc->full_cur_bucket = pb ;
+        sc->full_cur_gmin   = Gmin ;
+        sc->per_lu_misses++ ;
+        return 0 ;
+    }
+    /* Target bucket is empty: allocate a fresh Numeric for pb via klu_factor */
+    if (km->KLUmatrixNumeric != NULL)
+        klu_free_numeric (&km->KLUmatrixNumeric, km->KLUmatrixCommon) ;
+    km->KLUmatrixNumeric = klu_factor (km->KLUmatrixAp, km->KLUmatrixAi, km->KLUmatrixAx,
+                                       km->KLUmatrixSymbolic, km->KLUmatrixCommon) ;
+    sc->per_lu_misses++ ;
+    if (km->KLUmatrixNumeric != NULL) {
+        sc->full_cur_bucket = pb ;
+        sc->full_cur_gmin   = Gmin ;
+        return 1 ;
+    }
+    sc->full_cur_bucket = -1 ;
+    return -1 ;
+}
+
+static void
+klu_per_lu_full_note_chord_commit (KLUmatrix *km)
+{
+    if (!km || !km->KLUmatrixSubCache)
+        return ;
+    KLUsubCache *sc = km->KLUmatrixSubCache ;
+    if (sc->per_lu_enable && sc->full_per_lu_swapped) {
+        sc->per_lu_hits++ ;
+        sc->full_per_lu_swapped = 0 ;
+    }
+}
+#endif
 
 static void
 klu_sub_ensure_adj (KLUmatrix *km, KLUsubCache *sc, int n_rhs)
@@ -2959,13 +3216,15 @@ SMPkluSubExpand1Hop (SMPmatrix *Matrix, unsigned char *is_fast, int n_rhs,
     }
 }
 
-int
-SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
-                  const unsigned char *is_rail, const int *rail_nodes, int n_rails,
-                  int max_nF, int *n_fast_out, const int **fast_rhs_out,
-                  int *same_as_prev_out,
-                  unsigned long long *cache_hits_out,
-                  unsigned long long *cache_misses_out)
+static int
+klu_sub_prepare_impl (SMPmatrix *Matrix, const unsigned char *is_fast,
+                      const unsigned char *is_replayed, int is_periodic,
+                      int n_rhs, const unsigned char *is_rail,
+                      const int *rail_nodes, int n_rails,
+                      int max_nF, int *n_fast_out, const int **fast_rhs_out,
+                      int *same_as_prev_out,
+                      unsigned long long *cache_hits_out,
+                      unsigned long long *cache_misses_out)
 {
     if (!Matrix || !Matrix->CKTkluMODE || !Matrix->SMPkluMatrix)
         return 0 ;
@@ -3000,16 +3259,14 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
 
     int nF = 0 ;
     unsigned long long h = 14695981039346656037ULL ;
+    /* Avoid writing the 4.4MB sub_idx[] array until we actually have a cache miss! */
     for (int j = 0 ; j < n ; j++) {
         int rn = (int) map [j + 1] ;
-        if (rn > 0 && rn < n_rhs && is_fast [rn]) {
-            sub_idx [j] = nF ;
+        if (rn > 0 && rn < n_rhs && is_fast [rn] && (!is_rail || !is_rail [rn])) {
             tmp_fast [nF] = rn ;
             h ^= (unsigned long long) rn ;
             h *= 1099511628211ULL ;
             nF++ ;
-        } else {
-            sub_idx [j] = -1 ;
         }
     }
     if (nF <= 0)
@@ -3029,13 +3286,15 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
     for (int s = 0 ; s < cache_slots ; s++) {
         KLUsubEntry *e = &sc->entries [s] ;
         if (e->valid) {
-            if (e->hash == h && e->nF == nF &&
+            if (e->is_periodic == is_periodic &&
+                e->hash == h && e->nF == nF &&
                 memcmp (e->SubToRhs, tmp_fast, (size_t) nF * sizeof (int)) == 0)
             {
                 best_sup = e ;
                 break ;
             }
-            if (e->nF >= nF && e->nF <= sup_limit && e->InSub && e->in_sub_len >= n_rhs &&
+            if (e->is_periodic == is_periodic &&
+                e->nF >= nF && e->nF <= sup_limit && e->InSub && e->in_sub_len >= n_rhs &&
                 (!best_sup || e->nF < best_sup->nF))
             {
                 int is_sup = 1 ;
@@ -3068,6 +3327,7 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
 
     if (cache_misses_out) (*cache_misses_out)++ ;
 
+    int did_union_sub_idx = 0 ;
     /* 2. Union hysteresis: if active entry + requested set stays compact, build union
      *    so subsequent bursts hit the superset cache instead of thrashing klu_analyze */
     if (prev_active && prev_active->valid && prev_active->InSub && prev_active->in_sub_len >= n_rhs) {
@@ -3098,12 +3358,13 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
                     sub_idx [j] = -1 ;
                 }
             }
+            did_union_sub_idx = 1 ;
             /* Re-check cache for the union set before allocating a duplicate! */
             int union_sup_lim = (int) (1.25 * (double) nF) + 32 ;
             if (union_sup_lim > max_nF) union_sup_lim = max_nF ;
             for (int s = 0 ; s < cache_slots ; s++) {
                 KLUsubEntry *eu = &sc->entries [s] ;
-                if (!eu->valid) continue ;
+                if (!eu->valid || eu->is_periodic != is_periodic) continue ;
                 if (eu->hash == h && eu->nF == nF &&
                     memcmp (eu->SubToRhs, tmp_fast, (size_t) nF * sizeof (int)) == 0)
                 {
@@ -3135,10 +3396,23 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
     }
 
     /* Cache miss: evict lru_slot and build new submatrix entry */
+    if (!did_union_sub_idx) {
+        int sf_k = 0 ;
+        for (int j = 0 ; j < n ; j++) {
+            int rn = (int) map [j + 1] ;
+            if (rn > 0 && rn < n_rhs && is_fast [rn] && (!is_rail || !is_rail [rn]))
+                sub_idx [j] = sf_k++ ;
+            else
+                sub_idx [j] = -1 ;
+        }
+    }
     KLUsubEntry *e = &sc->entries [lru_slot] ;
     if (e == prev_active)
         prev_active = NULL ;
     klu_sub_free_entry (e) ;
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    e->cur_per_bucket = -1 ;
+#endif
 
     const int * restrict Ap = km->KLUmatrixAp ;
     const int * restrict Ai = km->KLUmatrixAi ;
@@ -3328,7 +3602,7 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
             e->InSub [rn] = 1 ;
     }
     memset (sc->tmp_wake_mark, 0, (size_t) nF) ;
-    int use_wake_scale = (n >= 10000 && km->KLUmatrixAx != NULL) ;
+    int use_wake_scale = ((n >= 10000 || is_periodic) && km->KLUmatrixAx != NULL) ;
     if (use_wake_scale)
         memset (sc->tmp_wake_scale, 0, (size_t) nF * sizeof (double)) ;
     for (int sf = 0 ; sf < nF ; sf++)
@@ -3374,9 +3648,14 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
                             int row_rhs = (int) map [row + 1] ;
                             if (row_rhs > 0 && row_rhs < n_rhs && (!is_rail || !is_rail [row_rhs])) {
                                 double aij = fabs (Ax_full [p]) ;
-                                if (aij > 0.0) {
-                                    double aii = (Diag_full && Diag_full [row]) ? fabs (*Diag_full [row]) : 0.0 ;
-                                    double ratio = (aii > 0.0) ? (aij / aii) : 1.0 ;
+                                double aii = (Diag_full && Diag_full [row]) ? fabs (*Diag_full [row]) : 0.0 ;
+                                double ratio = (aij > 0.0) ? ((aii > 0.0) ? (aij / aii) : 1.0) : 0.0 ;
+                                if (is_periodic && is_replayed && col_rhs > 0 && col_rhs < n_rhs && is_replayed [col_rhs]) {
+                                    if (ratio < 0.05) ratio = 0.05 ;
+                                } else if (is_periodic && ratio < 1.0e-4) {
+                                    ratio = 0.0 ;
+                                }
+                                if (ratio > 0.0) {
                                     if (ratio > 1.0) ratio = 1.0 ;
                                     if (ratio > sc->tmp_wake_scale [sc_col]) {
                                         sc->tmp_wake_scale [sc_col] = ratio ;
@@ -3457,9 +3736,14 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
                         int row_rhs = (int) map [row + 1] ;
                         if (row_rhs > 0 && row_rhs < n_rhs && (!is_rail || !is_rail [row_rhs])) {
                             double aij = fabs (Ax_full [p]) ;
-                            if (aij > 0.0) {
-                                double aii = (Diag_full && Diag_full [row]) ? fabs (*Diag_full [row]) : 0.0 ;
-                                double ratio = (aii > 0.0) ? (aij / aii) : 1.0 ;
+                            double aii = (Diag_full && Diag_full [row]) ? fabs (*Diag_full [row]) : 0.0 ;
+                            double ratio = (aij > 0.0) ? ((aii > 0.0) ? (aij / aii) : 1.0) : 0.0 ;
+                            if (is_periodic && is_replayed && col_rhs > 0 && col_rhs < n_rhs && is_replayed [col_rhs]) {
+                                if (ratio < 0.05) ratio = 0.05 ;
+                            } else if (is_periodic && ratio < 1.0e-4) {
+                                ratio = 0.0 ;
+                            }
+                            if (ratio > 0.0) {
                                 if (ratio > 1.0) ratio = 1.0 ;
                                 if (ratio > sc->tmp_wake_scale [sc_col]) {
                                     sc->tmp_wake_scale [sc_col] = ratio ;
@@ -3551,6 +3835,7 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
     e->hash = h ;
     e->last_tick = sc->tick ;
     e->numeric_valid = 0 ;
+    e->is_periodic = is_periodic ;
     e->valid = 1 ;
     sc->active = e ;
 
@@ -3558,6 +3843,20 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
     if (fast_rhs_out) *fast_rhs_out = e->SubToRhs ;
     if (same_as_prev_out) *same_as_prev_out = 0 ;
     return 1 ;
+}
+
+int
+SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
+                  const unsigned char *is_rail, const int *rail_nodes, int n_rails,
+                  int max_nF, int *n_fast_out, const int **fast_rhs_out,
+                  int *same_as_prev_out,
+                  unsigned long long *cache_hits_out,
+                  unsigned long long *cache_misses_out)
+{
+    return klu_sub_prepare_impl (Matrix, is_fast, NULL, 0, n_rhs, is_rail,
+                                 rail_nodes, n_rails, max_nF, n_fast_out,
+                                 fast_rhs_out, same_as_prev_out,
+                                 cache_hits_out, cache_misses_out) ;
 }
 
 int
@@ -3890,6 +4189,10 @@ SMPkluSubInitLoadRhsOnly (SMPmatrix *Matrix, double * restrict rhs_main,
     const double * restrict bbase = e->BndBaseAx ;
     const double * restrict rbase = e->RailBaseAx ;
     double * restrict srhs = e->SubRhs ;
+    /* Note: during COMPFAST-Periodic, per_lat_begin_replay_step() has already
+     * written W_P(phi(t)) into xold[p] for PER_LATENT nodes and kept live
+     * CKTmrVmacro in xold[p] for DC_LATENT nodes, so reading xold directly is
+     * 100% consistent with CKTload/BSIM4/CAP/DIODE and avoids stale v_dc_ref. */
 
 #ifdef USE_OMP
     int snz = e->sub_nz ;
@@ -4118,15 +4421,16 @@ SMPkluSubDeltaCommit (SMPmatrix *Matrix, double RHS[], const double Xold[], int 
         RHS [frhs [sf]] = Xold [frhs [sf]] + srhs [sf] ;
 }
 
-int
-SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
-                int rhs_len, double Gmin, double ag0, int iterno,
-                double prev_dx_norm, int chord_disabled,
-                double (*sec_fn)(void),
-                int *used_chord_out, double *dx_norm_out,
-                double *decomp_time_out, double *solve_time_out,
-                int *lu_valid_io, double *lu_ag0_io, double *lu_gmin_io,
-                int *chord_cnt_io)
+static int
+klu_sub_solve_impl (SMPmatrix *Matrix, double RHS[], const double Xold[],
+                    const double *Vreplay_ov, const unsigned char *IsRep_ov, int per_n_ov,
+                    int rhs_len, double Gmin, double ag0, int iterno,
+                    double prev_dx_norm, int chord_disabled,
+                    double (*sec_fn)(void),
+                    int *used_chord_out, double *dx_norm_out,
+                    double *decomp_time_out, double *solve_time_out,
+                    int *lu_valid_io, double *lu_ag0_io, double *lu_gmin_io,
+                    int *chord_cnt_io)
 {
     KLUmatrix *km = Matrix->SMPkluMatrix ;
     KLUsubCache *sc = km ? km->KLUmatrixSubCache : NULL ;
@@ -4142,6 +4446,11 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
     const int * restrict frhs = e->SubToRhs ;
     double * restrict sax  = e->SubAx ;
     double * restrict srhs = e->SubRhs ;
+    const int use_per = (Vreplay_ov != NULL && IsRep_ov != NULL && per_n_ov > 0) ? 1 : 0 ;
+    const int use_per_scatter = (use_per && Vreplay_ov != Xold) ? 1 : 0 ;
+    const double * restrict per_vr = use_per ? Vreplay_ov : NULL ;
+    const unsigned char * restrict per_rep = use_per ? IsRep_ov : NULL ;
+    const int per_n = use_per ? per_n_ov : 0 ;
 
     if (used_chord_out) *used_chord_out = 0 ;
     if (decomp_time_out) *decomp_time_out = 0.0 ;
@@ -4221,7 +4530,7 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
     if (sax_diff != 0ULL || Gmin != 0.0 || e->sax_factored_gmin != 0.0)
         e->sax_factored_valid = 0 ;
 
-    /* 2. Build effective RHS: b_eff = b_F - A_FS * x_S */
+    /* 2. Build effective RHS: b_eff = b_F - A_FS * x_S (or A_AP * W_P(phi)) */
 #ifdef USE_OMP
     if (use_par_bnd && e->csr_built) {
         int nt = klu_sub_par_threads (nF + bnz, 4096) ;
@@ -4229,13 +4538,27 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
             const int * restrict bnd_rp   = e->BndRp ;
             const int * restrict bnd_ccol = e->BndCsrColRhs ;
             const int * restrict bnd_amap = e->BndCsrAxMap ;
-            #pragma omp parallel for schedule(guided, 256) num_threads(nt)
-            for (int sf = 0 ; sf < nF ; sf++) {
-                double val = RHS [frhs [sf]] ;
-                int bp0 = bnd_rp [sf], bp1 = bnd_rp [sf + 1] ;
-                for (int p = bp0 ; p < bp1 ; p++)
-                    val -= ax_main [bnd_amap [p]] * Xold [bnd_ccol [p]] ;
-                srhs [sf] = val ;
+            if (__builtin_expect (use_per, 0)) {
+                #pragma omp parallel for schedule(guided, 256) num_threads(nt)
+                for (int sf = 0 ; sf < nF ; sf++) {
+                    double val = RHS [frhs [sf]] ;
+                    int bp0 = bnd_rp [sf], bp1 = bnd_rp [sf + 1] ;
+                    for (int p = bp0 ; p < bp1 ; p++) {
+                        int u = bnd_ccol [p] ;
+                        double xu = (u > 0 && u < per_n && per_rep [u]) ? per_vr [u] : Xold [u] ;
+                        val -= ax_main [bnd_amap [p]] * xu ;
+                    }
+                    srhs [sf] = val ;
+                }
+            } else {
+                #pragma omp parallel for schedule(guided, 256) num_threads(nt)
+                for (int sf = 0 ; sf < nF ; sf++) {
+                    double val = RHS [frhs [sf]] ;
+                    int bp0 = bnd_rp [sf], bp1 = bnd_rp [sf + 1] ;
+                    for (int p = bp0 ; p < bp1 ; p++)
+                        val -= ax_main [bnd_amap [p]] * Xold [bnd_ccol [p]] ;
+                    srhs [sf] = val ;
+                }
             }
         } else {
             for (int sf = 0 ; sf < nF ; sf++)
@@ -4243,8 +4566,16 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
             const int * restrict brow = e->BndRow ;
             const int * restrict bcol = e->BndColRhs ;
             const int * restrict bmap = e->BndAxMap ;
-            for (int k = 0 ; k < bnz ; k++)
-                srhs [brow [k]] -= ax_main [bmap [k]] * Xold [bcol [k]] ;
+            if (__builtin_expect (use_per, 0)) {
+                for (int k = 0 ; k < bnz ; k++) {
+                    int u = bcol [k] ;
+                    double xu = (u > 0 && u < per_n && per_rep [u]) ? per_vr [u] : Xold [u] ;
+                    srhs [brow [k]] -= ax_main [bmap [k]] * xu ;
+                }
+            } else {
+                for (int k = 0 ; k < bnz ; k++)
+                    srhs [brow [k]] -= ax_main [bmap [k]] * Xold [bcol [k]] ;
+            }
         }
     } else
 #endif
@@ -4254,25 +4585,99 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
         const int * restrict brow = e->BndRow ;
         const int * restrict bcol = e->BndColRhs ;
         const int * restrict bmap = e->BndAxMap ;
-        for (int k = 0 ; k < bnz ; k++)
-            srhs [brow [k]] -= ax_main [bmap [k]] * Xold [bcol [k]] ;
+        if (__builtin_expect (use_per, 0)) {
+            for (int k = 0 ; k < bnz ; k++) {
+                int u = bcol [k] ;
+                double xu = (u > 0 && u < per_n && per_rep [u]) ? per_vr [u] : Xold [u] ;
+                srhs [brow [k]] -= ax_main [bmap [k]] * xu ;
+            }
+        } else {
+            for (int k = 0 ; k < bnz ; k++)
+                srhs [brow [k]] -= ax_main [bmap [k]] * Xold [bcol [k]] ;
+        }
     }
 
-    /* 3. Optional Submatrix Shamanskii Chord Newton */
+    /* 3. Optional Submatrix Shamanskii Chord Newton (+ Phase-Indexed Periodic LU Checkout) */
+    int per_lu_active = 0 ;
+    int per_lu_pb = -1 ;
+    int per_lu_checked_out = 0 ;
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    if (sc && sc->per_lu_enable && sc->per_lu_bucket >= 0 && sc->per_lu_nbuckets > 0 &&
+        e->is_periodic && !e->per_lu_disabled && e->nF <= 4096)
+    {
+        if (iterno == 1)
+            e->per_sub_steps++ ;
+        /* Only activate multi-bucket Phase-LU on proven repeating compact periodic submatrices
+         * (nF <= 4096, e.g. ti12/sdm16/sar12/pll; avoids klu_factor() miss overhead on 20k+ SLS!). */
+        if (e->per_sub_steps >= 8) {
+            if (!e->PerLu) {
+                int cap = sc->per_lu_nbuckets ;
+                if (cap > KLU_PER_LU_MAX_BUCKETS) cap = KLU_PER_LU_MAX_BUCKETS ;
+                if (e->sub_nz > 150000 && cap > 16) cap = 16 ;
+                if (cap < 1) cap = 1 ;
+                e->PerLu = (KLUperLuSlot *) calloc ((size_t) cap, sizeof (KLUperLuSlot)) ;
+                if (e->PerLu) {
+                    e->per_lu_cap = cap ;
+                    e->cur_per_bucket = -1 ;
+                }
+            }
+            if (e->PerLu && e->per_lu_cap > 0) {
+                per_lu_active = 1 ;
+                per_lu_pb = klu_per_lu_map_bucket (sc->per_lu_bucket, sc->per_lu_nbuckets, e->per_lu_cap) ;
+                if (e->cur_per_bucket == per_lu_pb && e->numeric_valid && e->Numeric) {
+                    per_lu_checked_out = 1 ;
+                } else if (per_lu_pb >= 0 && per_lu_pb < e->per_lu_cap &&
+                           e->PerLu [per_lu_pb].valid && e->PerLu [per_lu_pb].Numeric &&
+                           e->PerLu [per_lu_pb].lu_gmin == Gmin)
+                {
+                    /* Park outgoing bucket's Numeric before checking out target phase bucket */
+                    if (e->Numeric) {
+                        if (e->cur_per_bucket >= 0 && e->cur_per_bucket < e->per_lu_cap && e->numeric_valid) {
+                            int old_b = e->cur_per_bucket ;
+                            if (e->PerLu [old_b].Numeric)
+                                klu_free_numeric (&e->PerLu [old_b].Numeric, &e->Common) ;
+                            e->PerLu [old_b].Numeric = e->Numeric ;
+                            e->PerLu [old_b].lu_ag0  = e->lu_ag0 ;
+                            e->PerLu [old_b].lu_gmin = e->lu_gmin ;
+                            e->PerLu [old_b].valid   = 1 ;
+                        } else {
+                            klu_free_numeric (&e->Numeric, &e->Common) ;
+                        }
+                    }
+                    e->Numeric              = e->PerLu [per_lu_pb].Numeric ;
+                    e->lu_ag0               = e->PerLu [per_lu_pb].lu_ag0 ;
+                    e->lu_gmin              = e->PerLu [per_lu_pb].lu_gmin ;
+                    e->PerLu [per_lu_pb].Numeric = NULL ;
+                    e->PerLu [per_lu_pb].valid   = 0 ;
+                    e->numeric_valid        = 1 ;
+                    e->sax_factored_valid   = 0 ;
+                    e->cur_per_bucket       = per_lu_pb ;
+                    per_lu_checked_out      = 1 ;
+                    if (lu_valid_io)  *lu_valid_io  = 1 ;
+                    if (lu_ag0_io)    *lu_ag0_io    = e->lu_ag0 ;
+                    if (lu_gmin_io)   *lu_gmin_io   = e->lu_gmin ;
+                    if (chord_cnt_io) *chord_cnt_io = 0 ;
+                }
+            }
+        }
+    }
+#endif
     {
         int is_ef = (int) km->KLUmatrixExpFast ;
         int vlsi_sub = (is_ef && km->KLUmatrixN >= 10000) ;
         int exp_med_sub = (is_ef && !vlsi_sub && km->KLUmatrixN >= 2500) ;
-        int max_c = (vlsi_sub || exp_med_sub) ? 16 : 8 ;
+        int max_c = (vlsi_sub || exp_med_sub || per_lu_checked_out) ? 16 : 8 ;
         double lu_ag0 = lu_ag0_io ? *lu_ag0_io : 0.0 ;
-        int ag0_ok = vlsi_sub
-            ? (lu_ag0 > 0.0 && ag0 >= 0.75 * lu_ag0 && ag0 <= 1.33 * lu_ag0)
-            : (exp_med_sub
-               ? (lu_ag0 > 0.0 && ag0 >= 0.85 * lu_ag0 && ag0 <= 1.18 * lu_ag0)
-               : (lu_ag0 == ag0)) ;
+        int ag0_ok = per_lu_checked_out
+            ? (lu_ag0 > 0.0 && ag0 >= 0.50 * lu_ag0 && ag0 <= 2.00 * lu_ag0)
+            : (vlsi_sub
+               ? (lu_ag0 > 0.0 && ag0 >= 0.75 * lu_ag0 && ag0 <= 1.33 * lu_ag0)
+               : (exp_med_sub
+                  ? (lu_ag0 > 0.0 && ag0 >= 0.85 * lu_ag0 && ag0 <= 1.18 * lu_ag0)
+                  : (lu_ag0 == ag0))) ;
         int iter_ok = vlsi_sub
             ? (iterno == 1 || prev_dx_norm <= 0.50)
-            : (exp_med_sub
+            : ((exp_med_sub || per_lu_checked_out)
                ? (iterno == 1 || prev_dx_norm <= 0.065)
                : (iterno >= 2 && prev_dx_norm <= 0.05)) ;
         if (!chord_disabled && iter_ok && e->numeric_valid && e->Numeric &&
@@ -4370,6 +4775,8 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
                         accept = (iterno == 1)
                             ? (max_dx < 0.018)
                             : (max_dx < 0.045 && (max_dx <= 0.35 * prev_dx_norm || max_dx <= 5.0e-5)) ;
+                    } else if (per_lu_checked_out && iterno == 1) {
+                        accept = (max_dx < 0.015) ;
                     } else {
                         /* Require strict contraction in default mode (prevent stiff-LU false convergence) */
                         accept = (max_dx < 0.04 && max_dx <= 0.35 * prev_dx_norm) ;
@@ -4383,9 +4790,15 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
                             #pragma omp parallel num_threads(nt)
                             {
                                 ngspice_heal_thread_affinity () ;
-                                #pragma omp for schedule(static)
-                                for (int i = 0 ; i < rhs_len ; i++)
-                                    RHS [i] = Xold [i] ;
+                                if (__builtin_expect (use_per_scatter, 0)) {
+                                    #pragma omp for schedule(static)
+                                    for (int i = 0 ; i < rhs_len ; i++)
+                                        RHS [i] = (i > 0 && i < per_n && per_rep [i]) ? per_vr [i] : Xold [i] ;
+                                } else {
+                                    #pragma omp for schedule(static)
+                                    for (int i = 0 ; i < rhs_len ; i++)
+                                        RHS [i] = Xold [i] ;
+                                }
                                 #pragma omp for schedule(static)
                                 for (int sf = 0 ; sf < nF ; sf++) {
                                     int idx = frhs [sf] ;
@@ -4393,14 +4806,24 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
                                 }
                             }
                         } else {
-                            memcpy (RHS, Xold, (size_t) rhs_len * sizeof (double)) ;
+                            if (__builtin_expect (use_per_scatter, 0)) {
+                                for (int i = 0 ; i < rhs_len ; i++)
+                                    RHS [i] = (i > 0 && i < per_n && per_rep [i]) ? per_vr [i] : Xold [i] ;
+                            } else {
+                                memcpy (RHS, Xold, (size_t) rhs_len * sizeof (double)) ;
+                            }
                             for (int sf = 0 ; sf < nF ; sf++)
                                 RHS [frhs [sf]] = Xold [frhs [sf]] + srhs [sf] ;
                         }
                     } else
 #endif
                     {
-                        memcpy (RHS, Xold, (size_t) rhs_len * sizeof (double)) ;
+                        if (__builtin_expect (use_per_scatter, 0)) {
+                            for (int i = 0 ; i < rhs_len ; i++)
+                                RHS [i] = (i > 0 && i < per_n && per_rep [i]) ? per_vr [i] : Xold [i] ;
+                        } else {
+                            memcpy (RHS, Xold, (size_t) rhs_len * sizeof (double)) ;
+                        }
                         for (int sf = 0 ; sf < nF ; sf++)
                             RHS [frhs [sf]] = Xold [frhs [sf]] + srhs [sf] ;
                     }
@@ -4408,6 +4831,12 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
                     if (used_chord_out) *used_chord_out = 1 ;
                     if (dx_norm_out) *dx_norm_out = max_dx ;
                     (*chord_cnt_io)++ ;
+#if NGSPICE_OPT_LATENCY_PERIODIC
+                    if (per_lu_active) {
+                        sc->per_lu_hits++ ;
+                        e->per_lu_hits++ ;
+                    }
+#endif
                     return spOKAY ;
                 }
             }
@@ -4419,13 +4848,27 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
                     const int * restrict bnd_rp   = e->BndRp ;
                     const int * restrict bnd_ccol = e->BndCsrColRhs ;
                     const int * restrict bnd_amap = e->BndCsrAxMap ;
-                    #pragma omp parallel for schedule(guided, 256) num_threads(nt)
-                    for (int sf = 0 ; sf < nF ; sf++) {
-                        double val = RHS [frhs [sf]] ;
-                        int bp0 = bnd_rp [sf], bp1 = bnd_rp [sf + 1] ;
-                        for (int p = bp0 ; p < bp1 ; p++)
-                            val -= ax_main [bnd_amap [p]] * Xold [bnd_ccol [p]] ;
-                        srhs [sf] = val ;
+                    if (__builtin_expect (use_per, 0)) {
+                        #pragma omp parallel for schedule(guided, 256) num_threads(nt)
+                        for (int sf = 0 ; sf < nF ; sf++) {
+                            double val = RHS [frhs [sf]] ;
+                            int bp0 = bnd_rp [sf], bp1 = bnd_rp [sf + 1] ;
+                            for (int p = bp0 ; p < bp1 ; p++) {
+                                int u = bnd_ccol [p] ;
+                                double xu = (u > 0 && u < per_n && per_rep [u]) ? per_vr [u] : Xold [u] ;
+                                val -= ax_main [bnd_amap [p]] * xu ;
+                            }
+                            srhs [sf] = val ;
+                        }
+                    } else {
+                        #pragma omp parallel for schedule(guided, 256) num_threads(nt)
+                        for (int sf = 0 ; sf < nF ; sf++) {
+                            double val = RHS [frhs [sf]] ;
+                            int bp0 = bnd_rp [sf], bp1 = bnd_rp [sf + 1] ;
+                            for (int p = bp0 ; p < bp1 ; p++)
+                                val -= ax_main [bnd_amap [p]] * Xold [bnd_ccol [p]] ;
+                            srhs [sf] = val ;
+                        }
                     }
                 } else {
                     for (int sf = 0 ; sf < nF ; sf++)
@@ -4433,8 +4876,16 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
                     const int * restrict brow = e->BndRow ;
                     const int * restrict bcol = e->BndColRhs ;
                     const int * restrict bmap = e->BndAxMap ;
-                    for (int k = 0 ; k < bnz ; k++)
-                        srhs [brow [k]] -= ax_main [bmap [k]] * Xold [bcol [k]] ;
+                    if (__builtin_expect (use_per, 0)) {
+                        for (int k = 0 ; k < bnz ; k++) {
+                            int u = bcol [k] ;
+                            double xu = (u > 0 && u < per_n && per_rep [u]) ? per_vr [u] : Xold [u] ;
+                            srhs [brow [k]] -= ax_main [bmap [k]] * xu ;
+                        }
+                    } else {
+                        for (int k = 0 ; k < bnz ; k++)
+                            srhs [brow [k]] -= ax_main [bmap [k]] * Xold [bcol [k]] ;
+                    }
                 }
             } else
 #endif
@@ -4444,13 +4895,60 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
                 const int * restrict brow = e->BndRow ;
                 const int * restrict bcol = e->BndColRhs ;
                 const int * restrict bmap = e->BndAxMap ;
-                for (int k = 0 ; k < bnz ; k++)
-                    srhs [brow [k]] -= ax_main [bmap [k]] * Xold [bcol [k]] ;
+                if (__builtin_expect (use_per, 0)) {
+                    for (int k = 0 ; k < bnz ; k++) {
+                        int u = bcol [k] ;
+                        double xu = (u > 0 && u < per_n && per_rep [u]) ? per_vr [u] : Xold [u] ;
+                        srhs [brow [k]] -= ax_main [bmap [k]] * xu ;
+                    }
+                } else {
+                    for (int k = 0 ; k < bnz ; k++)
+                        srhs [brow [k]] -= ax_main [bmap [k]] * Xold [bcol [k]] ;
+                }
             }
         }
     }
 
     /* 4. Refactor or Factor the small nF x nF submatrix */
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    if (per_lu_active) {
+        sc->per_lu_misses++ ;
+        e->per_lu_misses++ ;
+        /* Auto-throttle if hit rate stays below ~16.7% after 32 misses (frees parked LUs cleanly!) */
+        if (e->per_lu_misses >= 32 && e->per_lu_hits * 5 < e->per_lu_misses) {
+            if (e->PerLu) {
+                for (int b = 0 ; b < e->per_lu_cap ; b++) {
+                    if (e->PerLu [b].Numeric)
+                        klu_free_numeric (&e->PerLu [b].Numeric, &e->Common) ;
+                }
+                free (e->PerLu) ;
+                e->PerLu = NULL ;
+                e->per_lu_cap = 0 ;
+            }
+            e->cur_per_bucket = -1 ;
+            e->per_lu_disabled = 1 ;
+            per_lu_active = 0 ;
+        } else if (!per_lu_checked_out && e->numeric_valid && e->Numeric &&
+                   e->cur_per_bucket >= 0 && e->cur_per_bucket < e->per_lu_cap &&
+                   e->cur_per_bucket != per_lu_pb)
+        {
+            /* Park outgoing bucket's Numeric so we don't clobber its cached factorization */
+            int old_b = e->cur_per_bucket ;
+            if (e->PerLu [old_b].Numeric)
+                klu_free_numeric (&e->PerLu [old_b].Numeric, &e->Common) ;
+            e->PerLu [old_b].Numeric = e->Numeric ;
+            e->PerLu [old_b].lu_ag0  = e->lu_ag0 ;
+            e->PerLu [old_b].lu_gmin = e->lu_gmin ;
+            e->PerLu [old_b].valid   = 1 ;
+            e->Numeric = NULL ;
+            e->numeric_valid = 0 ;
+            e->sax_factored_valid = 0 ;
+            e->cur_per_bucket = -1 ;
+        }
+    }
+#else
+    (void) per_lu_active ; (void) per_lu_pb ; (void) per_lu_checked_out ;
+#endif
     double t0 = sec_fn ? sec_fn () : 0.0 ;
 #ifdef USE_OMP
     int prev_st_fac = g_klu_dd_sub_threads ;
@@ -4505,6 +5003,10 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
     if (chord_cnt_io) *chord_cnt_io = 0 ;
     e->lu_ag0 = ag0 ;
     e->lu_gmin = Gmin ;
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    if (per_lu_active && per_lu_pb >= 0 && per_lu_pb < e->per_lu_cap)
+        e->cur_per_bucket = per_lu_pb ;
+#endif
 
     /* 5. Backsolve nF x nF system (with 1-step IR if parallel KLU approx refactor active) */
 #if defined(USE_OMP) && NGSPICE_OPT_KLU_PAR
@@ -4560,7 +5062,7 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
         return E_SINGULAR ;
     }
 
-    /* 6. Scatter fast solution while keeping slow nodes bit-identical to Xold */
+    /* 6. Scatter fast solution while keeping slow/periodic nodes exact */
     double max_dx = 0.0 ;
 #ifdef USE_OMP
     if (use_par_rhs) {
@@ -4570,9 +5072,15 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
             #pragma omp parallel num_threads(nt) reduction(max:max_dx) reduction(|:bad)
             {
                 ngspice_heal_thread_affinity () ;
-                #pragma omp for schedule(static)
-                for (int i = 0 ; i < rhs_len ; i++)
-                    RHS [i] = Xold [i] ;
+                if (__builtin_expect (use_per_scatter, 0)) {
+                    #pragma omp for schedule(static)
+                    for (int i = 0 ; i < rhs_len ; i++)
+                        RHS [i] = (i > 0 && i < per_n && per_rep [i]) ? per_vr [i] : Xold [i] ;
+                } else {
+                    #pragma omp for schedule(static)
+                    for (int i = 0 ; i < rhs_len ; i++)
+                        RHS [i] = Xold [i] ;
+                }
                 #pragma omp for schedule(static)
                 for (int sf = 0 ; sf < nF ; sf++) {
                     int idx = frhs [sf] ;
@@ -4598,7 +5106,12 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
 #else
     (void) use_par_snz ; (void) use_par_bnd ; (void) use_par_rhs ;
 #endif
-    memcpy (RHS, Xold, (size_t) rhs_len * sizeof (double)) ;
+    if (__builtin_expect (use_per_scatter, 0)) {
+        for (int i = 0 ; i < rhs_len ; i++)
+            RHS [i] = (i > 0 && i < per_n && per_rep [i]) ? per_vr [i] : Xold [i] ;
+    } else {
+        memcpy (RHS, Xold, (size_t) rhs_len * sizeof (double)) ;
+    }
     for (int sf = 0 ; sf < nF ; sf++) {
         int idx = frhs [sf] ;
         double v = srhs [sf] ;
@@ -4613,6 +5126,27 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
     if (solve_time_out && sec_fn) *solve_time_out = sec_fn () - t1 ;
     if (dx_norm_out) *dx_norm_out = max_dx ;
     return spOKAY ;
+}
+
+int
+SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
+                int rhs_len, double Gmin, double ag0, int iterno,
+                double prev_dx_norm, int chord_disabled,
+                double (*sec_fn)(void),
+                int *used_chord_out, double *dx_norm_out,
+                double *decomp_time_out, double *solve_time_out,
+                int *lu_valid_io, double *lu_ag0_io, double *lu_gmin_io,
+                int *chord_cnt_io)
+{
+    /* During COMPFAST-Periodic, per_lat_begin_replay_step() has already populated
+     * Xold[p] = W_p(phi(t)) for oscillating PER_LATENT nodes while keeping live
+     * CKTmrVmacro in Xold[p] for DC_LATENT nodes, guaranteeing bit-exact consistency
+     * with CKTload/BSIM4/CAP/DIODE (and avoiding any sparse_mode osc/DC desync). */
+    return klu_sub_solve_impl (Matrix, RHS, Xold, NULL, NULL, 0,
+                               rhs_len, Gmin, ag0, iterno, prev_dx_norm,
+                               chord_disabled, sec_fn, used_chord_out,
+                               dx_norm_out, decomp_time_out, solve_time_out,
+                               lu_valid_io, lu_ag0_io, lu_gmin_io, chord_cnt_io) ;
 }
 
 int
@@ -4751,6 +5285,481 @@ SMPkluDdGetLatencyStats (SMPmatrix *Matrix, LatDdSolveStats *out)
                                      &out->fallback_exact) ;
 }
 #endif /* NGSPICE_OPT_LATENCY */
+
+#ifdef USE_OMP
+/* O(nF) submatrix-scoped TLS zero & reduction helpers for CKTload MT when CKTmrSubActive */
+void
+SMPkluSubZeroTls (SMPmatrix *Matrix, double * restrict my_ax, double * restrict my_rhs)
+{
+    KLUmatrix *km = Matrix ? Matrix->SMPkluMatrix : NULL ;
+    KLUsubCache *sc = km ? km->KLUmatrixSubCache : NULL ;
+    KLUsubEntry *e = sc ? sc->active : NULL ;
+    if (!e) return ;
+    const int * restrict smap = e->SubAxMap ;
+    const int * restrict bmap = e->BndAxMap ;
+    const int * restrict rmap = e->RailFAxMap ;
+    const int * restrict frhs = e->SubToRhs ;
+    int snz = e->sub_nz ;
+    int bnz = e->bnd_nz ;
+    int nF  = e->nF ;
+    int rtot = (e->n_rails > 0) ? e->rail_f_ptr [e->n_rails] : 0 ;
+    for (int k = 0 ; k < snz ; k++)
+        my_ax [smap [k]] = 0.0 ;
+    for (int k = 0 ; k < bnz ; k++)
+        my_ax [bmap [k]] = 0.0 ;
+    for (int k = 0 ; k < rtot ; k++)
+        my_ax [rmap [k]] = 0.0 ;
+    my_ax [km->KLUmatrixNZ] = 0.0 ;
+    for (int sf = 0 ; sf < nF ; sf++)
+        my_rhs [frhs [sf]] = 0.0 ;
+    for (int r = 0 ; r < e->n_rails ; r++)
+        my_rhs [e->rail_node [r]] = 0.0 ;
+}
+
+void
+SMPkluSubAccumTls (SMPmatrix *Matrix, double * restrict ax_main, double * restrict rhs_main,
+                   const double * restrict ax_tls_base, const double * restrict rhs_tls_base,
+                   size_t ax_stride, size_t rhs_stride, int eff_tls)
+{
+    KLUmatrix *km = Matrix ? Matrix->SMPkluMatrix : NULL ;
+    KLUsubCache *sc = km ? km->KLUmatrixSubCache : NULL ;
+    KLUsubEntry *e = sc ? sc->active : NULL ;
+    if (!e || eff_tls <= 0) return ;
+    const int * restrict smap = e->SubAxMap ;
+    const int * restrict bmap = e->BndAxMap ;
+    const int * restrict rmap = e->RailFAxMap ;
+    const int * restrict frhs = e->SubToRhs ;
+    int snz = e->sub_nz ;
+    int bnz = e->bnd_nz ;
+    int nF  = e->nF ;
+    int rtot = (e->n_rails > 0) ? e->rail_f_ptr [e->n_rails] : 0 ;
+
+    #pragma omp for schedule(static) nowait
+    for (int k = 0 ; k < snz ; k++) {
+        int p = smap [k] ;
+        double sum = ax_main [p] ;
+        for (int t = 0 ; t < eff_tls ; t++)
+            sum += ax_tls_base [(size_t) t * ax_stride + (size_t) p] ;
+        ax_main [p] = sum ;
+    }
+    #pragma omp for schedule(static) nowait
+    for (int k = 0 ; k < bnz ; k++) {
+        int p = bmap [k] ;
+        double sum = ax_main [p] ;
+        for (int t = 0 ; t < eff_tls ; t++)
+            sum += ax_tls_base [(size_t) t * ax_stride + (size_t) p] ;
+        ax_main [p] = sum ;
+    }
+    #pragma omp for schedule(static) nowait
+    for (int k = 0 ; k < rtot ; k++) {
+        int p = rmap [k] ;
+        double sum = ax_main [p] ;
+        for (int t = 0 ; t < eff_tls ; t++)
+            sum += ax_tls_base [(size_t) t * ax_stride + (size_t) p] ;
+        ax_main [p] = sum ;
+    }
+    #pragma omp for schedule(static)
+    for (int sf = 0 ; sf < nF ; sf++) {
+        int f = frhs [sf] ;
+        double sum = rhs_main [f] ;
+        for (int t = 0 ; t < eff_tls ; t++)
+            sum += rhs_tls_base [(size_t) t * rhs_stride + (size_t) f] ;
+        rhs_main [f] = sum ;
+    }
+    #pragma omp single nowait
+    {
+        for (int r = 0 ; r < e->n_rails ; r++) {
+            int u = e->rail_node [r] ;
+            double sum = rhs_main [u] ;
+            for (int t = 0 ; t < eff_tls ; t++)
+                sum += rhs_tls_base [(size_t) t * rhs_stride + (size_t) u] ;
+            rhs_main [u] = sum ;
+        }
+    }
+}
+#endif /* USE_OMP */
+
+#if NGSPICE_OPT_LATENCY_PERIODIC
+int
+SMPkluSubSetPeriodicReplay (SMPmatrix *Matrix,
+                            int enable,
+                            const double *v_replay,
+                            const double *v_replay_prev,
+                            const unsigned char *is_replayed,
+                            int n_rhs)
+{
+    if (!Matrix || !Matrix->CKTkluMODE || !Matrix->SMPkluMatrix)
+        return 0 ;
+    KLUmatrix *km = Matrix->SMPkluMatrix ;
+    KLUsubCache *sc = klu_sub_ensure_cache (km) ;
+    if (!sc)
+        return 0 ;
+    if (enable) {
+        if (!v_replay || !is_replayed || n_rhs <= 0) {
+            sc->per_enable = 0 ;
+            sc->per_n_rhs = 0 ;
+            sc->per_v_replay = NULL ;
+            sc->per_v_replay_prev = NULL ;
+            sc->per_is_replayed = NULL ;
+            return 0 ;
+        }
+        sc->per_enable        = 1 ;
+        sc->per_n_rhs         = n_rhs ;
+        sc->per_v_replay      = v_replay ;
+        sc->per_v_replay_prev = v_replay_prev ;
+        sc->per_is_replayed   = is_replayed ;
+        return 1 ;
+    }
+    sc->per_enable        = 0 ;
+    sc->per_n_rhs         = 0 ;
+    sc->per_v_replay      = NULL ;
+    sc->per_v_replay_prev = NULL ;
+    sc->per_is_replayed   = NULL ;
+    return 1 ;
+}
+
+int
+SMPkluSubPreparePeriodic (SMPmatrix *Matrix,
+                          const unsigned char *is_active,
+                          const unsigned char *is_replayed,
+                          int n_rhs,
+                          const unsigned char *is_rail,
+                          const int *rail_nodes,
+                          int n_rails,
+                          int max_nA,
+                          int *n_active_out,
+                          const int **active_rhs_out,
+                          int *same_as_prev_out,
+                          unsigned long long *cache_hits_out,
+                          unsigned long long *cache_misses_out)
+{
+    int ok = klu_sub_prepare_impl (Matrix, is_active, is_replayed, 1, n_rhs,
+                                   is_rail, rail_nodes, n_rails, max_nA,
+                                   n_active_out, active_rhs_out, same_as_prev_out,
+                                   cache_hits_out, cache_misses_out) ;
+    if (ok && Matrix && Matrix->CKTkluMODE && Matrix->SMPkluMatrix &&
+        Matrix->SMPkluMatrix->KLUmatrixSubCache && is_replayed != NULL && n_rhs > 0)
+    {
+        KLUsubCache *sc = Matrix->SMPkluMatrix->KLUmatrixSubCache ;
+        sc->per_is_replayed = is_replayed ;
+        sc->per_n_rhs       = n_rhs ;
+    }
+    return ok ;
+}
+
+void
+SMPkluSubInitLoadPeriodic (SMPmatrix *Matrix,
+                           double *ax_main,
+                           double *rhs_main,
+                           const double *v_replay,
+                           const double *v_replay_prev,
+                           const double *res_base,
+                           const double *cap_unit,
+                           const double *cap_rhs,
+                           const double *lat_dc,
+                           const double *lat_cap,
+                           const double *lat_rhs_dc,
+                           const double *lat_rhs_cap,
+                           double ag0)
+{
+    if (Matrix && Matrix->CKTkluMODE && Matrix->SMPkluMatrix &&
+        Matrix->SMPkluMatrix->KLUmatrixSubCache)
+    {
+        KLUsubCache *sc = Matrix->SMPkluMatrix->KLUmatrixSubCache ;
+        if (v_replay != NULL)
+            sc->per_v_replay = v_replay ;
+        if (v_replay_prev != NULL)
+            sc->per_v_replay_prev = v_replay_prev ;
+    }
+    /* Note: cap_rhs already incorporates exact historical charge q(t_{n-1}) = C * (x_A - W_P(phi_{n-1}))
+     * because CAPaccept / CAPloadKluPar runs with live replayed CKTrhsOld[P] = W_P(phi) at every step,
+     * and SMPkluSubSolvePeriodic subtracts A_AP * W_P(phi_n) = (-ag0*C) * W_P(phi_n) so boundary
+     * capacitor displacement current C * dW_P/dt is exact for Gear 1/2/3 & Trap 2 without double-counting. */
+    SMPkluSubInitLoad (Matrix, ax_main, rhs_main,
+                       res_base, cap_unit, cap_rhs,
+                       lat_dc, lat_cap, lat_rhs_dc, lat_rhs_cap, ag0) ;
+}
+
+int
+SMPkluSubSolvePeriodic (SMPmatrix *Matrix,
+                        double RHS[],
+                        const double Xold[],
+                        const double Vreplay[],
+                        int rhs_len,
+                        double Gmin,
+                        double ag0,
+                        int iterno,
+                        double prev_dx_norm,
+                        int chord_disabled,
+                        double (*sec_fn)(void),
+                        int *used_chord_out,
+                        double *dx_norm_out,
+                        double *decomp_time_out,
+                        double *solve_time_out,
+                        int *lu_valid_io,
+                        double *lu_ag0_io,
+                        double *lu_gmin_io,
+                        int *chord_cnt_io)
+{
+    KLUmatrix *km = Matrix ? Matrix->SMPkluMatrix : NULL ;
+    KLUsubCache *sc = km ? km->KLUmatrixSubCache : NULL ;
+    const double *per_vr = Vreplay ? Vreplay : (sc ? sc->per_v_replay : NULL) ;
+    const unsigned char *per_rep = sc ? sc->per_is_replayed : NULL ;
+    int per_n = (sc && sc->per_n_rhs > 0) ? sc->per_n_rhs : rhs_len ;
+    return klu_sub_solve_impl (Matrix, RHS, Xold, per_vr, per_rep, per_n,
+                               rhs_len, Gmin, ag0, iterno, prev_dx_norm,
+                               chord_disabled, sec_fn, used_chord_out,
+                               dx_norm_out, decomp_time_out, solve_time_out,
+                               lu_valid_io, lu_ag0_io, lu_gmin_io, chord_cnt_io) ;
+}
+
+static inline double
+klu_sub_per_wake_dist (double v_now, double v_ref, double v_prev)
+{
+    double dv = fabs (v_ref - v_prev) ;
+    if (dv <= 1.0e-6)
+        return fabs (v_now - v_ref) ;
+    double v_lo = (v_ref < v_prev) ? v_ref : v_prev ;
+    double v_hi = (v_ref > v_prev) ? v_ref : v_prev ;
+    /* Edge-tube slope pad: tolerates sub-step phase jitter on steep CMOS/VCO edges
+     * while keeping flat/quiet nodes (dv <= 1 uV) on exact vertical tolerance. */
+    double pad = 0.50 * dv ;
+    v_lo -= pad ;
+    v_hi += pad ;
+    if (v_now < v_lo) return v_lo - v_now ;
+    if (v_now > v_hi) return v_now - v_hi ;
+    return 0.0 ;
+}
+
+static inline double
+klu_sub_per_wake_eff_dist (int u, const double * restrict rhs_now,
+                           const double * restrict v_replay,
+                           const double * restrict vprev,
+                           const double * restrict v_macro)
+{
+    double vnow = rhs_now [u] ;
+    /* Use min(distance from burst-start v_macro, distance from periodic waveform W(phi)):
+     * - Prevents false step-1 wakes in sparse mode (where v_replay[u] for active u is stale/0)
+     *   and for aperiodic active nodes with a pre-existing offset from W(phi) at burst entry.
+     * - Still wakes immediately if u departs from BOTH v_macro (DC boundary) AND W(phi) (periodic)! */
+    double d_macro = (v_macro != NULL) ? fabs (vnow - v_macro [u]) : 1.0e30 ;
+    double d_rep = 1.0e30 ;
+    if (v_replay != NULL) {
+        d_rep = (vprev != NULL)
+            ? klu_sub_per_wake_dist (vnow, v_replay [u], vprev [u])
+            : fabs (vnow - v_replay [u]) ;
+    }
+    return (d_macro < d_rep) ? d_macro : d_rep ;
+}
+
+int
+SMPkluSubCheckPeriodicWake (SMPmatrix *Matrix,
+                            const double * restrict rhs_now,
+                            const double * restrict v_replay,
+                            const double * restrict v_macro,
+                            const unsigned char * restrict is_replayed,
+                            double v_per_wake,
+                            double v_dc_wake,
+                            int *first_wake_node_out)
+{
+    if (first_wake_node_out)
+        *first_wake_node_out = 0 ;
+    KLUmatrix *km = Matrix ? Matrix->SMPkluMatrix : NULL ;
+    KLUsubCache *sc = km ? km->KLUmatrixSubCache : NULL ;
+    KLUsubEntry *e = sc ? sc->active : NULL ;
+    if (!e || !rhs_now)
+        return 1 ;
+    (void) is_replayed ;
+
+    if (!v_replay && !v_macro)
+        return 1 ;
+    const double * restrict vprev = (v_replay != NULL && sc->per_v_replay_prev != NULL)
+                                  ? sc->per_v_replay_prev : NULL ;
+    double thr = (v_replay != NULL) ? ((v_per_wake > 0.0) ? v_per_wake : v_dc_wake) : v_dc_wake ;
+
+    const int * restrict wr = e->WakeRhs ;
+    const double * restrict ws = e->WakeScale ;
+    int nw = e->n_wake ;
+#ifdef USE_OMP
+    if (klu_sub_use_par (sc, nw)) {
+        int nt = klu_sub_par_threads (nw, 4096) ;
+        if (nt > 1) {
+            int first_hit = nw ;
+            if (ws) {
+                #pragma omp parallel for schedule(static) num_threads(nt) reduction(min:first_hit)
+                for (int i = 0 ; i < nw ; i++) {
+                    int u = wr [i] ;
+                    if (ws [i] * klu_sub_per_wake_eff_dist (u, rhs_now, v_replay, vprev, v_macro) > thr) {
+                        if (i < first_hit) first_hit = i ;
+                    }
+                }
+            } else {
+                #pragma omp parallel for schedule(static) num_threads(nt) reduction(min:first_hit)
+                for (int i = 0 ; i < nw ; i++) {
+                    int u = wr [i] ;
+                    if (klu_sub_per_wake_eff_dist (u, rhs_now, v_replay, vprev, v_macro) > thr) {
+                        if (i < first_hit) first_hit = i ;
+                    }
+                }
+            }
+            if (first_hit < nw) {
+                if (first_wake_node_out)
+                    *first_wake_node_out = wr [first_hit] ;
+                return 1 ;
+            }
+            return 0 ;
+        }
+    }
+#endif
+    if (ws) {
+        for (int i = 0 ; i < nw ; i++) {
+            int u = wr [i] ;
+            if (ws [i] * klu_sub_per_wake_eff_dist (u, rhs_now, v_replay, vprev, v_macro) > thr) {
+                if (first_wake_node_out) *first_wake_node_out = u ;
+                return 1 ;
+            }
+        }
+    } else {
+        for (int i = 0 ; i < nw ; i++) {
+            int u = wr [i] ;
+            if (klu_sub_per_wake_eff_dist (u, rhs_now, v_replay, vprev, v_macro) > thr) {
+                if (first_wake_node_out) *first_wake_node_out = u ;
+                return 1 ;
+            }
+        }
+    }
+    return 0 ;
+}
+#endif /* NGSPICE_OPT_LATENCY_PERIODIC */
+
+int
+SMPkluSubGetRailNodes (SMPmatrix *Matrix, int *rails_out, int max_rails)
+{
+    if (!Matrix || !Matrix->CKTkluMODE || !Matrix->SMPkluMatrix || !rails_out || max_rails <= 0)
+        return 0 ;
+    KLUmatrix *km = Matrix->SMPkluMatrix ;
+    KLUsubCache *sc = km->KLUmatrixSubCache ;
+    KLUsubEntry *e = sc ? sc->active : NULL ;
+    if (!e || e->n_rails <= 0)
+        return 0 ;
+    int nr = (e->n_rails < max_rails) ? e->n_rails : max_rails ;
+    for (int r = 0 ; r < nr ; r++)
+        rails_out [r] = e->rail_node [r] ;
+    return nr ;
+}
+
+#if NGSPICE_OPT_LATENCY_PERIODIC
+int
+SMPkluPerLuConfig (SMPmatrix *Matrix, int enable, int n_buckets)
+{
+    if (!Matrix || !Matrix->CKTkluMODE || !Matrix->SMPkluMatrix)
+        return 0 ;
+    KLUmatrix *km = Matrix->SMPkluMatrix ;
+    KLUsubCache *sc = klu_sub_ensure_cache (km) ;
+    if (!sc)
+        return 0 ;
+    int nb = (n_buckets > 0) ? n_buckets : 16 ;
+    if (nb > KLU_PER_LU_MAX_BUCKETS)
+        nb = KLU_PER_LU_MAX_BUCKETS ;
+    if (!enable || (sc->per_lu_enable && sc->per_lu_nbuckets != nb))
+        SMPkluPerLuInvalidate (Matrix) ;
+    sc->per_lu_enable   = enable ? 1 : 0 ;
+    sc->per_lu_nbuckets = nb ;
+    sc->per_lu_bucket   = -1 ;
+    return 1 ;
+}
+
+void
+SMPkluPerLuSetBucket (SMPmatrix *Matrix, int phase_bucket)
+{
+    if (!Matrix || !Matrix->CKTkluMODE || !Matrix->SMPkluMatrix)
+        return ;
+    KLUmatrix *km = Matrix->SMPkluMatrix ;
+    KLUsubCache *sc = km->KLUmatrixSubCache ;
+    if (!sc || !sc->per_lu_enable)
+        return ;
+    sc->per_lu_bucket = (phase_bucket >= 0) ? phase_bucket : -1 ;
+    if (phase_bucket < 0 || sc->per_lu_nbuckets <= 0)
+        return ;
+    /* Full-circuit phase-bucket swap (opt-in via NGSPICE_PER_LU_FULL=1) */
+    if (sc->per_lu_full_enable &&
+        km->KLUmatrixN <= 100000u && km->KLUmatrixIsComplex == KLUmatrixReal &&
+        km->KLUmatrixSymbolic != NULL && km->KLUmatrixNumeric != NULL &&
+        sc->full_per_lu != NULL && sc->full_per_lu_cap > 0 &&
+        sc->full_per_lu_sym == km->KLUmatrixSymbolic &&
+        sc->full_cur_bucket >= 0 && sc->full_cur_bucket < sc->full_per_lu_cap)
+    {
+#if NGSPICE_OPT_KLU_DD
+        if (klu_dd_is_active (km))
+            return ;
+#endif
+        int pb = klu_per_lu_map_bucket (phase_bucket, sc->per_lu_nbuckets, sc->full_per_lu_cap) ;
+        if (pb >= 0 && pb < sc->full_per_lu_cap && pb != sc->full_cur_bucket &&
+            sc->full_per_lu [pb].valid && sc->full_per_lu [pb].Numeric != NULL &&
+            sc->full_per_lu [pb].lu_gmin == sc->full_cur_gmin)
+        {
+            int old_b = sc->full_cur_bucket ;
+            if (sc->full_per_lu [old_b].Numeric)
+                klu_free_numeric (&sc->full_per_lu [old_b].Numeric, km->KLUmatrixCommon) ;
+            sc->full_per_lu [old_b].Numeric = km->KLUmatrixNumeric ;
+            sc->full_per_lu [old_b].lu_gmin = sc->full_cur_gmin ;
+            sc->full_per_lu [old_b].valid   = 1 ;
+            km->KLUmatrixNumeric = sc->full_per_lu [pb].Numeric ;
+            sc->full_per_lu [pb].Numeric = NULL ;
+            sc->full_per_lu [pb].valid   = 0 ;
+            sc->full_cur_bucket  = pb ;
+            sc->full_per_lu_swapped = 1 ;
+        }
+    }
+}
+
+void
+SMPkluPerLuInvalidate (SMPmatrix *Matrix)
+{
+    if (!Matrix || !Matrix->CKTkluMODE || !Matrix->SMPkluMatrix)
+        return ;
+    KLUmatrix *km = Matrix->SMPkluMatrix ;
+    KLUsubCache *sc = km->KLUmatrixSubCache ;
+    if (!sc)
+        return ;
+    for (int s = 0 ; s < KLU_SUB_CACHE_SIZE ; s++) {
+        KLUsubEntry *e = &sc->entries [s] ;
+        if (e->valid && e->PerLu) {
+            for (int b = 0 ; b < e->per_lu_cap ; b++) {
+                if (e->PerLu [b].Numeric)
+                    klu_free_numeric (&e->PerLu [b].Numeric, &e->Common) ;
+                e->PerLu [b].valid = 0 ;
+            }
+            free (e->PerLu) ;
+            e->PerLu = NULL ;
+            e->per_lu_cap = 0 ;
+            e->cur_per_bucket = -1 ;
+        }
+    }
+    klu_per_lu_free_full_slots (km, sc) ;
+    free (sc->full_per_lu) ;
+    sc->full_per_lu = NULL ;
+    sc->full_per_lu_cap = 0 ;
+    sc->per_lu_bucket = -1 ;
+}
+
+int
+SMPkluPerLuGetStats (SMPmatrix *Matrix,
+                     unsigned long long *hits_out,
+                     unsigned long long *misses_out)
+{
+    if (hits_out)   *hits_out   = 0ULL ;
+    if (misses_out) *misses_out = 0ULL ;
+    if (!Matrix || !Matrix->CKTkluMODE || !Matrix->SMPkluMatrix)
+        return 0 ;
+    KLUsubCache *sc = Matrix->SMPkluMatrix->KLUmatrixSubCache ;
+    if (!sc)
+        return 0 ;
+    if (hits_out)   *hits_out   = sc->per_lu_hits ;
+    if (misses_out) *misses_out = sc->per_lu_misses ;
+    return sc->per_lu_enable ? 1 : 0 ;
+}
+#endif /* NGSPICE_OPT_LATENCY_PERIODIC */
 #endif
 
 #ifdef CIDER

@@ -47,6 +47,9 @@ Modified: 2023 XSPICE breakpoint fix for shared ngspice by Vyacheslav Shevchuk
 #if NGSPICE_OPT_LATENCY
 #include "ngspice/latency_engine.h"
 #endif
+#if NGSPICE_OPT_LATENCY_PERIODIC
+#include "ngspice/periodic_latency.h"
+#endif
 #ifdef USE_OMP
 #include <omp.h>
 #endif
@@ -1253,6 +1256,55 @@ ta_sol_save(CKTcircuit *ckt, const double *sol, double dt_accepted)
     if (size <= 0 || !sol)
         return;
     ta_ensure_sol_buffers(ckt, size);
+#if defined(KLU)
+    /* V2 O(|A| + |osc|) fast path during COMPFAST / COMPFAST-Periodic micro-steps:
+     * Only active nodes (CKTmrFastNodes) and oscillating periodic nodes changed;
+     * patch ONLY those entries instead of copying 1.1M+ doubles every micro-step!
+     * Keep CKTtaSol[0] as the live slot and copy previous fast values into [1..3]. */
+    if (ckt->CKTmrSubActive && ckt->CKTtaSolCount >= 3 &&
+        ckt->CKTmrFastNodes && ckt->CKTmrSubNFast > 0 && size >= 16384)
+    {
+        double * restrict s0 = ckt->CKTtaSol[0];
+        double * restrict s1 = ckt->CKTtaSol[1];
+        double * restrict s2 = ckt->CKTtaSol[2];
+        double * restrict s3 = ckt->CKTtaSol[3];
+        const int * restrict fn = ckt->CKTmrFastNodes;
+        int nF = ckt->CKTmrSubNFast;
+        for (int k = 0; k < nF; k++) {
+            int u = fn[k];
+            if (u <= 0 || u > size) continue;
+            s3[u] = s2[u];
+            s2[u] = s1[u];
+            s1[u] = s0[u];
+            s0[u] = sol[u];
+        }
+#if NGSPICE_OPT_LATENCY_PERIODIC
+        if (ckt->CKTperLatActive && ckt->CKTperLat) {
+            const PerLatEngine *pl = (const PerLatEngine *)ckt->CKTperLat;
+            if (pl->per_osc_list && pl->n_per_osc_list > 0) {
+                const int * restrict ol = pl->per_osc_list;
+                int no = pl->n_per_osc_list;
+                const unsigned char * restrict isf = ckt->CKTmrIsFast;
+                for (int k = 0; k < no; k++) {
+                    int u = ol[k];
+                    if (u <= 0 || u > size || (isf && isf[u])) continue;
+                    s3[u] = s2[u];
+                    s2[u] = s1[u];
+                    s1[u] = s0[u];
+                    s0[u] = sol[u];
+                }
+            }
+        }
+#endif
+        s0[0] = 0.0;
+        if (dt_accepted > 0.0) {
+            ckt->CKTtaSolDt[2] = ckt->CKTtaSolDt[1];
+            ckt->CKTtaSolDt[1] = ckt->CKTtaSolDt[0];
+            ckt->CKTtaSolDt[0] = dt_accepted;
+        }
+        return;
+    }
+#endif
     double *tmp = ckt->CKTtaSol[3];
     ckt->CKTtaSol[3] = ckt->CKTtaSol[2];
     ckt->CKTtaSol[2] = ckt->CKTtaSol[1];
@@ -1473,6 +1525,20 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
 
     /* 0th-order hold at t=0, explicit hold mode (pred_mode == 0), or right after a breakpoint discontinuity */
     if (pred_mode == 0 || ckt->CKTtaSolCount == 1 || h1 <= 0.0) {
+#if defined(KLU)
+        if (sub_only && ckt->CKTmrFastNodes && ckt->CKTmrSubNFast > 0 && size >= 16384) {
+            const int * restrict fn = ckt->CKTmrFastNodes;
+            int nF = ckt->CKTmrSubNFast;
+            for (int i = 0; i < nF; i++) {
+                int k = fn[i];
+                if (k > 0 && k <= size) {
+                    pred[k] = x0[k];
+                    rhsOld[k] = x0[k];
+                }
+            }
+            return;
+        }
+#endif
 #ifdef USE_OMP
         if (par) {
             #pragma omp parallel for schedule(static) num_threads(eff)
@@ -1756,6 +1822,34 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
         double rail_lo = 0.0, rail_hi = 0.0;
         const int has_rails = s_uic_rail_clamp
                               ? ta_vsrc_rail_bounds(ckt, x0, size, &rail_lo, &rail_hi) : 0;
+#if defined(KLU)
+        /* V2 O(|A|) fast path on 1.1M+ SLS micro-steps: predict ONLY active nodes! */
+        if (sub_only && ckt->CKTmrFastNodes && ckt->CKTmrSubNFast > 0 && size >= 16384) {
+            const int * restrict fn = ckt->CKTmrFastNodes;
+            int nF = ckt->CKTmrSubNFast;
+            for (int i = 0; i < nF; i++) {
+                int k = fn[i];
+                if (k <= 0 || k > size) continue;
+                if (!isVolt[k]) {
+                    pred[k] = rhsOld[k] = x0[k];
+                    continue;
+                }
+                double dx = r_eff * (x0[k] - x1[k]);
+                if (dx > dxc) dx = dxc;
+                else if (dx < -dxc) dx = -dxc;
+                double v = x0[k] + dx;
+                if (has_rails) {
+                    if (x0[k] >= rail_lo && x1[k] >= rail_lo && v < rail_lo)
+                        v = rail_lo;
+                    if (x0[k] <= rail_hi && x1[k] <= rail_hi && v > rail_hi)
+                        v = rail_hi;
+                }
+                pred[k] = v;
+                rhsOld[k] = v;
+            }
+            return;
+        }
+#endif
 #ifdef USE_OMP
         #pragma omp parallel for schedule(static) num_threads(eff) if(par)
 #endif
@@ -1922,6 +2016,20 @@ ta_copy_sol_to_rhsold(CKTcircuit *ckt)
     int sz = SMPmatSize(ckt->CKTmatrix);
     if (sz <= 0 || !ckt->CKTtaSol[0])
         return;
+#if defined(KLU)
+    if (ckt->CKTmrSubActive && ckt->CKTmrFastNodes && ckt->CKTmrSubNFast > 0 && sz >= 16384) {
+        double * restrict dst = ckt->CKTrhsOld;
+        const double * restrict src = ckt->CKTtaSol[0];
+        const int * restrict fn = ckt->CKTmrFastNodes;
+        int nF = ckt->CKTmrSubNFast;
+        for (int i = 0; i < nF; i++) {
+            int k = fn[i];
+            if (k > 0 && k <= sz)
+                dst[k] = src[k];
+        }
+        return;
+    }
+#endif
 #ifdef USE_OMP
     int max_t = omp_get_max_threads();
     int eff = (max_t < 16) ? max_t : 16;
@@ -2723,10 +2831,13 @@ typedef struct {
 
 typedef struct {
     int enabled;
+    int dc_enabled;
+    int per_enabled;
     int M;
     double v_mr;
     double v_wake;
     double max_frac;
+    double per_max_frac;
     int n_rhs;
     unsigned char *is_rail;
     unsigned char *always_fast;
@@ -2746,7 +2857,37 @@ typedef struct {
     unsigned long long stat_cache_misses;
     unsigned long long stat_wake_exits;
     unsigned long long stat_fallback_exits;
+    unsigned long long stat_per_bursts;
+    unsigned long long stat_per_micro_acc;
+    unsigned long long stat_per_wake_exits;
+    int per_thrash_cooldown;
+    int per_fb_consec;
+    int per_fb_cycle;
+    int dc_thrash_cooldown;
+    int dc_consec_short_wakes;
+    int dc_thrash_level;
 } MrCfState;
+
+#if NGSPICE_OPT_LATENCY_PERIODIC
+static int
+dctran_per_env_out_fn(CKTcircuit *ckt, double t_out, const double *rhs_out, void *user_ctx)
+{
+    runDesc *plot = (runDesc *)user_ctx;
+    if (!ckt || !plot || !rhs_out)
+        return 0;
+    if ((ckt->CKTmode & MODEUIC && t_out > 0.0 && t_out >= ckt->CKTinitTime) ||
+        (!(ckt->CKTmode & MODEUIC) && t_out >= ckt->CKTinitTime))
+    {
+        IFvalue refData;
+        IFvalue valData;
+        refData.rValue = t_out;
+        valData.v.numValue = ckt->CKTmaxEqNum - 1;
+        valData.v.vec.rVec = (double *)(uintptr_t)(rhs_out + 1);
+        SPfrontEnd->OUTpData(plot, &refData, &valData);
+    }
+    return 0;
+}
+#endif
 
 static void
 mr_cf_init(MrCfState *cf, CKTcircuit *ckt)
@@ -2762,11 +2903,19 @@ mr_cf_init(MrCfState *cf, CKTcircuit *ckt)
     if (no_s && no_s[0] != '\0' && no_s[0] != '0')
         return;
 
-    int min_n = 2500;
+    int per_on = 0;
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    per_on = per_lat_is_enabled();
+#endif
+    int dc_min_n = 2500;
+    int min_n = per_on ? 64 : 2500;
     const char *min_n_s = getenv("NGSPICE_MR_CF_MIN_N");
     if (min_n_s && min_n_s[0] != '\0') {
         int v = atoi(min_n_s);
-        if (v >= 64) min_n = v;
+        if (v >= 64) {
+            min_n = v;
+            dc_min_n = v;
+        }
     }
     int cf_mt_en = 0;
     const char *cf_mt_s = getenv("NGSPICE_MR_COMPFAST_MT");
@@ -2775,6 +2924,11 @@ mr_cf_init(MrCfState *cf, CKTcircuit *ckt)
     }
 #if NGSPICE_OPT_LATENCY
     else if (lat_is_enabled()) {
+        cf_mt_en = 1;
+    }
+#endif
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    else if (per_on) {
         cf_mt_en = 1;
     }
 #endif
@@ -2789,7 +2943,12 @@ mr_cf_init(MrCfState *cf, CKTcircuit *ckt)
     if (en_s && en_s[0] != '\0') {
         if (en_s[0] == '0')
             return;
-        min_n = 64; /* explicit opt-in overrides auto N >= 2500 threshold */
+        /* Keep plain DC-COMPFAST at N >= 2500 under latency-periodic profile
+         * (unless NGSPICE_MR_CF_MIN_N explicitly lowered it) so small precision
+         * ADCs like sar12 (1557 eqns) only use periodic replay, not DC-frozen bursts. */
+        min_n = 64;
+        if (!per_on && (!min_n_s || !min_n_s[0]))
+            dc_min_n = 64;
     }
 
     int nthreads = 1;
@@ -2826,6 +2985,8 @@ mr_cf_init(MrCfState *cf, CKTcircuit *ckt)
             strcmp(nm, "BSIM4v5") == 0 ||
             strcmp(nm, "BSIM4v6") == 0 ||
             strcmp(nm, "Diode") == 0 ||
+            strcmp(nm, "VCVS") == 0 ||
+            strcmp(nm, "ASRC") == 0 ||
             strcmp(nm, "Vsource") == 0 ||
             strcmp(nm, "Isource") == 0)
             continue;
@@ -2845,8 +3006,16 @@ mr_cf_init(MrCfState *cf, CKTcircuit *ckt)
     cf->M = (is_vlsi || is_exp_med_cf) ? 16 : 8;
     if (is_vlsi) {
         double vt = (ckt->CKTvoltTol > 0.0) ? ckt->CKTvoltTol : 1.0e-6;
-        cf->v_mr = (5.0 * vt > 2.0e-6) ? (5.0 * vt) : 2.0e-6;
-        cf->v_wake = (50.0 * vt > 5.0e-5) ? (50.0 * vt) : 5.0e-5;
+        /* Cap v_mr <= 1e-5 V and v_wake <= 1e-4 V when a netlist sets a loose
+         * vntol (e.g. 5e-4 V on SLS) so analog & bidir pads stay < 1e-3 RMS! */
+        double v_mr_raw = 5.0 * vt;
+        if (v_mr_raw < 2.0e-6) v_mr_raw = 2.0e-6;
+        if (v_mr_raw > 1.0e-5) v_mr_raw = 1.0e-5;
+        double v_wake_raw = 50.0 * vt;
+        if (v_wake_raw < 5.0e-5) v_wake_raw = 5.0e-5;
+        if (v_wake_raw > 1.0e-4) v_wake_raw = 1.0e-4;
+        cf->v_mr = v_mr_raw;
+        cf->v_wake = v_wake_raw;
     } else if (is_exp_med_cf) {
         double vt = (ckt->CKTvoltTol > 0.0) ? ckt->CKTvoltTol : 1.0e-5;
         cf->v_mr = (5.5 * vt > 2.5e-5) ? (5.5 * vt) : 2.5e-5;
@@ -2856,7 +3025,16 @@ mr_cf_init(MrCfState *cf, CKTcircuit *ckt)
         cf->v_wake = 5.0e-5;
     }
     cf->max_frac = is_exp_med_cf ? 0.65 : 0.45;
+    if (ckt->CKTmatrix->SMPkluMatrix->KLUmatrixN >= 500000)
+        cf->max_frac = 0.12;
+    cf->per_max_frac = 0.78;
+    cf->per_enabled = per_on;
+    cf->dc_enabled = (ckt->CKTmatrix->SMPkluMatrix->KLUmatrixN >= (unsigned int)dc_min_n) ? 1 : 0;
     const char *s;
+    if ((s = getenv("NGSPICE_PER_MAX_ACTIVE_FRAC")) != NULL && s[0]) {
+        double f = atof(s);
+        if (f > 0.05 && f <= 0.95) cf->per_max_frac = f;
+    }
     if ((s = getenv("NGSPICE_MR_CF_M")) != NULL && s[0]) {
         int m = atoi(s);
         if (m >= 2 && m <= 64) cf->M = m;
@@ -3055,9 +3233,39 @@ mr_cf_cleanup(MrCfState *cf, CKTcircuit *ckt)
 static void
 mr_cf_exit_burst(CKTcircuit *ckt)
 {
+    /* Sync CKTtaSol[1..3] = CKTtaSol[0] on non-fast nodes when exiting a large
+     * COMPFAST burst so the next full-circuit predictor step sees zero slope
+     * (flat hold) on frozen nodes instead of stale pre-burst history! */
+    if (ckt->CKTmrSubActive && ckt->CKTtaSolCount >= 2 && ckt->CKTtaSol[0] &&
+        ckt->CKTtaSol[1] && ckt->CKTtaSolSize >= 16384 &&
+        ckt->CKTmrIsFast && ckt->CKTmrSubVlen >= ckt->CKTtaSolSize - 1)
+    {
+        int sz = ckt->CKTtaSolSize - 1;
+        const double * restrict s0 = ckt->CKTtaSol[0];
+        double * restrict s1 = ckt->CKTtaSol[1];
+        double * restrict s2 = ckt->CKTtaSol[2];
+        const unsigned char * restrict isf = ckt->CKTmrIsFast;
+#ifdef USE_OMP
+        #pragma omp parallel for schedule(static) if(sz >= 65536)
+#endif
+        for (int k = 1; k <= sz; k++) {
+            if (!isf[k]) {
+                double v = s0[k];
+                s1[k] = v;
+                if (s2) s2[k] = v;
+            }
+        }
+    }
     ckt->CKTmrSubActive = 0;
     ckt->CKTmrSubNeedSync = 1;
     ckt->CKTmrSubBurstLen = 0;
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    if (ckt->CKTperLatActive && ckt->CKTperLat) {
+        per_lat_end_replay((PerLatEngine *)ckt->CKTperLat, ckt);
+    } else {
+        ckt->CKTperLatActive = 0;
+    }
+#endif
     if (ckt->CKTmatrix && ckt->CKTmatrix->CKTkluMODE && ckt->CKTmatrix->SMPkluMatrix)
         ckt->CKTmatrix->SMPkluMatrix->KLUmatrixRhsCapValid = 0;
 }
@@ -3230,10 +3438,50 @@ DCtran(CKTcircuit *ckt,
 #else
 #define UIC_INIT_CLEANUP() do { } while (0)
 #endif
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    PerLatEngine *per_lat = NULL;
+    PerEnvEngine *per_env = NULL;
+#define PER_CLEANUP() \
+    do { \
+        if (per_env) { \
+            if (per_env->cfg.stats) \
+                per_env_print_stats(per_env, stderr); \
+            ckt->CKTperEnv = NULL; \
+            per_env_destroy(per_env); \
+            per_env = NULL; \
+        } \
+        if (per_lat) { \
+            per_lat_end_replay(per_lat, ckt); \
+            if (per_lat->cfg.stats) { \
+                per_lat_print_stats(per_lat, stderr); \
+                if (ckt->CKTmatrix && ckt->CKTmatrix->CKTkluMODE && per_lat->cfg.lu_phase_buckets > 0) { \
+                    unsigned long long lu_h = 0, lu_m = 0; \
+                    if (SMPkluPerLuGetStats(ckt->CKTmatrix, &lu_h, &lu_m)) { \
+                        fprintf(stderr, "[PER_LU] hits=%llu misses=%llu (hit=%.1f%%)\n", \
+                                lu_h, lu_m, \
+                                (lu_h + lu_m) ? (100.0 * (double)lu_h / (double)(lu_h + lu_m)) : 0.0); \
+                    } \
+                } \
+            } \
+            if (ckt->CKTmatrix && ckt->CKTmatrix->CKTkluMODE) \
+                SMPkluPerLuConfig(ckt->CKTmatrix, 0, 0); \
+            ckt->CKTperLat = NULL; \
+            ckt->CKTperLatActive = 0; \
+            ckt->CKTperReplayV = NULL; \
+            ckt->CKTperReplayVprev = NULL; \
+            ckt->CKTperIsReplayed = NULL; \
+            per_lat_destroy(per_lat); \
+            per_lat = NULL; \
+        } \
+    } while (0)
+#else
+#define PER_CLEANUP() do { } while (0)
+#endif
 #if NGSPICE_OPT_LATENCY
     LatEngine *lat_eng = NULL;
 #define LAT_CLEANUP() \
     do { \
+        PER_CLEANUP(); \
         if (lat_eng) { \
             if (lat_eng->cfg.stats) \
                 lat_engine_print_stats(lat_eng, stderr); \
@@ -3244,7 +3492,7 @@ DCtran(CKTcircuit *ckt,
         } \
     } while (0)
 #else
-#define LAT_CLEANUP() do { } while (0)
+#define LAT_CLEANUP() do { PER_CLEANUP(); } while (0)
 #endif
     double startdTime;
     double startsTime;
@@ -3762,6 +4010,33 @@ DCtran(CKTcircuit *ckt,
             }
         }
 #endif
+#if NGSPICE_OPT_LATENCY_PERIODIC
+        if (!probe_only_tran && !ckpt_pending_load && !(ckpt_out_env && *ckpt_out_env)) {
+            if (per_lat_is_enabled()) {
+                per_lat = per_lat_create(ckt);
+                if (per_lat) {
+                    ckt->CKTperLat = (void *)per_lat;
+                    ckt->CKTperLatActive = 0;
+                    ckt->CKTperReplayV = per_lat->v_replay;
+                    ckt->CKTperReplayVprev = per_lat->v_replay_prev;
+                    ckt->CKTperIsReplayed = per_lat->is_replayed;
+#if defined(KLU) && NGSPICE_OPT_GENERAL
+                    if (ckt->CKTmatrix && ckt->CKTmatrix->CKTkluMODE &&
+                        per_lat->cfg.lu_phase_buckets > 0)
+                    {
+                        SMPkluPerLuConfig(ckt->CKTmatrix, 1, per_lat->cfg.lu_phase_buckets);
+                    }
+#endif
+                }
+            }
+            if (per_env_is_enabled()) {
+                per_env = per_env_create(ckt, per_lat);
+                if (per_env) {
+                    ckt->CKTperEnv = (void *)per_env;
+                }
+            }
+        }
+#endif
 #endif
 
     /* End of (restart || ckt->CKTtime == 0) */
@@ -3840,6 +4115,33 @@ DCtran(CKTcircuit *ckt,
                 double rhs_tol = ta_get_env_double("NGSPICE_DD_LAT_RHS_TOL", 1.0e-12);
                 double sep_tol = ta_get_env_double("NGSPICE_DD_LAT_SEP_TOL", 1.0e-9);
                 SMPkluDdSetLatencyConfig(ckt->CKTmatrix, 1, rhs_tol, sep_tol);
+            }
+        }
+#endif
+#if NGSPICE_OPT_LATENCY_PERIODIC
+        if (!probe_only_tran && !ckpt_pending_load && !(ckpt_out_env && *ckpt_out_env)) {
+            if (per_lat_is_enabled()) {
+                per_lat = per_lat_create(ckt);
+                if (per_lat) {
+                    ckt->CKTperLat = (void *)per_lat;
+                    ckt->CKTperLatActive = 0;
+                    ckt->CKTperReplayV = per_lat->v_replay;
+                    ckt->CKTperReplayVprev = per_lat->v_replay_prev;
+                    ckt->CKTperIsReplayed = per_lat->is_replayed;
+#if defined(KLU) && NGSPICE_OPT_GENERAL
+                    if (ckt->CKTmatrix && ckt->CKTmatrix->CKTkluMODE &&
+                        per_lat->cfg.lu_phase_buckets > 0)
+                    {
+                        SMPkluPerLuConfig(ckt->CKTmatrix, 1, per_lat->cfg.lu_phase_buckets);
+                    }
+#endif
+                }
+            }
+            if (per_env_is_enabled()) {
+                per_env = per_env_create(ckt, per_lat);
+                if (per_env) {
+                    ckt->CKTperEnv = (void *)per_env;
+                }
             }
         }
 #endif
@@ -3959,6 +4261,14 @@ DCtran(CKTcircuit *ckt,
         if (ta_steps_at_ord < 1000)
             ta_steps_at_ord++;
     }
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    if (per_lat && (!per_env || per_env->status != PER_ENV_VERIFYING)) {
+        per_lat_record_step(per_lat, ckt, ckt->CKTtime, ckt->CKTrhsOld);
+    }
+    int per_env_ver_active = (per_env && per_env->active &&
+                              per_env->status == PER_ENV_VERIFYING &&
+                              !probe_only_tran && !ckpt_pending_load);
+#endif
     if (!ckpt_pending_load &&
         ((ckt->CKTmode & MODEUIC && ckt->CKTtime > 0 && ckt->CKTtime >= ckt->CKTinitTime)
          || (!(ckt->CKTmode & MODEUIC) && ckt->CKTtime >= ckt->CKTinitTime))) {
@@ -3978,9 +4288,46 @@ DCtran(CKTcircuit *ckt,
                 parareal_on_accepted_point(ckt, ckt->CKTmaxEqNum, ckt->CKTnumStates);
             else
 #endif
+#if NGSPICE_OPT_LATENCY_PERIODIC
+            if (!per_env_ver_active)
+#endif
             CKTdump(ckt, ckt->CKTtime, job->TRANplot);
         }
     }
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    if (per_env && per_env->active && !probe_only_tran && !ckpt_pending_load &&
+        !firsttime && ckt->CKTtime > 0.0 &&
+        (per_env_ver_active || !AlmostEqualUlps(ckt->CKTtime, ckt->CKTfinalTime, 100)))
+    {
+        int env_jumped_cyc = 0;
+        PerEnvStatus env_rc = per_env_on_accepted_step(per_env, ckt,
+                                                       ckt->CKTtime, olddelta,
+                                                       ckt->CKTrhsOld,
+                                                       dctran_per_env_out_fn,
+                                                       job->TRANplot,
+                                                       &env_jumped_cyc);
+        if (env_rc == PER_ENV_JUMPED || env_rc == PER_ENV_ROLLBACK) {
+#if defined(KLU) && NGSPICE_OPT_GENERAL
+            if (cf.enabled) {
+                if (ckt->CKTmrSubActive)
+                    mr_cf_exit_burst(ckt);
+                cf.vprev_init = 0;
+                if (cf.quiet_streak)
+                    memset(cf.quiet_streak, 0, (size_t)(cf.n_rhs + 1));
+            }
+#endif
+            if (per_lat && ckt->CKTperLatActive)
+                per_lat_end_replay(per_lat, ckt);
+            ckt->CKTtaSolCount = 0;
+            ta_pi_valid = 0;
+            ta_just_rejected = 0;
+            ta_consec_noncon = 0;
+            ta_steps_since_bkpt = 0;
+            ta_steps_at_ord = 0;
+            goto resume;
+        }
+    }
+#endif
 #else
     if ((ckt->CKTmode & MODEUIC && ckt->CKTtime > 0 && ckt->CKTtime >= ckt->CKTinitTime)
         || (!(ckt->CKTmode & MODEUIC) && ckt->CKTtime >= ckt->CKTinitTime)) {
@@ -4025,6 +4372,10 @@ DCtran(CKTcircuit *ckt,
 #ifdef STEPDEBUG
         printf(" done:  time is %g, final time is %g, and tol is %g\n",
         ckt->CKTtime, ckt->CKTfinalTime, ckt->CKTminBreak);
+#endif
+#if NGSPICE_OPT_LATENCY_PERIODIC
+        if (per_env && job->TRANplot)
+            per_env_flush_pending_output(per_env, ckt, dctran_per_env_out_fn, job->TRANplot);
 #endif
         if (job->TRANplot)
             SPfrontEnd->OUTendPlot (job->TRANplot);
@@ -4474,9 +4825,18 @@ resume:
 #endif
 
 #endif  /* no XSPICE */
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    if (per_env && per_env->active && !firsttime && ckt->CKTtime > 0.0) {
+        (void)per_env_clamp_delta(per_env, ckt, &ckt->CKTdelta);
+    }
+#endif
 #if NGSPICE_OPT_LATENCY
     if (lat_eng && lat_eng->active && !firsttime && ckt->CKTstat->STATaccepted >= 2 &&
-        !ckt->CKTmrSubActive && ckt->CKTdelta > ckt->CKTdelmin)
+        !ckt->CKTmrSubActive && ckt->CKTdelta > ckt->CKTdelmin
+#if NGSPICE_OPT_LATENCY_PERIODIC
+        && (!per_env || per_env->status != PER_ENV_VERIFYING)
+#endif
+    )
     {
         int saved_break_lat = ckt->CKTbreak;
         double t0_lat = ckt->CKTtime;
@@ -4523,6 +4883,47 @@ resume:
             memcpy(ckt->CKTmrVprev1, ckt->CKTrhsOld, (size_t)n_rhs * sizeof(double));
             memcpy(ckt->CKTmrVprev2, ckt->CKTrhsOld, (size_t)n_rhs * sizeof(double));
             cf.vprev_init = 1;
+        } else if (ckt->CKTmrSubActive && ckt->CKTmrFastNodes && ckt->CKTmrSubNFast > 0 && n_rhs >= 16384) {
+            /* V2 O(|A| + |osc|) fast path: during COMPFAST / COMPFAST-Periodic micro-steps,
+             * ONLY active nodes and oscillating periodic nodes moved — never copy/scan 1.1M+ nodes! */
+            double * restrict v1 = ckt->CKTmrVprev1;
+            double * restrict v2 = ckt->CKTmrVprev2;
+            const double * restrict cur = ckt->CKTrhsOld;
+            unsigned char * restrict qs = cf.quiet_streak;
+            const int * restrict fn = ckt->CKTmrFastNodes;
+            int nF = ckt->CKTmrSubNFast;
+            double v_mr = cf.v_mr;
+            for (int k = 0; k < nF; k++) {
+                int u = fn[k];
+                if (u <= 0 || u >= n_rhs) continue;
+                double prev = v1[u];
+                double now  = cur[u];
+                v2[u] = prev;
+                v1[u] = now;
+                if (fabs(now - prev) <= v_mr) {
+                    if (qs[u] < 255) qs[u]++;
+                } else {
+                    qs[u] = 0;
+                }
+            }
+#if NGSPICE_OPT_LATENCY_PERIODIC
+            if (ckt->CKTperLatActive && per_lat &&
+                per_lat->per_osc_list && per_lat->n_per_osc_list > 0)
+            {
+                const int * restrict ol = per_lat->per_osc_list;
+                int no = per_lat->n_per_osc_list;
+                const unsigned char * restrict isf = ckt->CKTmrIsFast;
+                for (int k = 0; k < no; k++) {
+                    int u = ol[k];
+                    if (u <= 0 || u >= n_rhs || (isf && isf[u])) continue;
+                    double prev = v1[u];
+                    double now  = cur[u];
+                    v2[u] = prev;
+                    v1[u] = now;
+                    qs[u] = 0;
+                }
+            }
+#endif
         } else {
             memcpy(ckt->CKTmrVprev2, ckt->CKTmrVprev1, (size_t)n_rhs * sizeof(double));
             memcpy(ckt->CKTmrVprev1, ckt->CKTrhsOld,   (size_t)n_rhs * sizeof(double));
@@ -4531,6 +4932,9 @@ resume:
             const double * restrict v1 = ckt->CKTmrVprev2;
             unsigned char * restrict qs = cf.quiet_streak;
             double v_mr = cf.v_mr;
+#ifdef USE_OMP
+            #pragma omp parallel for schedule(static) if(n_rhs >= 65536)
+#endif
             for (int u = 1; u < n_rhs; u++) {
                 if (fabs(v0[u] - v1[u]) <= v_mr) {
                     if (qs[u] < 255) qs[u]++;
@@ -4543,80 +4947,217 @@ resume:
         int at_or_hit_brk = (ckt->CKTbreak != 0 ||
                              AlmostEqualUlps(ckt->CKTtime, ckt->CKTbreaks[0], 100) ||
                              AlmostEqualUlps(ckt->CKTtime + ckt->CKTdelta, ckt->CKTfinalTime, 100));
+#if NGSPICE_OPT_LATENCY_PERIODIC
+        int env_verifying = (per_env && per_env->status == PER_ENV_VERIFYING);
+#else
+        int env_verifying = 0;
+#endif
 
+        /* Ensure CKTmrVprev1/2 and CKTtaSol stay synced on burst exit so
+         * the next full step never sees stale pre-burst history on non-fast nodes. */
         if (ckt->CKTmrSubActive) {
             cf.stat_micro_acc++;
             ckt->CKTmrSubBurstLen++;
-            if (ckt->CKTmrSubBurstLen >= cf.M - 1 || at_or_hit_brk || ckt->CKTorder < 2) {
+            if (ckt->CKTmrSubBurstLen >= 3) {
+                cf.dc_consec_short_wakes = 0;
+                if (cf.dc_thrash_level > 0)
+                    cf.dc_thrash_level--;
+            }
+            int eff_cf_M = cf.M;
+#if NGSPICE_OPT_LATENCY_PERIODIC
+            if (ckt->CKTperLatActive) {
+                cf.stat_per_micro_acc++;
+                if (ckt->CKTmrSubBurstLen >= 4)
+                    cf.per_fb_consec = 0;
+                int per_m = per_lat ? per_lat_get_burst_limit(per_lat) : 64;
+                if (per_m > 64) per_m = 64;
+                if (per_m > eff_cf_M)
+                    eff_cf_M = per_m;
+            }
+#endif
+            if (ckt->CKTmrSubBurstLen >= eff_cf_M - 1 || at_or_hit_brk || ckt->CKTorder < 2 || env_verifying) {
                 mr_cf_exit_burst(ckt);
             }
         } else {
             cf.stat_full_acc++;
             ckt->CKTmrSubNeedSync = 0;
+            if (cf.dc_thrash_cooldown > 0)
+                cf.dc_thrash_cooldown--;
+#if NGSPICE_OPT_LATENCY_PERIODIC
+            if (cf.per_thrash_cooldown > 0)
+                cf.per_thrash_cooldown--;
+#endif
             if (!firsttime && ckt->CKTstat->STATaccepted >= 5 &&
-                ckt->CKTorder >= 2 && !at_or_hit_brk && cf_wake_cooldown == 0)
+                ckt->CKTorder >= 2 && !at_or_hit_brk && cf_wake_cooldown == 0 && !env_verifying)
             {
                 unsigned char * restrict is_f = ckt->CKTmrIsFast;
                 const unsigned char * restrict rail = cf.is_rail;
                 const unsigned char * restrict af   = cf.always_fast;
                 const unsigned char * restrict qs   = cf.quiet_streak;
-
-                is_f[0] = 0;
-                for (int u = 1; u < n_rhs; u++) {
-                    if (rail[u]) {
-                        is_f[u] = 0;
-                    } else if (af[u]) {
-                        is_f[u] = 1;
-                    } else {
-                        is_f[u] = (qs[u] < 2) ? 1 : 0;
-                    }
-                }
-                SMPkluSubExpand1Hop(ckt->CKTmatrix, is_f, n_rhs, rail);
-                /* Branch closure for floating voltage sources */
-                for (int ti = 0; ti < cf.n_triples; ti++) {
-                    int p = cf.triples[ti].pos;
-                    int n = cf.triples[ti].neg;
-                    int b = cf.triples[ti].br;
-                    int any = ((p > 0 && p < n_rhs && is_f[p]) ||
-                               (n > 0 && n < n_rhs && is_f[n]) ||
-                               (b > 0 && b < n_rhs && is_f[b]));
-                    if (any) {
-                        if (p > 0 && p < n_rhs && !rail[p]) is_f[p] = 1;
-                        if (n > 0 && n < n_rhs && !rail[n]) is_f[n] = 1;
-                        if (b > 0 && b < n_rhs && !rail[b]) is_f[b] = 1;
-                    }
-                }
-                int nF_est = 0;
-                for (int u = 1; u < n_rhs; u++) {
-                    if (rail[u]) is_f[u] = 0;
-                    else if (is_f[u]) nF_est++;
-                }
                 int max_nF = (int)(cf.max_frac * (double)(n_rhs - 1));
-                if (nF_est > 0 && nF_est <= max_nF) {
-                    int nF_actual = 0;
-                    int same_as_prev = 0;
-                    const int *fast_rhs = NULL;
-                    if (SMPkluSubPrepare(ckt->CKTmatrix, is_f, n_rhs, rail,
-                                         cf.rail_node, cf.n_rails, max_nF,
-                                         &nF_actual, &fast_rhs, &same_as_prev,
-                                         &cf.stat_cache_hits, &cf.stat_cache_misses))
-                    {
-                        for (int fk = 0; fk < nF_actual; fk++) {
-                            int fn = fast_rhs[fk];
-                            if (fn > 0 && fn < n_rhs)
-                                is_f[fn] = 1;
+                int max_nF_per = (int)(cf.per_max_frac * (double)(n_rhs - 1));
+                int entered_per_burst = 0;
+                int skip_dc_cf_for_verify = 0;
+
+#if NGSPICE_OPT_LATENCY_PERIODIC
+                /* On small autonomous/PLL circuits (n_rhs < 2000) where Pillar B
+                 * envelope-following is active, avoid running Pillar A periodic replay
+                 * during sensitive AFC/startup phases (which can slightly shift digital
+                 * AFC timing); let Pillar B handle multi-cycle lock/envelope skipping! */
+                int env_owns_small_osc = (per_env && per_env->active && n_rhs < 2000);
+                int per_fb_blocked = (cf.per_fb_consec >= 4 && per_lat &&
+                                      per_lat->pinfo.cycle_index == cf.per_fb_cycle);
+                if (per_lat && per_lat->pinfo.cycle_index != cf.per_fb_cycle && cf.per_fb_consec >= 4)
+                    cf.per_fb_consec = 0;
+                if (cf.per_enabled && !env_owns_small_osc && !per_fb_blocked &&
+                    cf.per_thrash_cooldown == 0 &&
+                    per_lat && per_lat->replay_ready &&
+                    (per_lat->n_per_latent > 0 || per_lat->n_dc_latent > 0))
+                {
+                    unsigned long long ver_before = per_lat->stats.verify_steps;
+                    int nF_per = 0;
+                    if (per_lat_build_active_mask(per_lat, ckt, is_f, n_rhs, &nF_per) && nF_per > 0) {
+                        /* On large VLSI/SLS circuits, NEVER freeze a node as DC_LATENT if it
+                         * is currently moving (> v_mr, qs[u] < 2) — only oscillating PER_LATENT
+                         * nodes may move while replayed! Keeps tight dconly accuracy & convergence! */
+                        if (n_rhs >= 65536 && per_lat->node_class) {
+                            const unsigned char * restrict nc = per_lat->node_class;
+#ifdef USE_OMP
+                            #pragma omp parallel for schedule(static)
+#endif
+                            for (int u = 1; u < n_rhs; u++) {
+                                if (!is_f[u] && !rail[u] &&
+                                    nc[u] == (unsigned char)PER_NODE_DC_LATENT &&
+                                    (af[u] || qs[u] < 2))
+                                {
+                                    is_f[u] = 1;
+                                }
+                            }
+                            SMPkluSubExpand1Hop(ckt->CKTmatrix, is_f, n_rhs, rail);
                         }
-                        memcpy(ckt->CKTmrVmacro, ckt->CKTrhsOld, (size_t)n_rhs * sizeof(double));
-                        ckt->CKTmrSubActive = 1;
-                        ckt->CKTmrSubBurstLen = 0;
-                        ckt->CKTmrSubNFast = nF_actual;
-                        ckt->CKTmrFastNodes = fast_rhs;
-                        ckt->CKTmrSubEpoch++;
-                        (void)same_as_prev;
-                        ckt->CKTmrSubLuValid = 0;
-                        ckt->CKTmrSubChordCount = 0;
-                        cf.stat_bursts++;
-                        cf.stat_nf_sum += (unsigned long long)nF_actual;
+                        for (int ti = 0; ti < cf.n_triples; ti++) {
+                            int p = cf.triples[ti].pos;
+                            int n = cf.triples[ti].neg;
+                            int b = cf.triples[ti].br;
+                            int any = ((p > 0 && p < n_rhs && is_f[p]) ||
+                                       (n > 0 && n < n_rhs && is_f[n]) ||
+                                       (b > 0 && b < n_rhs && is_f[b]));
+                            if (any) {
+                                if (p > 0 && p < n_rhs && !rail[p]) is_f[p] = 1;
+                                if (n > 0 && n < n_rhs && !rail[n]) is_f[n] = 1;
+                                if (b > 0 && b < n_rhs && !rail[b]) is_f[b] = 1;
+                            }
+                        }
+                        nF_per = 0;
+                        is_f[0] = 0;
+                        for (int u = 1; u < n_rhs; u++) {
+                            if (rail[u]) is_f[u] = 0;
+                            else if (is_f[u]) nF_per++;
+                        }
+                        if (nF_per > 0 && nF_per <= max_nF_per) {
+                            int nF_actual = 0;
+                            int same_as_prev = 0;
+                            const int *fast_rhs = NULL;
+                            if (SMPkluSubPreparePeriodic(ckt->CKTmatrix, is_f, per_lat->is_replayed,
+                                                         n_rhs, rail, cf.rail_node, cf.n_rails,
+                                                         max_nF_per, &nF_actual, &fast_rhs, &same_as_prev,
+                                                         &cf.stat_cache_hits, &cf.stat_cache_misses))
+                            {
+                                for (int fk = 0; fk < nF_actual; fk++) {
+                                    int fn = fast_rhs[fk];
+                                    if (fn > 0 && fn < n_rhs)
+                                        is_f[fn] = 1;
+                                }
+                                memcpy(ckt->CKTmrVmacro, ckt->CKTrhsOld, (size_t)n_rhs * sizeof(double));
+                                ckt->CKTmrSubActive = 1;
+                                ckt->CKTmrSubBurstLen = 0;
+                                ckt->CKTmrSubNFast = nF_actual;
+                                ckt->CKTmrFastNodes = fast_rhs;
+                                ckt->CKTmrSubEpoch++;
+                                (void)same_as_prev;
+                                ckt->CKTmrSubLuValid = 0;
+                                ckt->CKTmrSubChordCount = 0;
+                                ckt->CKTperLatActive = 1;
+                                ckt->CKTperReplayV = per_lat->v_replay;
+                                ckt->CKTperReplayVprev = per_lat->v_replay_prev;
+                                ckt->CKTperIsReplayed = per_lat->is_replayed;
+                                cf.stat_bursts++;
+                                cf.stat_per_bursts++;
+                                cf.stat_nf_sum += (unsigned long long)nF_actual;
+                                entered_per_burst = 1;
+                            }
+                        }
+                    } else if (per_lat->stats.verify_steps > ver_before) {
+                        skip_dc_cf_for_verify = 1;
+                    }
+                }
+#else
+                (void)max_nF_per;
+#endif
+
+                if (!entered_per_burst && !skip_dc_cf_for_verify && cf.dc_enabled &&
+                    cf.dc_thrash_cooldown == 0 &&
+                    (n_rhs < 500000 || ta_steps_since_bkpt >= 4))
+                {
+                    is_f[0] = 0;
+                    for (int u = 1; u < n_rhs; u++) {
+                        if (rail[u]) {
+                            is_f[u] = 0;
+                        } else if (af[u]) {
+                            is_f[u] = 1;
+                        } else {
+                            is_f[u] = (qs[u] < 2) ? 1 : 0;
+                        }
+                    }
+                    SMPkluSubExpand1Hop(ckt->CKTmatrix, is_f, n_rhs, rail);
+                    /* Branch closure for floating voltage sources */
+                    for (int ti = 0; ti < cf.n_triples; ti++) {
+                        int p = cf.triples[ti].pos;
+                        int n = cf.triples[ti].neg;
+                        int b = cf.triples[ti].br;
+                        int any = ((p > 0 && p < n_rhs && is_f[p]) ||
+                                   (n > 0 && n < n_rhs && is_f[n]) ||
+                                   (b > 0 && b < n_rhs && is_f[b]));
+                        if (any) {
+                            if (p > 0 && p < n_rhs && !rail[p]) is_f[p] = 1;
+                            if (n > 0 && n < n_rhs && !rail[n]) is_f[n] = 1;
+                            if (b > 0 && b < n_rhs && !rail[b]) is_f[b] = 1;
+                        }
+                    }
+                    int nF_est = 0;
+                    for (int u = 1; u < n_rhs; u++) {
+                        if (rail[u]) is_f[u] = 0;
+                        else if (is_f[u]) nF_est++;
+                    }
+                    if (nF_est > 0 && nF_est <= max_nF) {
+                        int nF_actual = 0;
+                        int same_as_prev = 0;
+                        const int *fast_rhs = NULL;
+                        if (SMPkluSubPrepare(ckt->CKTmatrix, is_f, n_rhs, rail,
+                                             cf.rail_node, cf.n_rails, max_nF,
+                                             &nF_actual, &fast_rhs, &same_as_prev,
+                                             &cf.stat_cache_hits, &cf.stat_cache_misses))
+                        {
+                            for (int fk = 0; fk < nF_actual; fk++) {
+                                int fn = fast_rhs[fk];
+                                if (fn > 0 && fn < n_rhs)
+                                    is_f[fn] = 1;
+                            }
+                            memcpy(ckt->CKTmrVmacro, ckt->CKTrhsOld, (size_t)n_rhs * sizeof(double));
+                            ckt->CKTmrSubActive = 1;
+                            ckt->CKTmrSubBurstLen = 0;
+                            ckt->CKTmrSubNFast = nF_actual;
+                            ckt->CKTmrFastNodes = fast_rhs;
+                            ckt->CKTmrSubEpoch++;
+                            (void)same_as_prev;
+                            ckt->CKTmrSubLuValid = 0;
+                            ckt->CKTmrSubChordCount = 0;
+#if NGSPICE_OPT_LATENCY_PERIODIC
+                            ckt->CKTperLatActive = 0;
+#endif
+                            cf.stat_bursts++;
+                            cf.stat_nf_sum += (unsigned long long)nF_actual;
+                        }
                     }
                 }
             }
@@ -4661,6 +5202,21 @@ resume:
         ckt->CKTtime += ckt->CKTdelta;
         ckt->CKTdeltaOld[0]=ckt->CKTdelta;
         NIcomCof(ckt);
+#if defined(KLU) && NGSPICE_OPT_GENERAL && NGSPICE_OPT_LATENCY_PERIODIC
+        if (per_lat && ckt->CKTmatrix && ckt->CKTmatrix->CKTkluMODE &&
+            per_lat->cfg.lu_phase_buckets > 0)
+        {
+            int pb = per_lat_get_phase_bucket(per_lat, ckt->CKTtime,
+                                              per_lat->cfg.lu_phase_buckets);
+            SMPkluPerLuSetBucket(ckt->CKTmatrix, pb);
+        }
+        if (per_lat && cf.enabled && ckt->CKTmrSubActive && ckt->CKTperLatActive) {
+            if (!per_lat_begin_replay_step(per_lat, ckt, ckt->CKTtime, ckt->CKTdelta)) {
+                mr_cf_exit_burst(ckt);
+                memcpy(ckt->CKTrhsOld, ckt->CKTmrVprev1, (size_t)cf.n_rhs * sizeof(double));
+            }
+        }
+#endif
 #if NGSPICE_OPT_GENERAL
         {
             int is_sub100 = (base_max_step >= 4.0e-11 && base_max_step < 1.0e-10);
@@ -4732,6 +5288,17 @@ resume:
         } else {
             ckt->CKTtaPredActive = 0;
         }
+#if NGSPICE_OPT_LATENCY_PERIODIC
+        if (per_lat && per_lat->cfg.use_predictor && per_lat->replay_ready &&
+            (ckt->CKTmode & MODEINITPRED) && !firsttime && ckt->CKTrhsOld)
+        {
+            if (per_lat_predict_step(per_lat, ckt, ckt->CKTtime,
+                                     ckt->CKTrhsOld, ckt->CKTmaxEqNum) > 0)
+            {
+                ckt->CKTtaPredActive = 1;
+            }
+        }
+#endif
 #endif
         save_mode = ckt->CKTmode;
         save_order = ckt->CKTorder;
@@ -4761,6 +5328,13 @@ resume:
 #if NGSPICE_OPT_GENERAL
         {
             int eff_tr_maxit = ckt->CKTtranMaxIter;
+#if defined(KLU)
+            /* V2 SLS fast-abort guard: never burn itl4=100 Newton iters inside a
+             * failing COMPFAST / COMPFAST-Periodic micro-step; abort at 20 iters
+             * and cleanly retry on the full circuit! */
+            if (cf.enabled && ckt->CKTmrSubActive && eff_tr_maxit > 20)
+                eff_tr_maxit = 20;
+#endif
             if (is_exp_fast && sc_max_iter > 0 && !(ckt->CKTmode & MODEUIC) &&
                 base_max_step >= 5.0e-9 && base_max_step <= 50.0e-9 &&
                 !firsttime && ckt->CKTtime > 0.0 && sc_max_iter < eff_tr_maxit)
@@ -4839,6 +5413,33 @@ resume:
                 /* Micro-step failed convergence: immediately abort burst and retry
                  * as a full-circuit macro-sync step at the SAME delta & order! */
                 if (diag_rej) { d_rej_cf_nc++; d_it_cf_nc += d_step_it; }
+#if NGSPICE_OPT_LATENCY_PERIODIC
+                if (ckt->CKTperLatActive) {
+                    /* Exponential backoff on periodic-burst Newton non-convergence
+                     * (16 -> 32 -> 64 -> 128 -> 256) and cycle-level DC-COMPFAST
+                     * fallback after 4 consecutive fb exits so periodic replay can
+                     * NEVER stall or collapse dt on 1M+ SLS! */
+                    cf.per_fb_consec++;
+                    if (per_lat)
+                        cf.per_fb_cycle = per_lat->pinfo.cycle_index;
+                    int shift = (cf.per_fb_consec > 5) ? 5 : cf.per_fb_consec;
+                    int base_cd = (cf.n_rhs >= 65536) ? 16 : 8;
+                    int exp_cd = base_cd << (shift - 1);
+                    if (exp_cd > 256) exp_cd = 256;
+                    if (exp_cd > cf.per_thrash_cooldown)
+                        cf.per_thrash_cooldown = exp_cd;
+                } else
+#endif
+                if (cf.n_rhs >= 500000) {
+                    /* Exponential backoff on DC-COMPFAST NR fallback (8 -> 16 -> 32 -> 64)
+                     * so 5T MT rounding differences can NEVER thrash fb=125! */
+                    if (cf.dc_thrash_level < 4)
+                        cf.dc_thrash_level++;
+                    int cd = 8 << (cf.dc_thrash_level - 1);
+                    if (cd > 64) cd = 64;
+                    if (cd > cf.dc_thrash_cooldown)
+                        cf.dc_thrash_cooldown = cd;
+                }
                 mr_cf_exit_burst(ckt);
                 cf.stat_fallback_exits++;
                 if (is_exp_fast || ckt->CKTreltol <= 2.0e-3)
@@ -4961,22 +5562,104 @@ resume:
 
         } else {
 #if defined(KLU) && NGSPICE_OPT_GENERAL
-            if (cf.enabled && ckt->CKTmrSubActive &&
-                SMPkluSubCheckWake(ckt->CKTmatrix, ckt->CKTrhsOld,
-                                   ckt->CKTmrVmacro, cf.v_wake))
-            {
-                /* Pre-accept boundary guard: a fast boundary node moved > v_wake.
-                 * Reject this micro-step BEFORE acceptance and re-solve the exact
-                 * same timestep on the full circuit for zero phase/propagation lag. */
-                if (diag_rej) { d_rej_cf_wake++; d_it_cf_wake += d_step_it; }
-                mr_cf_exit_burst(ckt);
-                cf.stat_wake_exits++;
-                if (is_exp_fast || ckt->CKTreltol <= 2.0e-3)
-                    cf_wake_cooldown = zr_vlsi ? 4 : 3;
-                ckt->CKTtime = ckt->CKTtime - ckt->CKTdelta;
-                ckt->CKTstat->STATrejected ++;
-                memcpy(ckt->CKTrhsOld, ckt->CKTmrVprev1, (size_t)cf.n_rhs * sizeof(double));
-                continue;
+            if (cf.enabled && ckt->CKTmrSubActive) {
+                int cf_wake_hit = 0;
+#if NGSPICE_OPT_LATENCY_PERIODIC
+                if (per_lat && ckt->CKTperLatActive) {
+                    /* First let per_lat_check_disturbance() perform the phase-tube +
+                     * analog/digital periodicity check; if clean, also guard against
+                     * severe boundary deviation (> 4*v_per_wake) via SMPkluSubCheckPeriodicWake. */
+                    int n_woken = 0;
+                    if (per_lat_check_disturbance(per_lat, ckt, ckt->CKTtime,
+                                                  ckt->CKTrhsOld, &n_woken))
+                    {
+                        cf_wake_hit = 1;
+                    } else {
+                        int wake_node = 0;
+                        double klu_per_thr = per_lat->cfg.v_per_wake * 4.0;
+                        if (klu_per_thr < 2.0e-3) klu_per_thr = 2.0e-3;
+                        if (SMPkluSubCheckPeriodicWake(ckt->CKTmatrix, ckt->CKTrhsOld,
+                                                       ckt->CKTperReplayV, ckt->CKTmrVmacro,
+                                                       ckt->CKTperIsReplayed,
+                                                       klu_per_thr, cf.v_wake,
+                                                       &wake_node))
+                        {
+                            cf_wake_hit = 1;
+                        }
+                    }
+                    if (cf_wake_hit) {
+                        cf.stat_per_wake_exits++;
+                        /* Auto-throttle periodic bursts if wake rate is high (> 35% after
+                         * 24 bursts, or > 80% step-1 wakes) so aperiodic AFC/transient
+                         * windows never accumulate timing perturbation or wasted bursts! */
+                        if ((cf.stat_per_bursts >= 24 &&
+                             cf.stat_per_wake_exits * 10 > cf.stat_per_bursts * 7 &&
+                             cf.stat_per_micro_acc < cf.stat_per_bursts * 3) ||
+                            (cf.stat_per_bursts >= 32 &&
+                             cf.stat_per_wake_exits * 5 > cf.stat_per_bursts * 4 &&
+                             cf.stat_per_micro_acc < cf.stat_per_bursts))
+                        {
+                            cf.per_thrash_cooldown = 128;
+                        }
+                    }
+                } else
+#endif
+                if (SMPkluSubCheckWake(ckt->CKTmatrix, ckt->CKTrhsOld,
+                                       ckt->CKTmrVmacro, cf.v_wake))
+                {
+                    cf_wake_hit = 1;
+                    /* SLS/VLSI DC-COMPFAST wake-thrash guard:
+                     * - On step-0 wakes (0 accepted micro-steps), back off exponentially
+                     *   (4 -> 8 -> 16 -> 32) immediately so dense POR/startup probes
+                     *   never thrash 139 step-0 wakes!
+                     * - If consecutive short wakes (<= 1 micro-step) reach 4 or wake rate
+                     *   > 75% with avg_micro < 1, escalate up to 64 full steps. */
+                    if (cf.n_rhs >= 500000 && ckt->CKTmrSubBurstLen == 0) {
+                        cf.dc_consec_short_wakes++;
+                        if (cf.dc_thrash_level < 4)
+                            cf.dc_thrash_level++;
+                        int cd = 4 << (cf.dc_thrash_level - 1);
+                        if (cd > 32) cd = 32;
+                        if (cf.dc_consec_short_wakes >= 4 ||
+                            (cf.stat_bursts >= 16 &&
+                             cf.stat_wake_exits * 4 > cf.stat_bursts * 3 &&
+                             cf.stat_micro_acc < cf.stat_bursts))
+                        {
+                            cd = 64;
+                        }
+                        if (cd > cf.dc_thrash_cooldown)
+                            cf.dc_thrash_cooldown = cd;
+                    } else if (cf.n_rhs >= 500000 && ckt->CKTmrSubBurstLen == 1) {
+                        cf.dc_consec_short_wakes++;
+                        if (cf.dc_consec_short_wakes >= 4 ||
+                            (cf.stat_bursts >= 16 &&
+                             cf.stat_wake_exits * 4 > cf.stat_bursts * 3 &&
+                             cf.stat_micro_acc < cf.stat_bursts))
+                        {
+                            if (cf.dc_thrash_level < 4)
+                                cf.dc_thrash_level++;
+                            int cd = 8 << (cf.dc_thrash_level - 1);
+                            if (cd > 64) cd = 64;
+                            if (cd > cf.dc_thrash_cooldown)
+                                cf.dc_thrash_cooldown = cd;
+                            cf.dc_consec_short_wakes = 0;
+                        }
+                    }
+                }
+                if (cf_wake_hit) {
+                    /* Pre-accept boundary guard: a fast boundary node moved > wake tol.
+                     * Reject this micro-step BEFORE acceptance and re-solve the exact
+                     * same timestep on the full circuit for zero phase/propagation lag. */
+                    if (diag_rej) { d_rej_cf_wake++; d_it_cf_wake += d_step_it; }
+                    mr_cf_exit_burst(ckt);
+                    cf.stat_wake_exits++;
+                    if (is_exp_fast || ckt->CKTreltol <= 2.0e-3)
+                        cf_wake_cooldown = zr_vlsi ? 4 : 3;
+                    ckt->CKTtime = ckt->CKTtime - ckt->CKTdelta;
+                    ckt->CKTstat->STATrejected ++;
+                    memcpy(ckt->CKTrhsOld, ckt->CKTmrVprev1, (size_t)cf.n_rhs * sizeof(double));
+                    continue;
+                }
             }
 #endif
             /* If converged:
@@ -5582,7 +6265,29 @@ resume:
 #if defined(KLU) && NGSPICE_OPT_GENERAL
                 int was_cf_sub = (cf.enabled && ckt->CKTmrSubActive);
                 if (was_cf_sub && newdelta <= 0.35 * ckt->CKTdelta) {
-                    /* Sharp local truncation cut during micro-burst: fall back to full step */
+                    /* Sharp local truncation cut during micro-burst: fall back to full step
+                     * with exponential backoff on both periodic and super-VLSI DC bursts! */
+#if NGSPICE_OPT_LATENCY_PERIODIC
+                    if (ckt->CKTperLatActive) {
+                        cf.per_fb_consec++;
+                        if (per_lat)
+                            cf.per_fb_cycle = per_lat->pinfo.cycle_index;
+                        int shift = (cf.per_fb_consec > 5) ? 5 : cf.per_fb_consec;
+                        int base_cd = (cf.n_rhs >= 65536) ? 16 : 8;
+                        int exp_cd = base_cd << (shift - 1);
+                        if (exp_cd > 256) exp_cd = 256;
+                        if (exp_cd > cf.per_thrash_cooldown)
+                            cf.per_thrash_cooldown = exp_cd;
+                    } else
+#endif
+                    if (cf.n_rhs >= 500000) {
+                        if (cf.dc_thrash_level < 4)
+                            cf.dc_thrash_level++;
+                        int cd = 8 << (cf.dc_thrash_level - 1);
+                        if (cd > 64) cd = 64;
+                        if (cd > cf.dc_thrash_cooldown)
+                            cf.dc_thrash_cooldown = cd;
+                    }
                     mr_cf_exit_burst(ckt);
                     cf.stat_fallback_exits++;
                     if (is_exp_fast || ckt->CKTreltol <= 2.0e-3)
@@ -5675,6 +6380,10 @@ resume:
 #endif
             } else {
                 UPDATE_STATS(DOING_TRAN);
+#if NGSPICE_OPT_LATENCY_PERIODIC
+                if (per_env && job->TRANplot)
+                    per_env_flush_pending_output(per_env, ckt, dctran_per_env_out_fn, job->TRANplot);
+#endif
 #if defined(KLU) && NGSPICE_OPT_GENERAL
                 mr_cf_cleanup(&cf, ckt);
 #endif
@@ -5748,6 +6457,7 @@ chkStep:
 
     }
     /* NOTREACHED */
+#undef PER_CLEANUP
 #undef LAT_CLEANUP
 #undef UIC_INIT_CLEANUP
 }

@@ -436,6 +436,12 @@ struct CKTcircuit {
     void *CKTltiStepVsrc;
     void *CKTlatEngine;         /* FastSPICE event-driven multirate latency engine (LatEngine*) */
     int CKTlatActive;           /* 1 while latency engine is stepping a macro-window */
+    void *CKTperLat;            /* Periodic-latency waveform cache engine (PerLatEngine*) */
+    void *CKTperEnv;            /* Synchronized envelope-following engine (PerEnvEngine*) */
+    int CKTperLatActive;        /* 1 while COMPFAST-Periodic replay micro-step is active */
+    const double *CKTperReplayV;     /* Live W_P(phi(t)) [0..n_rhs] for periodic-latent nodes */
+    const double *CKTperReplayVprev; /* Previous W_P(phi(t-dt)) [0..n_rhs] for boundary caps */
+    const unsigned char *CKTperIsReplayed; /* [0..n_rhs] 1 if replayed from periodic cache */
     uint64_t CKTuniqueId;
 #endif
 };

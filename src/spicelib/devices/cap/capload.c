@@ -10,9 +10,16 @@ Modified: September 2003 Paolo Nenzi
 #include "ngspice/trandefs.h"
 #include "ngspice/sperror.h"
 #include "ngspice/suffix.h"
+#if NGSPICE_OPT_LATENCY_PERIODIC
+#include "ngspice/periodic_latency.h"
+#endif
 #include <stdint.h>
 #ifdef USE_OMP
 #include <omp.h>
+#endif
+
+#if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL && defined(KLU)
+extern int SMPkluSubGetRailNodes(SMPmatrix *Matrix, int *rails_out, int max_rails);
 #endif
 
 static unsigned long long cap_global_ver = 1;
@@ -24,9 +31,255 @@ CAPbumpVersion(void)
 }
 
 #if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
+typedef struct {
+    const CAPmodel *owner;
+    int             N;
+    int             sub_steps;
+    int             rhs_partial;
+    unsigned long long last_rhs_epoch;
+    int            *last_step;
+    int            *touched_list;
+    int             n_touched;
+    uint32_t       *u_mark;
+    uint32_t        u_gen;
+    int            *u_list;
+    uint32_t       *ucap_mark;
+    uint32_t        ucap_gen;
+    int            *ucap_list;
+} CapMrSubState;
+
+static CapMrSubState s_cap_sub = {0};
+
+static void
+cap_mr_sub_free(const CAPmodel *head)
+{
+    if (head != NULL && s_cap_sub.owner != head)
+        return;
+    FREE(s_cap_sub.last_step);
+    FREE(s_cap_sub.touched_list);
+    FREE(s_cap_sub.u_mark);
+    FREE(s_cap_sub.u_list);
+    FREE(s_cap_sub.ucap_mark);
+    FREE(s_cap_sub.ucap_list);
+    memset(&s_cap_sub, 0, sizeof(s_cap_sub));
+}
+
+static void
+cap_mr_sub_reset(const CAPmodel *head)
+{
+    if (s_cap_sub.owner != head)
+        return;
+    for (int k = 0; k < s_cap_sub.n_touched; k++)
+        s_cap_sub.last_step[s_cap_sub.touched_list[k]] = 0;
+    s_cap_sub.n_touched = 0;
+    s_cap_sub.sub_steps = 0;
+    s_cap_sub.rhs_partial = 0;
+    s_cap_sub.last_rhs_epoch = 0;
+}
+
+static int
+cap_mr_sub_ensure(const CAPmodel *head, int N)
+{
+    if (N <= 1)
+        return 0;
+    if (s_cap_sub.owner == head && s_cap_sub.N == N && s_cap_sub.last_step != NULL)
+        return 1;
+    cap_mr_sub_free(NULL);
+    s_cap_sub.last_step    = TMALLOC(int, N + 1);
+    s_cap_sub.touched_list = TMALLOC(int, N + 1);
+    s_cap_sub.u_mark       = TMALLOC(uint32_t, N + 1);
+    s_cap_sub.u_list       = TMALLOC(int, N + 1);
+    s_cap_sub.ucap_mark    = TMALLOC(uint32_t, N + 1);
+    s_cap_sub.ucap_list    = TMALLOC(int, N + 1);
+    if (!s_cap_sub.last_step || !s_cap_sub.touched_list ||
+        !s_cap_sub.u_mark || !s_cap_sub.u_list ||
+        !s_cap_sub.ucap_mark || !s_cap_sub.ucap_list)
+    {
+        cap_mr_sub_free(NULL);
+        return 0;
+    }
+    memset(s_cap_sub.last_step, 0, (size_t)(N + 1) * sizeof(int));
+    memset(s_cap_sub.u_mark, 0, (size_t)(N + 1) * sizeof(uint32_t));
+    memset(s_cap_sub.ucap_mark, 0, (size_t)(N + 1) * sizeof(uint32_t));
+    s_cap_sub.owner = head;
+    s_cap_sub.N = N;
+    return 1;
+}
+
+static inline void
+cap_mr_catchup_node(CAPmodel *head, int r, int lag)
+{
+    if (lag <= 0)
+        return;
+    double *v0 = head->CAPmrVhist[0];
+    double *v1 = head->CAPmrVhist[1];
+    double *v2 = head->CAPmrVhist[2];
+    double *v3 = head->CAPmrVhist[3];
+    double *q0 = head->CAPmrQnode[0];
+    double *q1 = head->CAPmrQnode[1];
+    double *q2 = head->CAPmrQnode[2];
+    double vr = v0[r];
+    double qr = q0[r];
+    if (lag >= 3) {
+        v3[r] = vr; v2[r] = vr; v1[r] = vr;
+        q2[r] = qr; q1[r] = qr;
+    } else if (lag == 2) {
+        v3[r] = v1[r]; v2[r] = vr; v1[r] = vr;
+        q2[r] = qr;    q1[r] = qr;
+    } else {
+        v3[r] = v2[r]; v2[r] = v1[r]; v1[r] = vr;
+        q2[r] = q1[r]; q1[r] = qr;
+    }
+    head->CAPmrDvdtPrev[r] = 0.0;
+    head->CAPmrInodePrev[r] = 0.0;
+}
+
+static inline void
+cap_mr_ensure_caught_up(CAPmodel *head, int r, int target_step)
+{
+    int ls = s_cap_sub.last_step[r];
+    int lag = target_step - ls;
+    if (lag > 0)
+        cap_mr_catchup_node(head, r, lag);
+    if (ls == 0 && target_step > 0) {
+        s_cap_sub.last_step[r] = target_step;
+        s_cap_sub.touched_list[s_cap_sub.n_touched++] = r;
+    } else if (lag > 0) {
+        s_cap_sub.last_step[r] = target_step;
+    }
+}
+
+static void
+cap_mr_flush_sub_sync(CAPmodel *head)
+{
+    if (s_cap_sub.owner != head || s_cap_sub.sub_steps <= 0 || !head->CAPmrBuilt)
+        return;
+    int N = head->CAPmrN;
+    int steps = s_cap_sub.sub_steps;
+    const int * restrict lstep = s_cap_sub.last_step;
+#ifdef USE_OMP
+    if (N >= 65536 && omp_get_max_threads() > 1 && !omp_in_parallel()) {
+        int nt = omp_get_max_threads();
+        if (nt > 8) nt = 8;
+        #pragma omp parallel for schedule(static) num_threads(nt)
+        for (int i = 1; i < N; i++) {
+            int lag = steps - lstep[i];
+            if (lag > 0)
+                cap_mr_catchup_node(head, i, lag);
+        }
+    } else
+#endif
+    {
+        for (int i = 1; i < N; i++) {
+            int lag = steps - lstep[i];
+            if (lag > 0)
+                cap_mr_catchup_node(head, i, lag);
+        }
+    }
+    for (int k = 0; k < s_cap_sub.n_touched; k++)
+        s_cap_sub.last_step[s_cap_sub.touched_list[k]] = 0;
+    s_cap_sub.n_touched = 0;
+    s_cap_sub.sub_steps = 0;
+    s_cap_sub.rhs_partial = 0;
+    s_cap_sub.last_rhs_epoch = 0;
+}
+
+static int
+cap_mr_collect_sub_sets(const CAPmodel *head, const CKTcircuit *ckt,
+                        int *u_cnt_out, int *ucap_cnt_out)
+{
+    int N = head->CAPmrN;
+    if (!ckt->CKTmrSubActive || !ckt->CKTmrFastNodes || ckt->CKTmrSubNFast <= 0 || N < 2048)
+        return 0;
+    if (!cap_mr_sub_ensure(head, N))
+        return 0;
+
+    const int *osc_list = NULL;
+    int n_osc = 0;
+#if NGSPICE_OPT_LATENCY_PERIODIC
+    if (ckt->CKTperLatActive) {
+        const PerLatEngine *pl = (const PerLatEngine *)ckt->CKTperLat;
+        if (!pl)
+            return 0;
+        if (pl->per_osc_list != NULL && pl->n_per_osc_list > 0) {
+            osc_list = pl->per_osc_list;
+            n_osc = pl->n_per_osc_list;
+        } else if (pl->n_per_latent > 0) {
+            /* Oscillating periodic nodes exist without compact list: safe full fallback */
+            return 0;
+        }
+    }
+#endif
+
+    int max_sub = N >> 2; /* use O(nF + n_osc) path when active+cap-neighbors < 25% of N */
+    if (ckt->CKTmrSubNFast + n_osc >= max_sub)
+        return 0;
+
+    uint32_t ugen = ++s_cap_sub.u_gen;
+    if (ugen == 0) {
+        memset(s_cap_sub.u_mark, 0, (size_t)(N + 1) * sizeof(uint32_t));
+        ugen = ++s_cap_sub.u_gen;
+    }
+    uint32_t cgen = ++s_cap_sub.ucap_gen;
+    if (cgen == 0) {
+        memset(s_cap_sub.ucap_mark, 0, (size_t)(N + 1) * sizeof(uint32_t));
+        cgen = ++s_cap_sub.ucap_gen;
+    }
+
+    uint32_t * restrict um = s_cap_sub.u_mark;
+    int * restrict ul = s_cap_sub.u_list;
+    uint32_t * restrict cm = s_cap_sub.ucap_mark;
+    int * restrict cl = s_cap_sub.ucap_list;
+    int uc = 0, cc = 0;
+
+    const int * restrict fn = ckt->CKTmrFastNodes;
+    int nF = ckt->CKTmrSubNFast;
+    for (int i = 0; i < nF; i++) {
+        int u = fn[i];
+        if (u > 0 && u < N && um[u] != ugen) {
+            um[u] = ugen;
+            ul[uc++] = u;
+        }
+    }
+    for (int i = 0; i < n_osc; i++) {
+        int u = osc_list[i];
+        if (u > 0 && u < N && um[u] != ugen) {
+            um[u] = ugen;
+            ul[uc++] = u;
+        }
+    }
+    if (uc <= 0 || uc >= max_sub)
+        return 0;
+
+    const int * restrict cp = head->CAPmrCscCp;
+    const int * restrict ci = head->CAPmrCscCi;
+    for (int i = 0; i < uc; i++) {
+        int j = ul[i];
+        if (cm[j] != cgen) {
+            cm[j] = cgen;
+            cl[cc++] = j;
+            if (cc >= max_sub) return 0;
+        }
+        int p0 = cp[j], p1 = cp[j + 1];
+        for (int p = p0; p < p1; p++) {
+            int r = ci[p];
+            if (r > 0 && r < N && cm[r] != cgen) {
+                cm[r] = cgen;
+                cl[cc++] = r;
+                if (cc >= max_sub) return 0;
+            }
+        }
+    }
+
+    *u_cnt_out = uc;
+    *ucap_cnt_out = cc;
+    return 1;
+}
+
 static void
 cap_mr_free(CAPmodel *head)
 {
+    cap_mr_sub_free(head);
     FREE(head->CAPmrCscCp);
     FREE(head->CAPmrCscCi);
     FREE(head->CAPmrCscCx);
@@ -290,6 +543,7 @@ CAPaccept(CKTcircuit *ckt, GENmodel *inModel)
     const double * restrict v0 = ckt->CKTrhsOld;
 
     if (ckt->CKTtime == 0.0) {
+        cap_mr_sub_reset(head);
         head->CAPmrAcceptedSteps = 0;
         head->CAPmrIncrAge = 0;
         head->CAPmrStateLazy = 0;
@@ -342,11 +596,6 @@ CAPaccept(CKTcircuit *ckt, GENmodel *inModel)
 
     head->CAPmrAcceptedSteps++;
 
-    const double * restrict v1 = head->CAPmrVhist[0];
-    const double * restrict v2 = head->CAPmrVhist[1];
-    const double * restrict v3 = head->CAPmrVhist[2];
-    double * restrict dvdt_new = head->CAPmrDvdtTmp;
-    const double * restrict dvdt_old = head->CAPmrDvdtPrev;
     double ag0 = ckt->CKTag[0];
     double ag1 = ckt->CKTag[1];
     double ag2 = ckt->CKTag[2];
@@ -354,7 +603,129 @@ CAPaccept(CKTcircuit *ckt, GENmodel *inModel)
     int is_trap = (ckt->CKTintegrateMethod == TRAPEZOIDAL);
     int is_trap2_solved = (is_trap && ag1 >= 0.0);
 
+    /* O(nF + n_osc) COMPFAST / COMPFAST-Periodic micro-step fast-path:
+     * updates ONLY active + oscillating nodes and their 1-hop capacitor neighbors,
+     * eliminating ~70 MB/step of full-N DRAM traffic on 1.10M+ SLS circuits! */
+    if (ckt->CKTmrSubActive) {
+        int u_cnt = 0, ucap_cnt = 0;
+        if (cap_mr_collect_sub_sets(head, ckt, &u_cnt, &ucap_cnt)) {
+            int cur_steps = s_cap_sub.sub_steps;
+            int step_now  = cur_steps + 1;
+            const int * restrict ul = s_cap_sub.u_list;
+            const int * restrict cl = s_cap_sub.ucap_list;
+            double * restrict v1 = head->CAPmrVhist[0];
+            double * restrict v2 = head->CAPmrVhist[1];
+            double * restrict v3 = head->CAPmrVhist[2];
+            double * restrict v4 = head->CAPmrVhist[3];
+            double * restrict q0 = head->CAPmrQnode[0];
+            double * restrict q1 = head->CAPmrQnode[1];
+            double * restrict q2 = head->CAPmrQnode[2];
+            double * restrict dvdt_p = head->CAPmrDvdtPrev;
+            double * restrict in_p = head->CAPmrInodePrev;
+            const int * restrict cp = head->CAPmrCscCp;
+            const int * restrict ci = head->CAPmrCscCi;
+            const double * restrict cx = head->CAPmrCscCx;
+
+            /* 1. Catch up U_cap nodes to cur_steps and shift Qnode history in-place */
+            for (int k = 0; k < ucap_cnt; k++) {
+                int r = cl[k];
+                int ls = s_cap_sub.last_step[r];
+                int lag = cur_steps - ls;
+                if (lag > 0)
+                    cap_mr_catchup_node(head, r, lag);
+                if (ls == 0)
+                    s_cap_sub.touched_list[s_cap_sub.n_touched++] = r;
+                q2[r] = q1[r];
+                q1[r] = q0[r];
+            }
+
+            /* 2. Incremental C_mat * dv update from moving columns U */
+            for (int k = 0; k < u_cnt; k++) {
+                int j = ul[k];
+                double dv = v0[j] - v1[j];
+                if (dv == 0.0) continue;
+                int p0 = cp[j], p1 = cp[j + 1];
+                for (int p = p0; p < p1; p++)
+                    q0[ci[p]] += cx[p] * dv;
+            }
+
+            /* 3. Update DvdtPrev, InodePrev (trap), and shift Vhist[0..3] in-place for U_cap */
+            for (int k = 0; k < ucap_cnt; k++) {
+                int r = cl[k];
+                double v0r = v0[r];
+                double v1r = v1[r];
+                double v2r = v2[r];
+                double v3r = v3[r];
+                if (!is_trap) {
+                    if (ckt->CKTorder == 3)
+                        dvdt_p[r] = ag0 * v0r + ag1 * v1r + ag2 * v2r + ag3 * v3r;
+                    else if (ag2 != 0.0)
+                        dvdt_p[r] = ag0 * v0r + ag1 * v1r + ag2 * v2r;
+                    else
+                        dvdt_p[r] = ag0 * v0r + ag1 * v1r;
+                } else if (is_trap2_solved) {
+                    dvdt_p[r] = -ag1 * dvdt_p[r] + ag0 * (v0r - v1r);
+                } else {
+                    dvdt_p[r] = ag0 * v0r + ag1 * v1r;
+                }
+                if (is_trap) {
+                    if (is_trap2_solved)
+                        in_p[r] = ag0 * (q0[r] - q1[r]) - ag1 * in_p[r];
+                    else
+                        in_p[r] = ag0 * q0[r] + ag1 * q1[r];
+                }
+                v4[r] = v3r;
+                v3[r] = v2r;
+                v2[r] = v1r;
+                v1[r] = v0r;
+                s_cap_sub.last_step[r] = step_now;
+            }
+            s_cap_sub.sub_steps = step_now;
+            head->CAPmrIncrAge++;
+            return OK;
+        }
+    }
+
+    /* Full-circuit step (or burst exit): flush any deferred micro-step history first */
+    if (s_cap_sub.owner == head && s_cap_sub.sub_steps > 0)
+        cap_mr_flush_sub_sync(head);
+
+    const double * restrict v1 = head->CAPmrVhist[0];
+    const double * restrict v2 = head->CAPmrVhist[1];
+    const double * restrict v3 = head->CAPmrVhist[2];
+    double * restrict dvdt_new = head->CAPmrDvdtTmp;
+    const double * restrict dvdt_old = head->CAPmrDvdtPrev;
+
     dvdt_new[0] = 0.0;
+#ifdef USE_OMP
+    if (N >= 65536 && omp_get_max_threads() > 1 && !omp_in_parallel()) {
+        int nt = omp_get_max_threads();
+        if (nt > 8) nt = 8;
+        if (!is_trap) {
+            if (ckt->CKTorder == 3) {
+                #pragma omp parallel for schedule(static) num_threads(nt)
+                for (int i = 1; i < N; i++)
+                    dvdt_new[i] = ag0 * v0[i] + ag1 * v1[i] + ag2 * v2[i] + ag3 * v3[i];
+            } else if (ag2 != 0.0) {
+                #pragma omp parallel for schedule(static) num_threads(nt)
+                for (int i = 1; i < N; i++)
+                    dvdt_new[i] = ag0 * v0[i] + ag1 * v1[i] + ag2 * v2[i];
+            } else {
+                #pragma omp parallel for schedule(static) num_threads(nt)
+                for (int i = 1; i < N; i++)
+                    dvdt_new[i] = ag0 * v0[i] + ag1 * v1[i];
+            }
+        } else if (is_trap2_solved) {
+            #pragma omp parallel for schedule(static) num_threads(nt)
+            for (int i = 1; i < N; i++)
+                dvdt_new[i] = -ag1 * dvdt_old[i] + ag0 * (v0[i] - v1[i]);
+        } else {
+            #pragma omp parallel for schedule(static) num_threads(nt)
+            for (int i = 1; i < N; i++)
+                dvdt_new[i] = ag0 * v0[i] + ag1 * v1[i];
+        }
+    } else
+#endif
     if (!is_trap) {
         if (ckt->CKTorder == 3) {
             for (int i = 1; i < N; i++)
@@ -541,6 +912,7 @@ CAPkluPrep(GENmodel *inModel, CKTcircuit *ckt)
     CAPmodel *head = (CAPmodel *)inModel;
 #if NGSPICE_OPT_FAST_DEVICES && NGSPICE_OPT_GENERAL
     if (head->CAPjobEpoch != ckt->CKTjobEpoch) {
+        cap_mr_sub_reset(head);
         head->CAPcacheValid = 0;
         head->CAPmrHistValid = 0;
         head->CAPmrStateLazy = 0;
@@ -622,7 +994,14 @@ CAPkluPrep(GENmodel *inModel, CKTcircuit *ckt)
                     int is_trap2 = (ckt->CKTintegrateMethod == TRAPEZOIDAL && ckt->CKTorder == 2);
                     int int_mode = is_gear3 ? 3 : (is_gear2 ? 2 : (is_trap2 ? 1 : 0));
 
+                    int need_full_flush = (!ckt->CKTmrSubActive && s_cap_sub.owner == head &&
+                                           (s_cap_sub.sub_steps > 0 || s_cap_sub.rhs_partial));
+                    int need_sub_epoch = (ckt->CKTmrSubActive && s_cap_sub.owner == head &&
+                                          s_cap_sub.rhs_partial &&
+                                          s_cap_sub.last_rhs_epoch != ckt->CKTmrSubEpoch);
+
                     if (!head->CAPcacheValid || !km->KLUmatrixRhsCapValid ||
+                        need_full_flush || need_sub_epoch ||
                         head->CAPcacheTime != ckt->CKTtime ||
                         head->CAPcacheAg0 != ag0 || head->CAPcacheAg1 != ag1 ||
                         head->CAPcacheAg2 != ag2 || (is_gear3 && head->CAPcacheAg3 != ag3) ||
@@ -633,26 +1012,102 @@ CAPkluPrep(GENmodel *inModel, CKTcircuit *ckt)
                         double * restrict rhs_c = km->KLUmatrixRhsCapCache;
                         if (CAPmrDeferredEnabled() && head->CAPmrHistValid && !head->CAPmrHasIc && !ckt->CKTsenInfo) {
                             int N = head->CAPmrN;
-                            const double * restrict q1 = head->CAPmrQnode[0];
-                            const double * restrict q2 = head->CAPmrQnode[1];
-                            const double * restrict q3 = head->CAPmrQnode[2];
-                            rhs_c[0] = 0.0;
-                            if (is_gear3) {
-                                for (int i = 1; i < N; i++)
-                                    rhs_c[i] = -(ag1 * q1[i] + ag2 * q2[i] + ag3 * q3[i]);
-                            } else if (is_gear2) {
-                                for (int i = 1; i < N; i++)
-                                    rhs_c[i] = -(ag1 * q1[i] + ag2 * q2[i]);
-                            } else if (is_trap2) {
-                                const double * restrict in1 = head->CAPmrInodePrev;
-                                for (int i = 1; i < N; i++)
-                                    rhs_c[i] = ag1 * in1[i] + ag0 * q1[i];
-                            } else {
-                                for (int i = 1; i < N; i++)
-                                    rhs_c[i] = -(ag1 * q1[i]);
+                            int did_sub_rhs = 0;
+                            if (ckt->CKTmrSubActive) {
+                                int u_cnt = 0, ucap_cnt = 0;
+                                if (cap_mr_collect_sub_sets(head, ckt, &u_cnt, &ucap_cnt)) {
+                                    int cur_steps = s_cap_sub.sub_steps;
+                                    const int * restrict cl = s_cap_sub.ucap_list;
+                                    const double * restrict q1 = head->CAPmrQnode[0];
+                                    const double * restrict q2 = head->CAPmrQnode[1];
+                                    const double * restrict q3 = head->CAPmrQnode[2];
+                                    const double * restrict in1 = head->CAPmrInodePrev;
+                                    rhs_c[0] = 0.0;
+                                    for (int k = 0; k < ucap_cnt; k++) {
+                                        int r = cl[k];
+                                        if (cur_steps > 0)
+                                            cap_mr_ensure_caught_up(head, r, cur_steps);
+                                        if (is_gear3)
+                                            rhs_c[r] = -(ag1 * q1[r] + ag2 * q2[r] + ag3 * q3[r]);
+                                        else if (is_gear2)
+                                            rhs_c[r] = -(ag1 * q1[r] + ag2 * q2[r]);
+                                        else if (is_trap2)
+                                            rhs_c[r] = ag1 * in1[r] + ag0 * q1[r];
+                                        else
+                                            rhs_c[r] = -(ag1 * q1[r]);
+                                    }
+                                    /* Keep grounded DC rail capacitor RHS 100% exact for i(Vvdd) */
+                                    int rails[8];
+                                    int nr = SMPkluSubGetRailNodes(ckt->CKTmatrix, rails, 8);
+                                    for (int ri = 0; ri < nr; ri++) {
+                                        int r = rails[ri];
+                                        if (r <= 0 || r >= N) continue;
+                                        if (cur_steps > 0)
+                                            cap_mr_ensure_caught_up(head, r, cur_steps);
+                                        if (is_gear3)
+                                            rhs_c[r] = -(ag1 * q1[r] + ag2 * q2[r] + ag3 * q3[r]);
+                                        else if (is_gear2)
+                                            rhs_c[r] = -(ag1 * q1[r] + ag2 * q2[r]);
+                                        else if (is_trap2)
+                                            rhs_c[r] = ag1 * in1[r] + ag0 * q1[r];
+                                        else
+                                            rhs_c[r] = -(ag1 * q1[r]);
+                                    }
+                                    s_cap_sub.rhs_partial = 1;
+                                    s_cap_sub.last_rhs_epoch = ckt->CKTmrSubEpoch;
+                                    did_sub_rhs = 1;
+                                }
                             }
-                            if (rhs_len > N)
-                                memset(rhs_c + N, 0, (size_t)(rhs_len - N) * sizeof(double));
+                            if (!did_sub_rhs) {
+                                if (s_cap_sub.owner == head && s_cap_sub.sub_steps > 0)
+                                    cap_mr_flush_sub_sync(head);
+                                const double * restrict q1 = head->CAPmrQnode[0];
+                                const double * restrict q2 = head->CAPmrQnode[1];
+                                const double * restrict q3 = head->CAPmrQnode[2];
+                                rhs_c[0] = 0.0;
+#ifdef USE_OMP
+                                if (N >= 65536 && omp_get_max_threads() > 1 && !omp_in_parallel()) {
+                                    int nt = omp_get_max_threads();
+                                    if (nt > 8) nt = 8;
+                                    if (is_gear3) {
+                                        #pragma omp parallel for schedule(static) num_threads(nt)
+                                        for (int i = 1; i < N; i++)
+                                            rhs_c[i] = -(ag1 * q1[i] + ag2 * q2[i] + ag3 * q3[i]);
+                                    } else if (is_gear2) {
+                                        #pragma omp parallel for schedule(static) num_threads(nt)
+                                        for (int i = 1; i < N; i++)
+                                            rhs_c[i] = -(ag1 * q1[i] + ag2 * q2[i]);
+                                    } else if (is_trap2) {
+                                        const double * restrict in1 = head->CAPmrInodePrev;
+                                        #pragma omp parallel for schedule(static) num_threads(nt)
+                                        for (int i = 1; i < N; i++)
+                                            rhs_c[i] = ag1 * in1[i] + ag0 * q1[i];
+                                    } else {
+                                        #pragma omp parallel for schedule(static) num_threads(nt)
+                                        for (int i = 1; i < N; i++)
+                                            rhs_c[i] = -(ag1 * q1[i]);
+                                    }
+                                } else
+#endif
+                                if (is_gear3) {
+                                    for (int i = 1; i < N; i++)
+                                        rhs_c[i] = -(ag1 * q1[i] + ag2 * q2[i] + ag3 * q3[i]);
+                                } else if (is_gear2) {
+                                    for (int i = 1; i < N; i++)
+                                        rhs_c[i] = -(ag1 * q1[i] + ag2 * q2[i]);
+                                } else if (is_trap2) {
+                                    const double * restrict in1 = head->CAPmrInodePrev;
+                                    for (int i = 1; i < N; i++)
+                                        rhs_c[i] = ag1 * in1[i] + ag0 * q1[i];
+                                } else {
+                                    for (int i = 1; i < N; i++)
+                                        rhs_c[i] = -(ag1 * q1[i]);
+                                }
+                                if (rhs_len > N)
+                                    memset(rhs_c + N, 0, (size_t)(rhs_len - N) * sizeof(double));
+                                if (s_cap_sub.owner == head)
+                                    s_cap_sub.rhs_partial = 0;
+                            }
                             head->CAPmrStateLazy = 1;
                         } else {
                             double * restrict ceq_c = head->CAPceqCache;
