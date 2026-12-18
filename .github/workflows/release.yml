@@ -1,0 +1,449 @@
+name: Release Multi-Arch Binaries
+
+on:
+  push:
+    tags:
+      - 'ngspice-fast-*'
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional tag name label for artifacts (e.g. ngspice-fast-1)'
+        required: false
+        default: 'dev'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  COMMON_CONFIGURE_FLAGS: >-
+    --disable-dependency-tracking
+    --without-x
+    --with-readline=no
+    --disable-debug
+    --enable-xspice
+    --enable-cider
+    --enable-openmp
+    --enable-klu
+    --enable-osdi
+  BASE_FP_FLAGS: '-fno-math-errno -fno-trapping-math -ffp-contract=off'
+
+jobs:
+  build-linux:
+    name: Linux (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64-avx2
+            runner: ubuntu-24.04
+            platform: generic
+            arch: x86-avx2
+            march: -march=x86-64-v3
+            cpu_req: avx2
+          - target: linux-x86_64-avx512
+            runner: ubuntu-24.04
+            platform: generic
+            arch: x86-avx512
+            march: -march=x86-64-v4
+            cpu_req: avx512f
+          - target: linux-arm64-neon
+            runner: ubuntu-24.04-arm
+            platform: generic
+            arch: arm64-neon
+            march: -march=armv8-a
+            cpu_req: asimd
+          - target: linux-arm64-sve2
+            runner: ubuntu-24.04-arm
+            platform: generic
+            arch: arm64-sve2
+            march: -march=armv9-a+sve2
+            cpu_req: sve2
+          - target: linux-arm64-n1x
+            runner: ubuntu-24.04-arm
+            platform: n1x
+            arch: cortex-x925,cortex-a725
+            march: -march=armv9-a+sve2
+            cpu_req: sve2
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake libtool make pkg-config \
+            bison flex gawk libfftw3-dev libhwloc-dev
+
+      - name: Autogen & Configure
+        run: |
+          ./autogen.sh
+          mkdir -p build
+          cd build
+          ../configure \
+            ${COMMON_CONFIGURE_FLAGS} \
+            --prefix=/usr/local \
+            --with-platform="${{ matrix.platform }}" \
+            --with-arch="${{ matrix.arch }}" \
+            CFLAGS="-O3 ${{ matrix.march }} -flto=auto ${BASE_FP_FLAGS}" \
+            LDFLAGS="-O3 ${{ matrix.march }} -flto=auto"
+
+      - name: Build & Stage
+        run: |
+          cd build
+          make -j"$(nproc)"
+          mkdir -p "$PWD/stage"
+          make install DESTDIR="$PWD/stage"
+
+      - name: Smoke Test (when runner CPU supports target ISA)
+        run: |
+          BIN="$PWD/build/stage/usr/local/bin/ngspice"
+          file "$BIN"
+          ldd "$BIN"
+          if grep -qiw "${{ matrix.cpu_req }}" /proc/cpuinfo; then
+            "$BIN" -v
+            cat > /tmp/smoke.cir << 'EOF'
+          * RC transient smoke test
+          V1 in 0 PULSE(0 1.8 1n 0.1n 0.1n 5n 10n)
+          R1 in out 1k
+          C1 out 0 1p
+          .option klu
+          .tran 0.1n 20n
+          .end
+          EOF
+            SPICE_SCRIPTS="$PWD/build/stage/usr/local/share/ngspice/scripts" \
+              "$BIN" -b /tmp/smoke.cir
+          else
+            echo "Skipping runtime exec: runner CPU lacks '${{ matrix.cpu_req }}' (cross-ISA target verified at compile/link time)."
+          fi
+
+      - name: Package Tarball
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.release_tag }}"
+          fi
+          PKG="ngspice-fast-${TAG}-${{ matrix.target }}"
+          mkdir -p "dist/${PKG}"
+          cp -a build/stage/usr/local/bin "dist/${PKG}/"
+          cp -a build/stage/usr/local/lib "dist/${PKG}/"
+          cp -a build/stage/usr/local/share "dist/${PKG}/"
+          cp -a README OPTIMIZATION_GUIDE.md COPYING "dist/${PKG}/" 2>/dev/null || true
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          ls -lh "dist/${PKG}.tar.gz"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  build-macos:
+    name: macOS (macos-arm64)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Homebrew dependencies
+        run: |
+          brew install autoconf automake libtool bison flex pkg-config libomp hwloc fftw
+
+      - name: Autogen & Configure
+        run: |
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          LIBOMP_PREFIX="$(brew --prefix libomp)"
+          HWLOC_PREFIX="$(brew --prefix hwloc)"
+          FFTW_PREFIX="$(brew --prefix fftw)"
+          ./autogen.sh
+          mkdir -p build
+          cd build
+          ../configure \
+            ${COMMON_CONFIGURE_FLAGS} \
+            --prefix=/usr/local \
+            --with-platform=apple-m1 \
+            --with-arch=apple-firestorm,apple-icestorm \
+            --disable-accel-sme2 \
+            --disable-accel-metal4 \
+            CPPFLAGS="-I${LIBOMP_PREFIX}/include -I${HWLOC_PREFIX}/include -I${FFTW_PREFIX}/include" \
+            CFLAGS="-O3 -mcpu=apple-m1 ${BASE_FP_FLAGS} -Xpreprocessor -fopenmp" \
+            LDFLAGS="-O3 -L${LIBOMP_PREFIX}/lib -L${HWLOC_PREFIX}/lib -L${FFTW_PREFIX}/lib -lomp"
+
+      - name: Build & Stage
+        run: |
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          cd build
+          make -j"$(sysctl -n hw.ncpu)"
+          mkdir -p "$PWD/stage"
+          make install DESTDIR="$PWD/stage"
+
+      - name: Bundle Homebrew dylibs & Smoke Test
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.release_tag }}"
+          fi
+          PKG="ngspice-fast-${TAG}-macos-arm64"
+          mkdir -p "dist/${PKG}"
+          cp -a build/stage/usr/local/bin "dist/${PKG}/"
+          cp -a build/stage/usr/local/lib "dist/${PKG}/"
+          cp -a build/stage/usr/local/share "dist/${PKG}/"
+          cp -a README OPTIMIZATION_GUIDE.md COPYING "dist/${PKG}/" 2>/dev/null || true
+
+          BIN="dist/${PKG}/bin/ngspice"
+          LIBDIR="dist/${PKG}/lib"
+          mkdir -p "${LIBDIR}"
+          bundle_macho() {
+            local target="$1"
+            local rel_prefix="$2"
+            for dep in $(otool -L "${target}" | tail -n +2 | awk '/\/opt\/homebrew\// {print $1}'); do
+              local base="$(basename "${dep}")"
+              if [[ ! -f "${LIBDIR}/${base}" ]]; then
+                cp -L "${dep}" "${LIBDIR}/${base}"
+                chmod u+w "${LIBDIR}/${base}"
+                install_name_tool -id "@loader_path/${base}" "${LIBDIR}/${base}"
+                bundle_macho "${LIBDIR}/${base}" "@loader_path"
+                codesign --force --sign - "${LIBDIR}/${base}"
+              fi
+              install_name_tool -change "${dep}" "${rel_prefix}/${base}" "${target}"
+            done
+          }
+          bundle_macho "${BIN}" "@executable_path/../lib"
+          codesign --force --sign - "${BIN}"
+          for cm in "dist/${PKG}/lib/ngspice/"*.cm; do
+            bundle_macho "${cm}" "@loader_path/.."
+            codesign --force --sign - "${cm}"
+          done
+
+          otool -L "${BIN}"
+          "${BIN}" -v
+          cat > /tmp/smoke.cir << 'EOF'
+          * RC transient smoke test
+          V1 in 0 PULSE(0 1.8 1n 0.1n 0.1n 5n 10n)
+          R1 in out 1k
+          C1 out 0 1p
+          .option klu
+          .tran 0.1n 20n
+          .end
+          EOF
+          SPICE_SCRIPTS="dist/${PKG}/share/ngspice/scripts" "${BIN}" -b /tmp/smoke.cir
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          ls -lh "dist/${PKG}.tar.gz"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/*.tar.gz
+
+  build-windows:
+    name: Windows (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x86_64-avx2
+            runner: windows-2025
+            msystem: CLANG64
+            pkg_prefix: mingw-w64-clang-x86_64
+            platform: generic
+            arch: x86-avx2
+            march: -march=x86-64-v3
+            can_exec: 'true'
+          - target: windows-x86_64-avx512
+            runner: windows-2025
+            msystem: CLANG64
+            pkg_prefix: mingw-w64-clang-x86_64
+            platform: generic
+            arch: x86-avx512
+            march: -march=x86-64-v4
+            can_exec: 'false'
+          - target: windows-arm64-neon
+            runner: windows-11-arm
+            msystem: CLANGARM64
+            pkg_prefix: mingw-w64-clang-aarch64
+            platform: generic
+            arch: arm64-neon
+            march: -march=armv8-a
+            can_exec: 'true'
+          - target: windows-arm64-n1x
+            runner: windows-11-arm
+            msystem: CLANGARM64
+            pkg_prefix: mingw-w64-clang-aarch64
+            platform: n1x
+            arch: cortex-x925,cortex-a725
+            march: -march=armv9-a+sve2
+            can_exec: 'false'
+
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Configure Git LF line endings
+        shell: pwsh
+        run: git config --global core.autocrlf input
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 (${{ matrix.msystem }})
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: >-
+            autoconf
+            automake
+            libtool
+            make
+            pkgconf
+            bison
+            flex
+            diffutils
+            gawk
+            ${{ matrix.pkg_prefix }}-clang
+            ${{ matrix.pkg_prefix }}-lld
+            ${{ matrix.pkg_prefix }}-llvm-openmp
+            ${{ matrix.pkg_prefix }}-winpthreads
+            ${{ matrix.pkg_prefix }}-fftw
+            ${{ matrix.pkg_prefix }}-hwloc
+
+      - name: Autogen & Configure
+        run: |
+          ./autogen.sh
+          mkdir -p build
+          cd build
+          ../configure \
+            ${COMMON_CONFIGURE_FLAGS} \
+            --with-platform="${{ matrix.platform }}" \
+            --with-arch="${{ matrix.arch }}" \
+            CC=clang \
+            CXX=clang++ \
+            CFLAGS="-O3 ${{ matrix.march }} ${BASE_FP_FLAGS}" \
+            LDFLAGS="-O3 ${{ matrix.march }}"
+
+      - name: Build & Stage
+        run: |
+          cd build
+          make -j"$(nproc)"
+          mkdir -p "$PWD/stage"
+          make install DESTDIR="$PWD/stage"
+
+      - name: Package Relocatable Zip & Smoke Test
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.release_tag }}"
+          fi
+          PKG="ngspice-fast-${TAG}-${{ matrix.target }}"
+          STAGE_PREFIX="build/stage${MINGW_PREFIX}"
+          mkdir -p "dist/${PKG}/bin" "dist/${PKG}/lib/ngspice" "dist/${PKG}/share/ngspice/scripts"
+
+          cp -a "${STAGE_PREFIX}/bin/ngspice.exe" "dist/${PKG}/bin/"
+          cp -a "${STAGE_PREFIX}/lib/ngspice/"*.cm "dist/${PKG}/lib/ngspice/"
+          cp -a "${STAGE_PREFIX}/share/ngspice/scripts/"* "dist/${PKG}/share/ngspice/scripts/" 2>/dev/null || true
+          cp -a README OPTIMIZATION_GUIDE.md COPYING "dist/${PKG}/" 2>/dev/null || true
+
+          # Rewrite spinit codemodel paths to relative ../lib/ngspice/*.cm so the zip is portable
+          SPINIT="dist/${PKG}/share/ngspice/scripts/spinit"
+          if [[ -f "${SPINIT}" ]]; then
+            sed -i -E "s|codemodel .*/([^/]+\.cm)|codemodel ../lib/ngspice/\1|g" "${SPINIT}"
+          fi
+
+          # Bundle required MSYS2/Clang runtime DLLs next to ngspice.exe (static PE import walk)
+          copy_deps() {
+            local target="$1"
+            for dll in $(llvm-objdump -p "${target}" 2>/dev/null | awk '/DLL Name:/ {print $3}'); do
+              if [[ -f "${MINGW_PREFIX}/bin/${dll}" && ! -f "dist/${PKG}/bin/${dll}" ]]; then
+                cp -L "${MINGW_PREFIX}/bin/${dll}" "dist/${PKG}/bin/${dll}"
+                copy_deps "dist/${PKG}/bin/${dll}"
+              fi
+            done
+          }
+          copy_deps "dist/${PKG}/bin/ngspice.exe"
+          for cm in "dist/${PKG}/lib/ngspice/"*.cm; do
+            copy_deps "${cm}"
+          done
+
+          ls -lh "dist/${PKG}/bin/"
+          if [[ "${{ matrix.can_exec }}" == "true" ]]; then
+            # Run with isolated PATH to verify zero missing MSYS2 DLLs
+            PATH="$PWD/dist/${PKG}/bin:/c/Windows/System32:/c/Windows" \
+              "dist/${PKG}/bin/ngspice.exe" -v
+            cat > smoke.cir << 'EOF'
+          * RC transient smoke test
+          V1 in 0 PULSE(0 1.8 1n 0.1n 0.1n 5n 10n)
+          R1 in out 1k
+          C1 out 0 1p
+          .option klu
+          .tran 0.1n 20n
+          .end
+          EOF
+            PATH="$PWD/dist/${PKG}/bin:/c/Windows/System32:/c/Windows" \
+              "dist/${PKG}/bin/ngspice.exe" -b smoke.cir
+            rm -f smoke.cir
+          else
+            echo "Skipping runtime exec on cross-ISA target (${{ matrix.target }}); binary and DLLs verified."
+          fi
+
+          powershell.exe -NoProfile -Command "Compress-Archive -Path 'dist/${PKG}' -DestinationPath 'dist/${PKG}.zip' -Force"
+          ls -lh "dist/${PKG}.zip"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.zip
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## Prebuilt Multi-Architecture Binaries (`opt/universal`)
+
+            | Platform | Archive | Target ISA / Notes |
+            |---|---|---|
+            | Linux x86-64 (portable) | `*-linux-x86_64-avx2.tar.gz` | AVX2 / FMA3 (`x86-64-v3`) |
+            | Linux x86-64 (AVX-512) | `*-linux-x86_64-avx512.tar.gz` | AVX-512 (`x86-64-v4`: Zen 4/5, Skylake-X+) |
+            | Linux ARM64 (portable) | `*-linux-arm64-neon.tar.gz` | ARMv8-A NEON (Neoverse N1/N2/V1, Ampere, RPi) |
+            | Linux ARM64 (SVE2) | `*-linux-arm64-sve2.tar.gz` | ARMv9-A + SVE2 (Grace / Neoverse V2+) |
+            | Linux ARM64 (NVIDIA N1X) | `*-linux-arm64-n1x.tar.gz` | Cortex-X925/A725 6x128-bit + SVE FEXPA |
+            | macOS ARM64 | `*-macos-arm64.tar.gz` | Apple Silicon (M1–M4+, bundled `libomp`/`hwloc`/`fftw`) |
+            | Windows x86-64 (portable) | `*-windows-x86_64-avx2.zip` | AVX2 / FMA3 (`x86-64-v3`), self-contained DLLs |
+            | Windows x86-64 (AVX-512) | `*-windows-x86_64-avx512.zip` | AVX-512 (`x86-64-v4`), self-contained DLLs |
+            | Windows ARM64 (portable) | `*-windows-arm64-neon.zip` | ARMv8-A NEON (Snapdragon X / Win11 ARM64), self-contained DLLs |
+            | Windows ARM64 (NVIDIA N1X) | `*-windows-arm64-n1x.zip` | Cortex-X925/A725 6x128-bit + SVE FEXPA + native ARM64 KLU JIT |
+
+            Verify downloads with `sha256sum -c SHA256SUMS.txt`.
+          files: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt
