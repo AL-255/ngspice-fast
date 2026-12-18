@@ -570,10 +570,10 @@ CAPkluPrep(GENmodel *inModel, CKTcircuit *ckt)
             if (!km->KLUmatrixCapUnitValid || km->KLUmatrixCapVersion != head->CAPfastVer ||
                 !km->KLUmatrixAxCapUnit)
             {
-                free(km->KLUmatrixAxCapUnit);
+                ng_aligned_free(km->KLUmatrixAxCapUnit);
                 km->KLUmatrixAxCapUnit = NULL;
-                if (posix_memalign((void **)&km->KLUmatrixAxCapUnit, 128,
-                                   ((size_t)nz + 1) * sizeof(double)) == 0)
+                if (ng_posix_memalign((void **)&km->KLUmatrixAxCapUnit, 128,
+                                      ((size_t)nz + 1) * sizeof(double)) == 0)
                 {
                     double * restrict cu = km->KLUmatrixAxCapUnit;
                     memset(cu, 0, ((size_t)nz + 1) * sizeof(double));
@@ -598,13 +598,13 @@ CAPkluPrep(GENmodel *inModel, CKTcircuit *ckt)
                 if (rhs_len < ckt->CKTmaxEqNum + 1)
                     rhs_len = ckt->CKTmaxEqNum + 1;
                 if (km->KLUmatrixRhsCapLen < rhs_len || !km->KLUmatrixRhsCapCache) {
-                    free(km->KLUmatrixRhsCapCache);
+                    ng_aligned_free(km->KLUmatrixRhsCapCache);
                     km->KLUmatrixRhsCapCache = NULL;
                     km->KLUmatrixRhsCapLen = 0;
                     km->KLUmatrixRhsCapValid = 0;
                     head->CAPcacheValid = 0;
-                    if (posix_memalign((void **)&km->KLUmatrixRhsCapCache, 128,
-                                       (size_t)rhs_len * sizeof(double)) == 0)
+                    if (ng_posix_memalign((void **)&km->KLUmatrixRhsCapCache, 128,
+                                          (size_t)rhs_len * sizeof(double)) == 0)
                     {
                         km->KLUmatrixRhsCapLen = rhs_len;
                     }

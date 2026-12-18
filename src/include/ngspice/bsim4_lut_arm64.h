@@ -84,10 +84,10 @@ b4a_lut_free(void *p)
     BSIM4Arm64LutSet *lut = (BSIM4Arm64LutSet *)p;
     if (!lut) return;
     free(lut->scratch_raw);
-    free(lut->protoPPs);
-    free(lut->protoJcts);
+    ng_aligned_free(lut->protoPPs);
+    ng_aligned_free(lut->protoJcts);
     free(lut->built2d);
-    free(lut->pool2d);
+    ng_aligned_free(lut->pool2d);
     free(lut);
 }
 
@@ -252,9 +252,9 @@ b4a_lut_create(
 
     size_t pp_bytes  = (size_t)nGeoms * sizeof(BSIM4ApplePParam);
     size_t jct_bytes = (size_t)nGeoms * sizeof(BSIM4AppleJct);
-    if (posix_memalign((void **)&lut->protoPPs, 128, pp_bytes) != 0)
+    if (ng_posix_memalign((void **)&lut->protoPPs, 128, pp_bytes) != 0)
         lut->protoPPs = NULL;
-    if (posix_memalign((void **)&lut->protoJcts, 64, jct_bytes) != 0)
+    if (ng_posix_memalign((void **)&lut->protoJcts, 64, jct_bytes) != 0)
         lut->protoJcts = NULL;
     lut->built2d = (uint8_t *)calloc((size_t)nGeoms, sizeof(uint8_t));
 
@@ -478,7 +478,7 @@ b4a_lut_build_geom2d(BSIM4Arm64LutSet *lut, int gid, double cur_gmin)
         }
         if (!pool) {
             size_t bytes = (size_t)lut->nGeoms * lut->geom_stride * sizeof(double);
-            if (posix_memalign((void **)&pool, 64, bytes) == 0)
+            if (ng_posix_memalign((void **)&pool, 64, bytes) == 0)
                 __atomic_store_n(&lut->pool2d, pool, __ATOMIC_RELEASE);
             else
                 return;
@@ -531,7 +531,7 @@ b4a_lut_prepare_all_geoms2d(BSIM4Arm64LutSet *lut, double cur_gmin)
             double *pool = __atomic_load_n(&lut->pool2d, __ATOMIC_ACQUIRE);
             if (!pool) {
                 size_t bytes = (size_t)lut->nGeoms * lut->geom_stride * sizeof(double);
-                if (posix_memalign((void **)&pool, 64, bytes) == 0)
+                if (ng_posix_memalign((void **)&pool, 64, bytes) == 0)
                     __atomic_store_n(&lut->pool2d, pool, __ATOMIC_RELEASE);
             }
             if (pool) {
@@ -575,7 +575,7 @@ b4a_lut_prepare_all_geoms2d(BSIM4Arm64LutSet *lut, double cur_gmin)
     }
     if (!pool) {
         size_t bytes = (size_t)lut->nGeoms * lut->geom_stride * sizeof(double);
-        if (posix_memalign((void **)&pool, 64, bytes) != 0)
+        if (ng_posix_memalign((void **)&pool, 64, bytes) != 0)
             return;
         __atomic_store_n(&lut->pool2d, pool, __ATOMIC_RELEASE);
     }

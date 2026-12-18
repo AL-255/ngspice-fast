@@ -20,7 +20,7 @@
 #ifndef _KLU_JIT_ARM64_EMIT_H
 #define _KLU_JIT_ARM64_EMIT_H
 
-#if defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__))
+#if defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__) || defined(_WIN32))
 
 /* Logical GP aliases matching x86-64 Tier-A caller code */
 #define GP_RDI 0   /* x0: arg0 (lu_val) */

@@ -36,19 +36,24 @@ fi
 ./autogen.sh
 if [ $? -ne 0 ]; then  echo "./autogen.sh failed"; exit 1 ; fi
 
+NG_ARCH_FLAG="-m64"
+case "$(${CC:-gcc} -dumpmachine 2>/dev/null)" in
+   aarch64*|arm64*) NG_ARCH_FLAG="" ;;
+esac
+
 echo
 if test "$1" = "d"; then
    cd debug-sh
    if [ $? -ne 0 ]; then  echo "cd debug-sh failed"; exit 1 ; fi
   echo "configuring for 64 bit debug"
   echo
-  ../configure --with-ngshared --enable-cider --enable-relpath prefix="C:/Spice64d" CFLAGS="-m64 -g -O0 -Wall" LDFLAGS="-m64"
+  ../configure --with-ngshared --enable-cider --enable-relpath prefix="C:/Spice64d" CFLAGS="$NG_ARCH_FLAG -g -O0 -Wall" LDFLAGS="$NG_ARCH_FLAG"
 else
    cd release-sh
    if [ $? -ne 0 ]; then  echo "cd release-sh failed"; exit 1 ; fi
   echo "configuring for 64 bit release"
   echo
-  ../configure --with-ngshared --enable-cider --enable-relpath --disable-debug prefix="C:/Spice64" CFLAGS="-m64 -O2" LDFLAGS="-m64 -s"
+  ../configure --with-ngshared --enable-cider --enable-relpath --disable-debug prefix="C:/Spice64" CFLAGS="$NG_ARCH_FLAG -O2" LDFLAGS="$NG_ARCH_FLAG -s"
 fi
 if [ $? -ne 0 ]; then  echo "../configure failed"; exit 1 ; fi
 

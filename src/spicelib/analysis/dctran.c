@@ -28,10 +28,14 @@ Modified: 2023 XSPICE breakpoint fix for shared ngspice by Vyacheslav Shevchuk
 #include <stdint.h>
 #include <time.h>
 #include <errno.h>
-#if !defined(_MSC_VER)
+#if !defined(_WIN32)
 #include <unistd.h>
 #include <sys/stat.h>
+#else
+#include <direct.h>
+#include <process.h>
 #endif
+#include "ngspice/opt_omp.h"
 #include "ngspice/devdefs.h"
 #include "vsrc/vsrcdefs.h"
 #include "isrc/isrcdefs.h"
@@ -1987,12 +1991,7 @@ static double g_tran_proc_t0 = 0.0;
 static double
 ta_mono_sec(void)
 {
-#ifdef CLOCK_MONOTONIC
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
-        return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-#endif
-    return SPfrontEnd->IFseconds();
+    return ngspice_mono_now_sec();
 }
 
 #if defined(__GNUC__)
@@ -2000,11 +1999,7 @@ __attribute__((constructor))
 static void
 ta_init_proc_t0(void)
 {
-#ifdef CLOCK_MONOTONIC
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
-        g_tran_proc_t0 = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-#endif
+    g_tran_proc_t0 = ngspice_mono_now_sec();
 }
 #endif
 
@@ -2096,7 +2091,6 @@ typedef struct {
 static void
 ckpt_mkdirs_for_file(const char *filepath)
 {
-#if !defined(_MSC_VER)
     if (!filepath || !*filepath)
         return;
     size_t len = strlen(filepath);
@@ -2105,16 +2099,22 @@ ckpt_mkdirs_for_file(const char *filepath)
         return;
     memcpy(buf, filepath, len + 1);
     for (char *p = buf + 1; *p; p++) {
-        if (*p == '/') {
+        if (*p == '/'
+#ifdef _WIN32
+            || *p == '\\'
+#endif
+        ) {
+            char saved = *p;
             *p = '\0';
+#ifdef _WIN32
+            (void)_mkdir(buf);
+#else
             (void)mkdir(buf, 0755);
-            *p = '/';
+#endif
+            *p = saved;
         }
     }
     FREE(buf);
-#else
-    NG_IGNORE(filepath);
-#endif
 }
 
 static int
@@ -2172,10 +2172,10 @@ tran_ckpt_save(CKTcircuit *ckt, const char *out_path, int rot_ord,
     char *tmp_path = TMALLOC(char, plen + 64);
     if (!tmp_path)
         return E_NOMEM;
-#if !defined(_MSC_VER)
-    snprintf(tmp_path, plen + 64, "%s.tmp.%d", out_path, (int)getpid());
+#if defined(_WIN32)
+    snprintf(tmp_path, plen + 64, "%s.tmp.%d", out_path, (int)_getpid());
 #else
-    snprintf(tmp_path, plen + 64, "%s.tmp", out_path);
+    snprintf(tmp_path, plen + 64, "%s.tmp.%d", out_path, (int)getpid());
 #endif
 
     FILE *fp = fopen(tmp_path, "wb");
@@ -2377,6 +2377,9 @@ tran_ckpt_save(CKTcircuit *ckt, const char *out_path, int rot_ord,
         FREE(tmp_path);
         return E_PARMVAL;
     }
+#ifdef _WIN32
+    (void)remove(out_path);
+#endif
     if (rename(tmp_path, out_path) != 0) {
         fprintf(stderr, "Error: [TRAN_CKPT] rename '%s' -> '%s' failed: %s\n",
                 tmp_path, out_path, strerror(errno));

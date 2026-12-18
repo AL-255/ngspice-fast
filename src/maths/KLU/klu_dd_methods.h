@@ -712,7 +712,7 @@ dd_ras_free(KLUDDRasContext *rc)
             if (s->Num) klu_free_numeric(&s->Num, &s->common);
             if (s->Sym) klu_free_symbolic(&s->Sym, &s->common);
             free(s->ext_nodes); free(s->own_loc); free(s->own_orig);
-            free(s->Ap); free(s->Ai); free(s->Ax); free(s->map_A); free(s->r_loc);
+            free(s->Ap); free(s->Ai); ng_aligned_free(s->Ax); free(s->map_A); ng_aligned_free(s->r_loc);
         }
         free(rc->subs);
     }
@@ -720,8 +720,8 @@ dd_ras_free(KLUDDRasContext *rc)
     if (rc->c_Sym) klu_free_symbolic(&rc->c_Sym, &rc->c_common);
     free(rc->Arp); free(rc->Acj); free(rc->map_Acsr);
     free(rc->coarse_id); free(rc->A0_Ap); free(rc->A0_Ai); free(rc->A0_Ax);
-    free(rc->map_A0_src); free(rc->c_rhs);
-    free(rc->gm_V); free(rc->gm_w); free(rc->gm_x); free(rc->gm_tmp); free(rc->gm_r1);
+    free(rc->map_A0_src); ng_aligned_free(rc->c_rhs);
+    ng_aligned_free(rc->gm_V); ng_aligned_free(rc->gm_w); ng_aligned_free(rc->gm_x); ng_aligned_free(rc->gm_tmp); ng_aligned_free(rc->gm_r1);
     free(rc);
 }
 

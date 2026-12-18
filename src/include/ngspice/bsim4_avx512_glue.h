@@ -389,9 +389,9 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
     }
     if (B4P(AvxF32ReadyBlocks) == head->B4P(AvxBlocks))
         B4P(AvxF32ReadyBlocks) = NULL;
-    free(head->B4P(AvxBlocks));
+    ng_aligned_free(head->B4P(AvxBlocks));
     head->B4P(AvxBlocks) = NULL;
-    free(head->B4P(AvxDyn));
+    ng_aligned_free(head->B4P(AvxDyn));
     head->B4P(AvxDyn) = NULL;
     B4P(freeAvxLatent)(head->B4P(AvxLatent));
     head->B4P(AvxLatent) = NULL;
@@ -733,10 +733,10 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
         size_t inst_bytes = (nBlocks > 4) ? ((size_t)nBlocks * 8u * sizeof(BSIM4Avx512Inst)) : 0u;
         size_t hf_bytes = want_f32 ? ((size_t)nBlocks * sizeof(BSIM4Avx512BlockHalfF32)) : 0u;
         size_t f32_inst_bytes = (want_f32 && nBlocks > 4) ? ((size_t)nBlocks * 8u * sizeof(BSIM4Avx512InstF32)) : 0u;
-        if (posix_memalign((void **)&blocks, 64, blk_bytes + inst_bytes + hf_bytes + f32_inst_bytes) != 0)
+        if (ng_posix_memalign((void **)&blocks, 64, blk_bytes + inst_bytes + hf_bytes + f32_inst_bytes) != 0)
             blocks = NULL;
-        if (blocks && posix_memalign((void **)&dyn, 64, (size_t)nBlocks * sizeof(BSIM4Avx512Dyn)) != 0) {
-            free(blocks);
+        if (blocks && ng_posix_memalign((void **)&dyn, 64, (size_t)nBlocks * sizeof(BSIM4Avx512Dyn)) != 0) {
+            ng_aligned_free(blocks);
             blocks = NULL;
             dyn = NULL;
         }
@@ -1423,7 +1423,7 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
     if (NGSPICE_OPT_BSIM4_LUT && !b4_env_lut_disabled() && B4_CKT_EXP_FAST(ckt) && nDigGeoms > 0 && nBlocks > 0 && lut_vdd >= 1.2) {
         BSIM4AvxLutSet *lut = (BSIM4AvxLutSet *)calloc(1, sizeof(BSIM4AvxLutSet));
         BSIM4Avx512Block *pblks = NULL;
-        if (lut && posix_memalign((void **)&pblks, 64, (size_t)nDigGeoms * sizeof(BSIM4Avx512Block)) == 0) {
+        if (lut && ng_posix_memalign((void **)&pblks, 64, (size_t)nDigGeoms * sizeof(BSIM4Avx512Block)) == 0) {
             memset(pblks, 0, (size_t)nDigGeoms * sizeof(BSIM4Avx512Block));
             b4_lut_init_grid(lut, lut_vdd, 0);
             lut->nGeoms     = nDigGeoms;
@@ -2181,7 +2181,7 @@ B4P(ensureDirectStamp)(B4P(model) *head, CKTcircuit *ckt, int nz, int rhs_len)
 
     free(t->ax_slot); free(t->rhs_slot);
     free(t->rail_ax_off); free(t->rail_rhs_node);
-    free(t->rail_ax_tls); free(t->rail_rhs_tls);
+    ng_aligned_free(t->rail_ax_tls); ng_aligned_free(t->rail_rhs_tls);
     memset(t, 0, sizeof(*t));
 
     uint16_t *ax_deg  = (uint16_t *)calloc((size_t)(nz + 1), sizeof(uint16_t));
@@ -2257,11 +2257,11 @@ B4P(ensureDirectStamp)(B4P(model) *head, CKTcircuit *ckt, int nz, int rhs_len)
 
     double *rail_ax_tls = NULL, *rail_rhs_tls = NULL;
     int ok_alloc = (rail_ax_off && rail_rhs_node &&
-                    posix_memalign((void **)&rail_ax_tls, 64, (size_t)max_t * ax_stride * sizeof(double)) == 0 &&
-                    posix_memalign((void **)&rail_rhs_tls, 64, (size_t)max_t * rhs_stride * sizeof(double)) == 0);
+                    ng_posix_memalign((void **)&rail_ax_tls, 64, (size_t)max_t * ax_stride * sizeof(double)) == 0 &&
+                    ng_posix_memalign((void **)&rail_rhs_tls, 64, (size_t)max_t * rhs_stride * sizeof(double)) == 0);
     if (!ok_alloc) {
         free(ax_deg); free(rhs_deg); free(ax_slot); free(rhs_slot);
-        free(rail_ax_off); free(rail_rhs_node); free(rail_ax_tls); free(rail_rhs_tls);
+        free(rail_ax_off); free(rail_rhs_node); ng_aligned_free(rail_ax_tls); ng_aligned_free(rail_rhs_tls);
         return;
     }
 
@@ -3787,25 +3787,25 @@ B4P(ensureLatentBuffers)(KLUmatrix *km, int rhs_len)
 {
     int nz = (int)km->KLUmatrixNZ;
     if (!km->KLUmatrixAxLatentDC) {
-        if (posix_memalign((void **)&km->KLUmatrixAxLatentDC, 128, ((size_t)nz + 1) * sizeof(double)) != 0)
+        if (ng_posix_memalign((void **)&km->KLUmatrixAxLatentDC, 128, ((size_t)nz + 1) * sizeof(double)) != 0)
             km->KLUmatrixAxLatentDC = NULL;
         else
             memset(km->KLUmatrixAxLatentDC, 0, ((size_t)nz + 1) * sizeof(double));
     }
     if (!km->KLUmatrixAxLatentCap) {
-        if (posix_memalign((void **)&km->KLUmatrixAxLatentCap, 128, ((size_t)nz + 1) * sizeof(double)) != 0)
+        if (ng_posix_memalign((void **)&km->KLUmatrixAxLatentCap, 128, ((size_t)nz + 1) * sizeof(double)) != 0)
             km->KLUmatrixAxLatentCap = NULL;
         else
             memset(km->KLUmatrixAxLatentCap, 0, ((size_t)nz + 1) * sizeof(double));
     }
     if (km->KLUmatrixRhsLatentLen < rhs_len || !km->KLUmatrixRhsLatentDC || !km->KLUmatrixRhsLatentCap) {
-        free(km->KLUmatrixRhsLatentDC);
-        free(km->KLUmatrixRhsLatentCap);
+        ng_aligned_free(km->KLUmatrixRhsLatentDC);
+        ng_aligned_free(km->KLUmatrixRhsLatentCap);
         km->KLUmatrixRhsLatentDC = NULL;
         km->KLUmatrixRhsLatentCap = NULL;
         km->KLUmatrixRhsLatentLen = 0;
-        if (posix_memalign((void **)&km->KLUmatrixRhsLatentDC, 128, (size_t)rhs_len * sizeof(double)) == 0 &&
-            posix_memalign((void **)&km->KLUmatrixRhsLatentCap, 128, (size_t)rhs_len * sizeof(double)) == 0)
+        if (ng_posix_memalign((void **)&km->KLUmatrixRhsLatentDC, 128, (size_t)rhs_len * sizeof(double)) == 0 &&
+            ng_posix_memalign((void **)&km->KLUmatrixRhsLatentCap, 128, (size_t)rhs_len * sizeof(double)) == 0)
         {
             memset(km->KLUmatrixRhsLatentDC, 0, (size_t)rhs_len * sizeof(double));
             memset(km->KLUmatrixRhsLatentCap, 0, (size_t)rhs_len * sizeof(double));

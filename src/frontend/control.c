@@ -33,6 +33,7 @@ extern int ng_source_skip_deck_copies;
 
 #if NGSPICE_OPT_GENERAL
 #include <time.h>
+#include "ngspice/opt_omp.h"
 static int s_pvt_prof_en = -1;
 static double s_pvt_src_cold_s = 0.0, s_pvt_src_stash_s = 0.0;
 static double s_pvt_op_cold_s = 0.0, s_pvt_op_warm_s = 0.0;
@@ -42,9 +43,7 @@ static long s_pvt_op_cold_n = 0, s_pvt_op_warm_n = 0;
 static long s_pvt_ac_n = 0, s_pvt_tran_n = 0;
 static long s_pvt_op_cold_iters = 0, s_pvt_op_warm_iters = 0;
 static double pvt_prof_now(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    return ngspice_mono_now_sec();
 }
 static void pvt_prof_dump(void) {
     fprintf(stderr,

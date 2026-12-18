@@ -1366,6 +1366,16 @@ case "$host_os" in
         ;;
 esac
 
+# Resolve real compiler target CPU (under MSYS2 on Windows ARM64, msys-2.0.dll
+# runs under Prism x86_64 emulation so uname -m / host_cpu reports x86_64 even
+# when CC targets aarch64-w64-windows-gnu).
+ng_target_cpu="$host_cpu"
+ng_cc_machine=`$CC -dumpmachine 2>/dev/null || true`
+case "$ng_cc_machine" in
+    aarch64-*|arm64-*) ng_target_cpu="aarch64" ;;
+    x86_64-*|amd64-*)  ng_target_cpu="x86_64" ;;
+esac
+
 # Optional libhwloc topology library (--with-hwloc=auto|yes|no, default: auto)
 AC_ARG_WITH([hwloc],
     [AS_HELP_STRING([--with-hwloc=auto|yes|no],
@@ -1488,7 +1498,7 @@ if test "x$ng_platform" = xauto ; then
                     ;;
             esac
         elif test "x$ng_is_darwin" = xyes ; then
-            case "$host_cpu" in
+            case "$ng_target_cpu" in
                 aarch64*|arm64*)
                     ng_nperf=`sysctl -n hw.nperflevels 2>/dev/null || echo 2`
                     ng_sme2_hw=`sysctl -n hw.optional.arm.FEAT_SME2 2>/dev/null || echo 0`
@@ -1498,6 +1508,34 @@ if test "x$ng_platform" = xauto ; then
                         ng_platform="apple-m5"
                     else
                         ng_platform="apple-m1"
+                    fi
+                    ;;
+            esac
+        elif test "x$ng_is_win32" = xyes ; then
+            ng_win_cpuname=`MSYS2_ARG_CONV_EXCL='*' reg.exe query 'HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0' /v ProcessorNameString 2>/dev/null | tr '\r' ' '`
+            case "$ng_target_cpu" in
+                aarch64*|arm64*)
+                    if echo "$ng_win_cpuname" | grep -qi 'N1X' 2>/dev/null ; then
+                        ng_platform="n1x"
+                    else
+                        ng_win_id0=`MSYS2_ARG_CONV_EXCL='*' reg.exe query 'HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0' /v Identifier 2>/dev/null`
+                        ng_win_id5=`MSYS2_ARG_CONV_EXCL='*' reg.exe query 'HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\5' /v Identifier 2>/dev/null`
+                        if echo "$ng_win_id0 $ng_win_id5" | grep -qi 'Model D87' 2>/dev/null && echo "$ng_win_id0 $ng_win_id5" | grep -qi 'Model D85' 2>/dev/null ; then
+                            ng_platform="n1x"
+                        fi
+                    fi
+                    ;;
+                x86_64*|amd64*)
+                    if echo "$ng_win_cpuname" | grep -qi 'EPYC 9B45' 2>/dev/null ; then
+                        ng_platform="epyc-9b45"
+                    elif echo "$ng_win_cpuname" | grep -qi 'EPYC 9684X' 2>/dev/null ; then
+                        ng_platform="epyc-9684x"
+                    elif echo "$ng_win_cpuname" | grep -qi '9955HX' 2>/dev/null ; then
+                        ng_platform="ryzen-9955hx"
+                    elif echo "$ng_win_cpuname" | grep -qi '7940HX' 2>/dev/null ; then
+                        ng_platform="ryzen-7940hx"
+                    elif echo "$ng_win_cpuname" | grep -qi 'E5-1650 v4' 2>/dev/null ; then
+                        ng_platform="xeon-broadwell"
                     fi
                     ;;
             esac
@@ -1579,10 +1617,10 @@ if test "x$ng_arch_spec" = xauto ; then
         grace)
             ng_arch_spec="arm64-sve2" ;;
         *)
-            case "$host_cpu" in
+            case "$ng_target_cpu" in
                 x86_64*|amd64*)
                     ng_arch_spec="x86-avx2"
-                    if test "x$cross_compiling" != xyes && test -r /proc/cpuinfo ; then
+                    if test "x$ng_is_linux" = xyes && test "x$cross_compiling" != xyes && test -r /proc/cpuinfo ; then
                         ng_vendor=`grep -m1 '^vendor_id' /proc/cpuinfo 2>/dev/null | sed 's/.*: *//'`
                         ng_family=`grep -m1 '^cpu family' /proc/cpuinfo 2>/dev/null | sed 's/.*: *//'`
                         if test "x$ng_vendor" = xAuthenticAMD && test "x$ng_family" = x26 ; then
@@ -1596,17 +1634,31 @@ if test "x$ng_arch_spec" = xauto ; then
                         else
                             ng_arch_spec="portable"
                         fi
+                    elif test "x$ng_is_win32" = xyes ; then
+                        ng_cc_defs=`$CC $CFLAGS -dM -E -x c /dev/null 2>/dev/null || true`
+                        if echo "$ng_cc_defs" | grep -q '__AVX512F__' ; then
+                            ng_arch_spec="x86-avx512"
+                        else
+                            ng_arch_spec="x86-avx2"
+                        fi
                     fi
                     ;;
                 aarch64*|arm64*)
                     if test "x$ng_is_darwin" = xyes ; then
                         ng_arch_spec="apple-firestorm,apple-icestorm"
-                    elif test "x$cross_compiling" != xyes && test -r /proc/cpuinfo ; then
+                    elif test "x$ng_is_linux" = xyes && test "x$cross_compiling" != xyes && test -r /proc/cpuinfo ; then
                         if grep -qi '0xd85' /proc/cpuinfo 2>/dev/null ; then
                             ng_arch_spec="cortex-x925"
                         elif grep -qi '0xd87' /proc/cpuinfo 2>/dev/null ; then
                             ng_arch_spec="cortex-a725"
                         elif grep -qi 'sve' /proc/cpuinfo 2>/dev/null ; then
+                            ng_arch_spec="arm64-sve2"
+                        else
+                            ng_arch_spec="arm64-neon"
+                        fi
+                    elif test "x$ng_is_win32" = xyes ; then
+                        ng_cc_defs=`$CC $CFLAGS -dM -E -x c /dev/null 2>/dev/null || true`
+                        if echo "$ng_cc_defs" | grep -q '__ARM_FEATURE_SVE' ; then
                             ng_arch_spec="arm64-sve2"
                         else
                             ng_arch_spec="arm64-neon"
@@ -1780,7 +1832,7 @@ ng_opt_simd=1
 if test "x$enable_opt_simd" = xno ; then
     ng_opt_simd=0
 elif test "x$enable_opt_simd" = xauto ; then
-    case "$host_cpu" in
+    case "$ng_target_cpu" in
         x86_64*|amd64*) if test "x$enable_opt_zen4" = xno ; then ng_opt_simd=0 ; fi ;;
         aarch64*|arm64*) if test "x$enable_opt_apple" = xno ; then ng_opt_simd=0 ; fi ;;
     esac
@@ -2232,7 +2284,7 @@ cat <<EOF
 =========================================================================
   ngspice opt/universal 3-Layer Build Configuration Summary
 =========================================================================
-  Host / Subsystems     : $host (KLU=$ng_have_klu OpenMP=$ng_have_omp XSPICE=$ng_have_xspice)
+  Host / Subsystems     : $host (target_cpu=$ng_target_cpu KLU=$ng_have_klu OpenMP=$ng_have_omp XSPICE=$ng_have_xspice)
   Layer 2 Platform      : $ng_platform ($ng_platform_macro, libhwloc=$ng_have_hwloc)
   Layer 1 Core ARCH_*   :$ng_arch_list
   Layer 1 Accelerators  : SME2=$ng_accel_sme2 Metal4=$ng_accel_metal4 CUDA=$ng_accel_cuda

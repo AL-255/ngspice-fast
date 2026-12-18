@@ -12,6 +12,7 @@ Author: 1985 Wayne A. Christopher
 /* Note: Must include shlwapi.h before ngspice header defining bool due
  * to conflict */
 #include <stdio.h>
+#include <errno.h>
 
 #ifdef _WIN32
 #include <shlwapi.h> /* for definition of PathIsRelativeA() */
@@ -1230,6 +1231,7 @@ static struct library *read_a_lib(const char *y, const char *dir_name)
         int loaded_from_disk_cache = 0;
         char disk_cache_path[256];
         disk_cache_path[0] = '\0';
+#ifndef _WIN32
         struct stat st_lib;
         if (!ft_ngdebug && stat(lib->realpath, &st_lib) == 0 && st_lib.st_size >= 32768) {
             uint64_t kh = 14695981039346656037ULL;
@@ -1312,6 +1314,7 @@ static struct library *read_a_lib(const char *y, const char *dir_name)
                 fclose(fc);
             }
         }
+#endif /* !_WIN32 */
 
         if (!loaded_from_disk_cache) {
             ng_reading_a_lib++;
@@ -1340,6 +1343,7 @@ static struct library *read_a_lib(const char *y, const char *dir_name)
 
 #if NGSPICE_OPT_GENERAL
             uint32_t ncards = (uint32_t)(cnumber - 1);
+#ifndef _WIN32
             if (disk_cache_path[0] != '\0' && lib->num_deps == 1 &&
                 lib->compat_mask == mask_in && ncards >= 256 && tot_bytes > 0)
             {
@@ -1377,6 +1381,10 @@ static struct library *read_a_lib(const char *y, const char *dir_name)
                         (void)remove(tmp_cpath);
                 }
             }
+#else
+            (void)ncards;
+            (void)disk_cache_path;
+#endif
         }
 #endif
 

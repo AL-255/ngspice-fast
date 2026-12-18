@@ -30,7 +30,7 @@ extern "C" {
 #endif
 
 #if NGSPICE_OPT_KLU_JIT && NGSPICE_OPT_SIMD && (ARCH_HAS_AVX2 || ARCH_HAS_NEON) && \
-    (ARCH_OS_LINUX || ARCH_OS_APPLE) && !defined(COMPLEX) && !defined(DLONG)
+    (ARCH_OS_LINUX || ARCH_OS_APPLE || (ARCH_OS_WIN32 && ARCH_HAS_NEON)) && !defined(COMPLEX) && !defined(DLONG)
 #define KLU_JIT_X64_AVAILABLE 1
 
 /* Observe transient passive R+C base vs nonlinear device stamps on KLUmatrix

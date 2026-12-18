@@ -163,9 +163,9 @@ ACan_invalidate_ckt_caches(uint64_t uid)
 static void *
 ac_aligned_realloc64(void *old_ptr, size_t bytes)
 {
-    free(old_ptr);
+    ng_aligned_free(old_ptr);
     void *p = NULL;
-    if (posix_memalign(&p, 64, bytes > 0 ? bytes : 64) != 0)
+    if (ng_posix_memalign(&p, 64, bytes > 0 ? bytes : 64) != 0)
         return NULL;
     return p;
 }

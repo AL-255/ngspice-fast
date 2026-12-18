@@ -42,6 +42,12 @@ if [ $? -ne 0 ]; then  echo "./autogen.sh failed"; exit 1 ; fi
 
 echo
 
+# Detect target arch flags (do not pass -m64 on aarch64)
+NG_ARCH_FLAG="-m64"
+case "$(${CC:-gcc} -dumpmachine 2>/dev/null)" in
+   aarch64*|arm64*) NG_ARCH_FLAG="" ;;
+esac
+
 # If truncation error correction by voltage is required, add --enable-predictor
 # If compiling for a local machine, you may add -march=native to the CFLAGS shown below
 if test "$1" = "d"; then
@@ -50,18 +56,18 @@ if test "$1" = "d"; then
   echo "configuring for 64 bit debug"
   echo
 # executable with GUI
-  ../configure --with-wingui --enable-cider prefix="C:/Spice64d" CFLAGS="-g -m64 -O0 -Wall -Wno-unused-but-set-variable" LDFLAGS="-g -m64"
+  ../configure --with-wingui --enable-cider prefix="C:/Spice64d" CFLAGS="-g $NG_ARCH_FLAG -O0 -Wall -Wno-unused-but-set-variable" LDFLAGS="-g $NG_ARCH_FLAG"
 # console executable
-#  ../configure --enable-cider prefix="C:/Spice64d" CFLAGS="-g -m64 -O0 -Wall -Wno-unused-but-set-variable" LDFLAGS="-g -m64"
+#  ../configure --enable-cider prefix="C:/Spice64d" CFLAGS="-g $NG_ARCH_FLAG -O0 -Wall -Wno-unused-but-set-variable" LDFLAGS="-g $NG_ARCH_FLAG"
 else
    cd release
    if [ $? -ne 0 ]; then  echo "cd release failed"; exit 1 ; fi
   echo "configuring for 64 bit release"
   echo
 # executable with GUI
-  ../configure --with-wingui --enable-cider prefix="C:/Spice64" CFLAGS="-m64 -O2" LDFLAGS="-m64 -s"
+  ../configure --with-wingui --enable-cider prefix="C:/Spice64" CFLAGS="$NG_ARCH_FLAG -O2" LDFLAGS="$NG_ARCH_FLAG -s"
 # console executable
-#  ../configure --with-wingui=no --enable-cider prefix="C:/Spice64" CFLAGS="-m64 -O2" LDFLAGS="-m64 -s"
+#  ../configure --with-wingui=no --enable-cider prefix="C:/Spice64" CFLAGS="$NG_ARCH_FLAG -O2" LDFLAGS="$NG_ARCH_FLAG -s"
 fi
 if [ $? -ne 0 ]; then  echo "../configure failed"; exit 1 ; fi
 

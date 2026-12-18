@@ -332,6 +332,7 @@
 
 #define ARCH_OS_APPLE           NG_COMPILER_IS_APPLE
 #define ARCH_OS_LINUX           NG_COMPILER_IS_LINUX
+#define ARCH_OS_WIN32           NG_COMPILER_IS_WIN32
 
 /* =========================================================================
  * Layer 3 -- Platform-Agnostic Feature Flags (24 NGSPICE_OPT_* Toggles)
@@ -662,6 +663,38 @@
 #  else
 #    define NGSPICE_OPT_APPLE_M6 (NGSPICE_OPT_APPLE_M5 && ARCH_APPLE_PERFORMANCE)
 #  endif
+#endif
+
+/* =========================================================================
+ * Portable Aligned Allocation Helpers (POSIX posix_memalign / Win32 _aligned_malloc)
+ * Always free pointers allocated via ng_posix_memalign() with ng_aligned_free().
+ * ========================================================================= */
+#ifdef _WIN32
+#  include <stddef.h>
+#  include <malloc.h>
+static inline int
+ng_posix_memalign(void **memptr, size_t alignment, size_t size)
+{
+    if (!memptr)
+        return 22;
+    size_t sz = (size > 0) ? size : alignment;
+    void *p = _aligned_malloc(sz, alignment);
+    if (!p) {
+        *memptr = NULL;
+        return 12;
+    }
+    *memptr = p;
+    return 0;
+}
+static inline void
+ng_aligned_free(void *ptr)
+{
+    if (ptr)
+        _aligned_free(ptr);
+}
+#else
+#  define ng_posix_memalign(memptr, alignment, size) posix_memalign((memptr), (alignment), (size))
+#  define ng_aligned_free(ptr)                       free((ptr))
 #endif
 
 #endif /* NGSPICE_OPT_CONFIG_H */

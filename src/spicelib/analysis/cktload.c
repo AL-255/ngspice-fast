@@ -964,8 +964,8 @@ CKTload(CKTcircuit *ckt)
                 int want_res = (res_base != NULL) ? 1 : 0;
                 int want_cap = (cap_unit != NULL) ? 1 : 0;
                 if (!km->KLUmatrixAxResCapBase) {
-                    if (posix_memalign((void **)&km->KLUmatrixAxResCapBase, 128,
-                                       ((size_t)nz + 1) * sizeof(double)) != 0)
+                    if (ng_posix_memalign((void **)&km->KLUmatrixAxResCapBase, 128,
+                                          ((size_t)nz + 1) * sizeof(double)) != 0)
                         km->KLUmatrixAxResCapBase = NULL;
                 }
                 if (km->KLUmatrixAxResCapBase) {
@@ -1081,14 +1081,14 @@ CKTload(CKTcircuit *ckt)
                 }
 #endif
                 if (!km->KLUmatrixRhsStep0 || km->KLUmatrixRhsStep0Len < rhs_len) {
-                    free(km->KLUmatrixRhsStep0);
+                    ng_aligned_free(km->KLUmatrixRhsStep0);
                     km->KLUmatrixRhsStep0 = NULL;
                     km->KLUmatrixRhsStep0Len = 0;
-                    if (posix_memalign((void **)&km->KLUmatrixRhsStep0, 128, (size_t)rhs_len * sizeof(double)) == 0)
+                    if (ng_posix_memalign((void **)&km->KLUmatrixRhsStep0, 128, (size_t)rhs_len * sizeof(double)) == 0)
                         km->KLUmatrixRhsStep0Len = rhs_len;
                 }
                 if (want_has_ax == 1 && !km->KLUmatrixAxStep0) {
-                    if (posix_memalign((void **)&km->KLUmatrixAxStep0, 128, ((size_t)nz + 1) * sizeof(double)) != 0)
+                    if (ng_posix_memalign((void **)&km->KLUmatrixAxStep0, 128, ((size_t)nz + 1) * sizeof(double)) != 0)
                         km->KLUmatrixAxStep0 = NULL;
                 }
                 if (km->KLUmatrixRhsStep0 && (want_has_ax != 1 || km->KLUmatrixAxStep0)) {
@@ -1469,8 +1469,8 @@ CKTloadRhsOnly(CKTcircuit *ckt)
             int want_res = (res_base != NULL) ? 1 : 0;
             int want_cap = (cap_unit != NULL) ? 1 : 0;
             if (!km->KLUmatrixAxResCapBase) {
-                if (posix_memalign((void **)&km->KLUmatrixAxResCapBase, 128,
-                                   ((size_t)nz + 1) * sizeof(double)) != 0)
+                if (ng_posix_memalign((void **)&km->KLUmatrixAxResCapBase, 128,
+                                      ((size_t)nz + 1) * sizeof(double)) != 0)
                     km->KLUmatrixAxResCapBase = NULL;
             }
             if (!km->KLUmatrixAxResCapBase) {

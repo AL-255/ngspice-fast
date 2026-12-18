@@ -351,7 +351,7 @@ spcBuildFlatCsc(MatrixPtr Matrix)
     free(Matrix->FlatColStart);  Matrix->FlatColStart  = NULL;
     free(Matrix->FlatDiagIdx);   Matrix->FlatDiagIdx   = NULL;
     free(Matrix->FlatRow);       Matrix->FlatRow       = NULL;
-    free(Matrix->FlatVal);       Matrix->FlatVal       = NULL;
+    ng_aligned_free(Matrix->FlatVal); Matrix->FlatVal  = NULL;
     free(Matrix->FlatElemPtr);   Matrix->FlatElemPtr   = NULL;
     free(Matrix->FlatURowStart); Matrix->FlatURowStart = NULL;
     free(Matrix->FlatUCol);      Matrix->FlatUCol      = NULL;
@@ -363,9 +363,9 @@ spcBuildFlatCsc(MatrixPtr Matrix)
     double *val   = NULL;
     double **eptr = (double **)malloc((size_t)(nnz + 1) * sizeof(double *));
     if (!colStart || !diagIdx || !row || !eptr ||
-        posix_memalign((void **)&val, 128, (size_t)(nnz + 1) * sizeof(double)) != 0)
+        ng_posix_memalign((void **)&val, 128, (size_t)(nnz + 1) * sizeof(double)) != 0)
     {
-        free(colStart); free(diagIdx); free(row); free(val); free(eptr);
+        free(colStart); free(diagIdx); free(row); ng_aligned_free(val); free(eptr);
         return 0;
     }
 
@@ -405,7 +405,7 @@ spcBuildFlatCsc(MatrixPtr Matrix)
     int *uValIdx = (int *)malloc((size_t)(unnz + 1) * sizeof(int));
     int *uCursor = (int *)malloc((size_t)(Size + 2) * sizeof(int));
     if (!uRowStart || !uCol || !uValIdx || !uCursor) {
-        free(colStart); free(diagIdx); free(row); free(val); free(eptr);
+        free(colStart); free(diagIdx); free(row); ng_aligned_free(val); free(eptr);
         free(uRowStart); free(uCol); free(uValIdx); free(uCursor);
         return 0;
     }

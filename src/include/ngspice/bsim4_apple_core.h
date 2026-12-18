@@ -21,6 +21,10 @@
 #if NGSPICE_OPT_SIMD && ARCH_HAS_NEON
 
 #include <arm_neon.h>
+#if defined(__clang__) && ARCH_HAS_SVE_FEXPA
+#include <arm_sve.h>
+#include <arm_neon_sve_bridge.h>
+#endif
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -214,7 +218,11 @@ static inline float64x2_t b4a_exp2(float64x2_t x) {
 
     float64x2_t z = vfmaq_f64(sh, x, inv_ln2);
     float64x2_t scale;
+#if defined(__clang__)
+    scale = svget_neonq_f64(svexpa_f64(svreinterpret_u64_f64(svset_neonq_f64(svundef_f64(), z))));
+#else
     __asm__("fexpa %Z0.d, %Z1.d" : "=w"(scale) : "w"(z));
+#endif
 
     float64x2_t n = vsubq_f64(z, sh);
     float64x2_t r = vfmsq_f64(x, n, ln2_hi);

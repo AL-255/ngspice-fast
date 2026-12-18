@@ -97,7 +97,7 @@ b4_free_gather_sched(B4GatherSched *gs)
     if (!gs)
         return;
     free(gs->instValBase);
-    free(gs->stampBuf);
+    ng_aligned_free(gs->stampBuf);
     free(gs->matSlotPtr);
     free(gs->matRowPtr);
     free(gs->matColIdx);
@@ -788,7 +788,7 @@ B4P(ensureGather)(B4P(model) *head, CKTcircuit *ckt)
 
     if (runningVals > 0) {
         size_t allocBytes = ((size_t)runningVals * sizeof(double) + 63u) & ~(size_t)63u;
-        if (posix_memalign((void **)&gs->stampBuf, 64, allocBytes) != 0) {
+        if (ng_posix_memalign((void **)&gs->stampBuf, 64, allocBytes) != 0) {
             gs->stampBuf = NULL;
             b4_free_gather_sched(gs);
             return NULL;

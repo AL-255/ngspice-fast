@@ -703,7 +703,7 @@ spDestroy(MatrixPtr Matrix)
     free( Matrix->FlatColStart );
     free( Matrix->FlatDiagIdx );
     free( Matrix->FlatRow );
-    free( Matrix->FlatVal );
+    ng_aligned_free( Matrix->FlatVal );
     free( Matrix->FlatElemPtr );
     free( Matrix->FlatURowStart );
     free( Matrix->FlatUCol );

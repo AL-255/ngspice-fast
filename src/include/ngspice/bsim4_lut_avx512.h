@@ -81,9 +81,9 @@ b4_free_lut_set(void *p)
     BSIM4AvxLutSet *lut = (BSIM4AvxLutSet *)p;
     if (!lut) return;
     free(lut->scratch_raw);
-    free(lut->protoBlks);
+    ng_aligned_free(lut->protoBlks);
     free(lut->built2d);
-    free(lut->pool2d);
+    ng_aligned_free(lut->pool2d);
     free(lut);
 }
 
@@ -398,7 +398,7 @@ b4_lut_ensure_geom2d(BSIM4AvxLutSet *lut, int gid, double gmin)
         if (!lut->pool2d) {
             double *p = NULL;
             size_t bytes = (size_t)lut->nGeoms * lut->geom_stride * sizeof(double);
-            if (posix_memalign((void **)&p, 64, bytes) == 0) {
+            if (ng_posix_memalign((void **)&p, 64, bytes) == 0) {
                 __atomic_store_n(&lut->pool2d, p, __ATOMIC_RELEASE);
             }
         }

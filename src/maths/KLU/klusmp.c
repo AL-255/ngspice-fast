@@ -3822,22 +3822,22 @@ SMPkluEnsureTls (KLUmatrix *km, int nthreads, int rhs_len)
         return 1 ;
     }
 
-    free (km->KLUmatrixAxTls) ;
-    free (km->KLUmatrixRhsTls) ;
+    ng_aligned_free (km->KLUmatrixAxTls) ;
+    ng_aligned_free (km->KLUmatrixRhsTls) ;
     km->KLUmatrixAxTls = NULL ;
     km->KLUmatrixRhsTls = NULL ;
     km->KLUmatrixTlsThreads = 0 ;
 
-    if (posix_memalign ((void **)&km->KLUmatrixAxTls, 64,
-                        (size_t)nthreads * ax_need * sizeof (double)) != 0)
+    if (ng_posix_memalign ((void **)&km->KLUmatrixAxTls, 64,
+                           (size_t)nthreads * ax_need * sizeof (double)) != 0)
         km->KLUmatrixAxTls = NULL ;
-    if (posix_memalign ((void **)&km->KLUmatrixRhsTls, 64,
-                        (size_t)nthreads * rhs_need * sizeof (double)) != 0)
+    if (ng_posix_memalign ((void **)&km->KLUmatrixRhsTls, 64,
+                           (size_t)nthreads * rhs_need * sizeof (double)) != 0)
         km->KLUmatrixRhsTls = NULL ;
 
     if (!km->KLUmatrixAxTls || !km->KLUmatrixRhsTls) {
-        free (km->KLUmatrixAxTls) ;
-        free (km->KLUmatrixRhsTls) ;
+        ng_aligned_free (km->KLUmatrixAxTls) ;
+        ng_aligned_free (km->KLUmatrixRhsTls) ;
         km->KLUmatrixAxTls = NULL ;
         km->KLUmatrixRhsTls = NULL ;
         return 0 ;
@@ -4097,18 +4097,18 @@ SMPdestroy (SMPmatrix *Matrix)
         Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld = NULL ;
         Matrix->SMPkluMatrix->KLUmatrixTrashCOO = NULL ;
         free (Matrix->SMPkluMatrix->KLUmatrixDiag) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixAxTls) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixRhsTls) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixAxTls) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixRhsTls) ;
         free (Matrix->SMPkluMatrix->KLUmatrixAxResConst) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixAxCapUnit) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixAxResCapBase) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixRhsCapCache) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixAxLatentDC) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixAxLatentCap) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentDC) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentCap) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixAxStep0) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixRhsStep0) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixAxCapUnit) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixAxResCapBase) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixRhsCapCache) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixAxLatentDC) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixAxLatentCap) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentDC) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentCap) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixAxStep0) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixRhsStep0) ;
         free (Matrix->SMPkluMatrix->KLUmatrixRhsIncXprev) ;
         free (Matrix->SMPkluMatrix->KLUmatrixRhsIncAxprev) ;
         free (Matrix->SMPkluMatrix->KLUmatrixRhsIncChg) ;
@@ -4157,18 +4157,18 @@ SMPdestroyKLUforCIDER (SMPmatrix *Matrix)
         Matrix->SMPkluMatrix->KLUmatrixValueComplexCOOforCIDER = NULL ;
         Matrix->SMPkluMatrix->KLUmatrixTrashCOO = NULL ;
         free (Matrix->SMPkluMatrix->KLUmatrixDiag) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixAxTls) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixRhsTls) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixAxTls) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixRhsTls) ;
         free (Matrix->SMPkluMatrix->KLUmatrixAxResConst) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixAxCapUnit) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixAxResCapBase) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixRhsCapCache) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixAxLatentDC) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixAxLatentCap) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentDC) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentCap) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixAxStep0) ;
-        free (Matrix->SMPkluMatrix->KLUmatrixRhsStep0) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixAxCapUnit) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixAxResCapBase) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixRhsCapCache) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixAxLatentDC) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixAxLatentCap) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentDC) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentCap) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixAxStep0) ;
+        ng_aligned_free (Matrix->SMPkluMatrix->KLUmatrixRhsStep0) ;
         free (Matrix->SMPkluMatrix->KLUmatrixRhsIncXprev) ;
         free (Matrix->SMPkluMatrix->KLUmatrixRhsIncAxprev) ;
         free (Matrix->SMPkluMatrix->KLUmatrixRhsIncChg) ;

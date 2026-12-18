@@ -396,21 +396,21 @@ B4P(freeApplePack)(B4P(model) *head)
             free(B4P(g_direct_tbl).rhs_slot);
             free(B4P(g_direct_tbl).rail_ax_off);
             free(B4P(g_direct_tbl).rail_rhs_node);
-            free(B4P(g_direct_tbl).rail_ax_tls);
-            free(B4P(g_direct_tbl).rail_rhs_tls);
+            ng_aligned_free(B4P(g_direct_tbl).rail_ax_tls);
+            ng_aligned_free(B4P(g_direct_tbl).rail_rhs_tls);
             memset(&B4P(g_direct_tbl), 0, sizeof(B4P(g_direct_tbl)));
         }
 #endif
 #if NGSPICE_OPT_BSIM4_LUT
         b4a_lut_free(pack->lutSet);
 #endif
-        free(pack->f32Groups);
-        free(pack->f32Jcts);
-        free(pack->groups);
-        free(pack->checks);
-        free(pack->stamps);
-        free(pack->l2s);
-        free(pack->jcts);
+        ng_aligned_free(pack->f32Groups);
+        ng_aligned_free(pack->f32Jcts);
+        ng_aligned_free(pack->groups);
+        ng_aligned_free(pack->checks);
+        ng_aligned_free(pack->stamps);
+        ng_aligned_free(pack->l2s);
+        ng_aligned_free(pack->jcts);
         free(pack->eval_q);
         free(pack->orig_order);
         free(pack->eval_vds);
@@ -1222,11 +1222,11 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
     BSIM4ApplePack *pack = (BSIM4ApplePack *)calloc(1, sizeof(BSIM4ApplePack));
     int alloc_ok = (pack != NULL);
     if (alloc_ok && nElig > 0) {
-        if (posix_memalign((void **)&pack->groups, 128, (size_t)nGroups * sizeof(BSIM4AppleGroup)) != 0) alloc_ok = 0;
-        if (alloc_ok && posix_memalign((void **)&pack->checks, 128, (size_t)nElig * sizeof(BSIM4AppleCheck)) != 0) alloc_ok = 0;
-        if (alloc_ok && posix_memalign((void **)&pack->stamps, 64, (size_t)nElig * sizeof(BSIM4AppleStamp)) != 0) alloc_ok = 0;
-        if (alloc_ok && posix_memalign((void **)&pack->l2s, 64, (size_t)nElig * sizeof(BSIM4AppleL2)) != 0) alloc_ok = 0;
-        if (alloc_ok && posix_memalign((void **)&pack->jcts, 64, (size_t)nElig * sizeof(BSIM4AppleJct)) != 0) alloc_ok = 0;
+        if (ng_posix_memalign((void **)&pack->groups, 128, (size_t)nGroups * sizeof(BSIM4AppleGroup)) != 0) alloc_ok = 0;
+        if (alloc_ok && ng_posix_memalign((void **)&pack->checks, 128, (size_t)nElig * sizeof(BSIM4AppleCheck)) != 0) alloc_ok = 0;
+        if (alloc_ok && ng_posix_memalign((void **)&pack->stamps, 64, (size_t)nElig * sizeof(BSIM4AppleStamp)) != 0) alloc_ok = 0;
+        if (alloc_ok && ng_posix_memalign((void **)&pack->l2s, 64, (size_t)nElig * sizeof(BSIM4AppleL2)) != 0) alloc_ok = 0;
+        if (alloc_ok && ng_posix_memalign((void **)&pack->jcts, 64, (size_t)nElig * sizeof(BSIM4AppleJct)) != 0) alloc_ok = 0;
         if (alloc_ok) {
             pack->eval_q     = (int *)malloc((size_t)(nElig + 2) * sizeof(int));
             pack->orig_order = (nFb == 0 && nElig <= 64) ? (int *)malloc((size_t)(nElig + 2) * sizeof(int)) : NULL;
@@ -1241,8 +1241,8 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
 
     if (!alloc_ok) {
         if (pack) {
-            free(pack->groups); free(pack->checks); free(pack->stamps);
-            free(pack->l2s); free(pack->jcts);
+            ng_aligned_free(pack->groups); ng_aligned_free(pack->checks); ng_aligned_free(pack->stamps);
+            ng_aligned_free(pack->l2s); ng_aligned_free(pack->jcts);
             free(pack->eval_q); free(pack->orig_order);
             free(pack->eval_vds); free(pack->eval_vgs); free(pack->eval_vbs);
             free(pack);
@@ -1548,8 +1548,8 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
         if (want_f32 && !b4_env_fp32_disabled()) {
             BSIM4Arm64PParamF32 *f32g = NULL;
             BSIM4Arm64JctF32    *f32j = NULL;
-            if (posix_memalign((void **)&f32g, 64, (size_t)nGroups * sizeof(BSIM4Arm64PParamF32)) == 0 &&
-                posix_memalign((void **)&f32j, 64, (size_t)nElig * sizeof(BSIM4Arm64JctF32)) == 0)
+            if (ng_posix_memalign((void **)&f32g, 64, (size_t)nGroups * sizeof(BSIM4Arm64PParamF32)) == 0 &&
+                ng_posix_memalign((void **)&f32j, 64, (size_t)nElig * sizeof(BSIM4Arm64JctF32)) == 0)
             {
                 for (int g = 0; g < nGroups; g++) {
                     bsim4_arm64_pack_pp_f32(&f32g[g], &pack->groups[g].pp);
@@ -1562,8 +1562,8 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                 pack->f32Jcts   = (void *)f32j;
                 pack->hasF32    = 1;
             } else {
-                free(f32g);
-                free(f32j);
+                ng_aligned_free(f32g);
+                ng_aligned_free(f32j);
             }
         }
 #else
@@ -2035,7 +2035,7 @@ B4P(ensureDirectStamp)(B4P(model) *head, CKTcircuit *ckt, int nz, int rhs_len)
 
     free(t->ax_slot); free(t->rhs_slot);
     free(t->rail_ax_off); free(t->rail_rhs_node);
-    free(t->rail_ax_tls); free(t->rail_rhs_tls);
+    ng_aligned_free(t->rail_ax_tls); ng_aligned_free(t->rail_rhs_tls);
     memset(t, 0, sizeof(*t));
 
     uint16_t *ax_deg  = (uint16_t *)calloc((size_t)(nz + 1), sizeof(uint16_t));
@@ -2132,11 +2132,11 @@ B4P(ensureDirectStamp)(B4P(model) *head, CKTcircuit *ckt, int nz, int rhs_len)
 
     double *rail_ax_tls = NULL, *rail_rhs_tls = NULL;
     int ok_alloc = (rail_ax_off && rail_rhs_node &&
-                    posix_memalign((void **)&rail_ax_tls, 64, (size_t)max_t * ax_stride * sizeof(double)) == 0 &&
-                    posix_memalign((void **)&rail_rhs_tls, 64, (size_t)max_t * rhs_stride * sizeof(double)) == 0);
+                    ng_posix_memalign((void **)&rail_ax_tls, 64, (size_t)max_t * ax_stride * sizeof(double)) == 0 &&
+                    ng_posix_memalign((void **)&rail_rhs_tls, 64, (size_t)max_t * rhs_stride * sizeof(double)) == 0);
     if (!ok_alloc) {
         free(ax_deg); free(rhs_deg); free(ax_slot); free(rhs_slot);
-        free(rail_ax_off); free(rail_rhs_node); free(rail_ax_tls); free(rail_rhs_tls);
+        free(rail_ax_off); free(rail_rhs_node); ng_aligned_free(rail_ax_tls); ng_aligned_free(rail_rhs_tls);
         return;
     }
 
@@ -2640,25 +2640,25 @@ B4P(ensureLatentBuffers)(KLUmatrix *km, int rhs_len)
 {
     int nz = (int)km->KLUmatrixNZ;
     if (!km->KLUmatrixAxLatentDC) {
-        if (posix_memalign((void **)&km->KLUmatrixAxLatentDC, 128, ((size_t)nz + 1) * sizeof(double)) != 0)
+        if (ng_posix_memalign((void **)&km->KLUmatrixAxLatentDC, 128, ((size_t)nz + 1) * sizeof(double)) != 0)
             km->KLUmatrixAxLatentDC = NULL;
         else
             memset(km->KLUmatrixAxLatentDC, 0, ((size_t)nz + 1) * sizeof(double));
     }
     if (!km->KLUmatrixAxLatentCap) {
-        if (posix_memalign((void **)&km->KLUmatrixAxLatentCap, 128, ((size_t)nz + 1) * sizeof(double)) != 0)
+        if (ng_posix_memalign((void **)&km->KLUmatrixAxLatentCap, 128, ((size_t)nz + 1) * sizeof(double)) != 0)
             km->KLUmatrixAxLatentCap = NULL;
         else
             memset(km->KLUmatrixAxLatentCap, 0, ((size_t)nz + 1) * sizeof(double));
     }
     if (km->KLUmatrixRhsLatentLen < rhs_len || !km->KLUmatrixRhsLatentDC || !km->KLUmatrixRhsLatentCap) {
-        free(km->KLUmatrixRhsLatentDC);
-        free(km->KLUmatrixRhsLatentCap);
+        ng_aligned_free(km->KLUmatrixRhsLatentDC);
+        ng_aligned_free(km->KLUmatrixRhsLatentCap);
         km->KLUmatrixRhsLatentDC = NULL;
         km->KLUmatrixRhsLatentCap = NULL;
         km->KLUmatrixRhsLatentLen = 0;
-        if (posix_memalign((void **)&km->KLUmatrixRhsLatentDC, 128, (size_t)rhs_len * sizeof(double)) == 0 &&
-            posix_memalign((void **)&km->KLUmatrixRhsLatentCap, 128, (size_t)rhs_len * sizeof(double)) == 0)
+        if (ng_posix_memalign((void **)&km->KLUmatrixRhsLatentDC, 128, (size_t)rhs_len * sizeof(double)) == 0 &&
+            ng_posix_memalign((void **)&km->KLUmatrixRhsLatentCap, 128, (size_t)rhs_len * sizeof(double)) == 0)
         {
             memset(km->KLUmatrixRhsLatentDC, 0, (size_t)rhs_len * sizeof(double));
             memset(km->KLUmatrixRhsLatentCap, 0, (size_t)rhs_len * sizeof(double));

@@ -234,9 +234,7 @@ dd_spin_unlock(void)
 static inline double
 dd_now_sec(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + 1.0e-9 * (double)ts.tv_nsec;
+    return ngspice_mono_now_sec();
 }
 
 static inline void *
@@ -244,7 +242,7 @@ dd_alloc64(size_t bytes)
 {
     void *p = NULL;
     size_t sz = (bytes < 64) ? 64 : ((bytes + 63ULL) & ~63ULL);
-    if (posix_memalign(&p, 64, sz) != 0)
+    if (ng_posix_memalign(&p, 64, sz) != 0)
         return NULL;
     return p;
 }
@@ -330,12 +328,12 @@ klu_dd_free_ctx(KLUDDContext *ctx)
             if (s->Num) klu_free_numeric(&s->Num, &s->common);
             if (s->Sym) klu_free_symbolic(&s->Sym, &s->common);
             free(s->orig_nodes);
-            free(s->Ap); free(s->Ai); free(s->Ax); free(s->Ax_prev); free(s->map_A);
-            free(s->b_sep_cols); free(s->Bp); free(s->Bi); free(s->Bx); free(s->Bx_prev); free(s->map_B);
-            free(s->c_sep_rows); free(s->Crp); free(s->Ccj); free(s->Cx); free(s->Cx_prev); free(s->map_C);
-            free(s->Sd); free(s->Wd_cache);
-            free(s->W_batch); free(s->X_batch); free(s->y_loc); free(s->b_loc); free(s->g_loc);
-            free(s->Y_color);
+            free(s->Ap); free(s->Ai); ng_aligned_free(s->Ax); ng_aligned_free(s->Ax_prev); free(s->map_A);
+            free(s->b_sep_cols); free(s->Bp); free(s->Bi); ng_aligned_free(s->Bx); ng_aligned_free(s->Bx_prev); free(s->map_B);
+            free(s->c_sep_rows); free(s->Crp); free(s->Ccj); ng_aligned_free(s->Cx); ng_aligned_free(s->Cx_prev); free(s->map_C);
+            ng_aligned_free(s->Sd); ng_aligned_free(s->Wd_cache);
+            ng_aligned_free(s->W_batch); ng_aligned_free(s->X_batch); ng_aligned_free(s->y_loc); ng_aligned_free(s->b_loc); ng_aligned_free(s->g_loc);
+            ng_aligned_free(s->Y_color);
             free(s->sd_to_S_ax);
         }
         free(ctx->subs);
@@ -344,14 +342,14 @@ klu_dd_free_ctx(KLUDDContext *ctx)
     if (ctx->S_Sym) klu_free_symbolic(&ctx->S_Sym, &ctx->S_common);
     free(ctx->M_Ap); free(ctx->M_Ai); free(ctx->M_Ax);
     free(ctx->SS_to_M_ax); free(ctx->M_diag_pos);
-    free(ctx->S_hutch_diag); free(ctx->S_probe_z);
-    free(ctx->sep_color); free(ctx->M_color_exact); free(ctx->S_color_Y);
-    free(ctx->gm_V); free(ctx->gm_Z); free(ctx->gm_w); free(ctx->gm_x);
+    ng_aligned_free(ctx->S_hutch_diag); ng_aligned_free(ctx->S_probe_z);
+    free(ctx->sep_color); free(ctx->M_color_exact); ng_aligned_free(ctx->S_color_Y);
+    ng_aligned_free(ctx->gm_V); ng_aligned_free(ctx->gm_Z); ng_aligned_free(ctx->gm_w); ng_aligned_free(ctx->gm_x);
     free(ctx->sep_nodes);
     free(ctx->dom_of);
     free(ctx->loc_of);
     free(ctx->SS_r); free(ctx->SS_c); free(ctx->map_SS);
-    free(ctx->S_mat); free(ctx->S_rscale); free(ctx->S_piv); free(ctx->S_rhs);
+    ng_aligned_free(ctx->S_mat); ng_aligned_free(ctx->S_rscale); free(ctx->S_piv); ng_aligned_free(ctx->S_rhs);
     free(ctx);
 }
 

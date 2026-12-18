@@ -29,13 +29,12 @@
 #include <sys/stat.h>
 #endif
 #include "subckt.h"
+#include "ngspice/opt_omp.h"
 
 static double
 nglib_now_ms(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+    return ngspice_mono_now_sec() * 1000.0;
 }
 
 static void

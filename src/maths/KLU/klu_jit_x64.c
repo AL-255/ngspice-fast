@@ -24,6 +24,13 @@
  *        sparse separator delta-update, and zero-skipping CSC SpTRSV.
  */
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include "klu_jit_x64.h"
 
 #if defined(KLU_JIT_X64_AVAILABLE)
@@ -36,7 +43,9 @@
 #include <stdio.h>
 #include <math.h>
 #include <limits.h>
+#if !defined(_WIN32)
 #include <sys/mman.h>
+#endif
 #if defined(__APPLE__) && defined(__aarch64__)
 #include <pthread.h>
 #include <libkern/OSCacheControl.h>
@@ -1268,8 +1277,13 @@ void klu_jit_maybe_reorder_linear_first (KLUmatrix *km, double gmin)
 static void klu_jit_release_compiled (KluJitState *st)
 {
     if (!st) return ;
+#if defined(_WIN32)
+    if (st->exec_mem && st->exec_bytes > 0)
+        VirtualFree (st->exec_mem, 0, MEM_RELEASE) ;
+#else
     if (st->exec_mem && st->exec_mem != MAP_FAILED && st->exec_bytes > 0)
         munmap (st->exec_mem, st->exec_bytes) ;
+#endif
     st->exec_mem      = NULL ;
     st->exec_bytes    = 0 ;
     st->is_compiled   = 0 ;
@@ -1281,8 +1295,8 @@ static void klu_jit_release_compiled (KluJitState *st)
     memset (&st->l0_mask, 0, sizeof (st->l0_mask)) ;
 
     free (st->z_guard) ;           st->z_guard = NULL ; st->n_z_guard = 0 ;
-    free (st->lu_alloc) ;          st->lu_alloc = NULL ; st->lu_val = NULL ; st->lu_val_f32 = NULL ; st->lu_len = 0 ;
-    free (st->col_scratch) ;       st->col_scratch = NULL ;
+    ng_aligned_free (st->lu_alloc) ; st->lu_alloc = NULL ; st->lu_val = NULL ; st->lu_val_f32 = NULL ; st->lu_len = 0 ;
+    ng_aligned_free (st->col_scratch) ; st->col_scratch = NULL ;
     free (st->unit_of_az) ;        st->unit_of_az = NULL ;
     free (st->f_R) ;               st->f_R = NULL ;
     free (st->f_qinv) ;            st->f_qinv = NULL ;
@@ -1355,22 +1369,22 @@ static void klu_jit_destroy_state (KluJitState *st)
     free (st->ever_nz) ;
     free (st->warmup_nl_az) ;
     free (st->warmup_prev_az) ;
-    free (st->x_buf) ;
-    free (st->x_buf_f32) ;
-    free (st->r_f64) ;
-    free (st->dx_f64) ;
-    free (st->r2_f64) ;
-    free (st->az_prev) ;
-    free (st->az_scale) ;
-    free (st->az_scaled) ;
-    free (st->az_scaled_f32) ;
-    free (st->cs_perm) ;
+    ng_aligned_free (st->x_buf) ;
+    ng_aligned_free (st->x_buf_f32) ;
+    ng_aligned_free (st->r_f64) ;
+    ng_aligned_free (st->dx_f64) ;
+    ng_aligned_free (st->r2_f64) ;
+    ng_aligned_free (st->az_prev) ;
+    ng_aligned_free (st->az_scale) ;
+    ng_aligned_free (st->az_scaled) ;
+    ng_aligned_free (st->az_scaled_f32) ;
+    ng_aligned_free (st->cs_perm) ;
     free (st->p_in) ;
     free (st->q_out) ;
     free (st->p_rhs) ;
     free (st->q_rhs) ;
     free (st->rhs_zero_idx) ;
-    free (st) ;
+    ng_aligned_free (st) ;
 }
 
 void klu_jit_free (klu_numeric *Numeric)
@@ -7046,6 +7060,34 @@ static int klu_jit_compile
         pthread_jit_write_protect_np (1) ;
         jb_free (&jb) ;
         sys_icache_invalidate (exec_mem, total_code) ;
+#elif defined(_WIN32)
+        size_t page_sz = 4096 ;
+        mmap_sz = (total_code + page_sz - 1) & ~(page_sz - 1) ;
+        exec_mem = VirtualAlloc (NULL, mmap_sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) ;
+        if (!exec_mem)
+        {
+            jb_free (&jb) ;
+            free (unit_of_az) ;
+            free (z_guard) ;
+            free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
+            free (blk_u_sync) ; free (blk_l_sync) ;
+            klu_jit_release_compiled (st) ;
+            return 0 ;
+        }
+        memcpy (exec_mem, jb.data, total_code) ;
+        jb_free (&jb) ;
+        DWORD old_prot = 0 ;
+        if (!VirtualProtect (exec_mem, mmap_sz, PAGE_EXECUTE_READ, &old_prot))
+        {
+            VirtualFree (exec_mem, 0, MEM_RELEASE) ;
+            free (unit_of_az) ;
+            free (z_guard) ;
+            free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
+            free (blk_u_sync) ; free (blk_l_sync) ;
+            klu_jit_release_compiled (st) ;
+            return 0 ;
+        }
+        FlushInstructionCache (GetCurrentProcess (), exec_mem, total_code) ;
 #else
         size_t page_sz = 4096 ;
         mmap_sz = (total_code + page_sz - 1) & ~(page_sz - 1) ;
@@ -7091,7 +7133,7 @@ static int klu_jit_compile
     size_t lu_bytes = is_fp32
         ? ((KLU_JIT_HEADER_FLOATS + cur_lu_slot + 16u) * sizeof (float))
         : ((KLU_JIT_HEADER_DOUBLES + cur_lu_slot + 8u) * sizeof (double)) ;
-    if (posix_memalign (&lu_raw, 64, lu_bytes) != 0 || !lu_raw)
+    if (ng_posix_memalign (&lu_raw, 64, lu_bytes) != 0 || !lu_raw)
     {
         if (exec_mem) { st->exec_mem = exec_mem ; st->exec_bytes = mmap_sz ; }
         free (unit_of_az) ; free (z_guard) ;
@@ -7126,9 +7168,9 @@ static int klu_jit_compile
     size_t cs_bytes = is_fp32
         ? ((((size_t) max_nk + 95u) & ~15u) * sizeof (float))
         : ((((size_t) max_nk + 47u) & ~7u)  * sizeof (double)) ;
-    if (posix_memalign (&cs_raw, 64, cs_bytes) != 0 || !cs_raw)
+    if (ng_posix_memalign (&cs_raw, 64, cs_bytes) != 0 || !cs_raw)
     {
-        free (lu_raw) ;
+        ng_aligned_free (lu_raw) ;
         if (exec_mem) { st->exec_mem = exec_mem ; st->exec_bytes = mmap_sz ; }
         free (unit_of_az) ; free (z_guard) ;
         free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
@@ -7146,61 +7188,61 @@ static int klu_jit_compile
     if (!st->x_buf)
     {
         void *p = NULL ;
-        if (posix_memalign (&p, 64, n_pad_d * sizeof (double)) == 0 && p)
+        if (ng_posix_memalign (&p, 64, n_pad_d * sizeof (double)) == 0 && p)
         { memset (p, 0, n_pad_d * sizeof (double)) ; st->x_buf = (double *) p ; }
     }
     if (is_fp32 && !st->x_buf_f32)
     {
         void *p = NULL ;
-        if (posix_memalign (&p, 64, n_pad_f * sizeof (float)) == 0 && p)
+        if (ng_posix_memalign (&p, 64, n_pad_f * sizeof (float)) == 0 && p)
         { memset (p, 0, n_pad_f * sizeof (float)) ; st->x_buf_f32 = (float *) p ; }
     }
     if (!st->r_f64)
     {
         void *p = NULL ;
-        if (posix_memalign (&p, 64, n_pad_d * sizeof (double)) == 0 && p)
+        if (ng_posix_memalign (&p, 64, n_pad_d * sizeof (double)) == 0 && p)
         { memset (p, 0, n_pad_d * sizeof (double)) ; st->r_f64 = (double *) p ; }
     }
     if (!st->dx_f64)
     {
         void *p = NULL ;
-        if (posix_memalign (&p, 64, n_pad_d * sizeof (double)) == 0 && p)
+        if (ng_posix_memalign (&p, 64, n_pad_d * sizeof (double)) == 0 && p)
         { memset (p, 0, n_pad_d * sizeof (double)) ; st->dx_f64 = (double *) p ; }
     }
     if (is_fp32 && !st->r2_f64)
     {
         void *p = NULL ;
-        if (posix_memalign (&p, 64, n_pad_d * sizeof (double)) == 0 && p)
+        if (ng_posix_memalign (&p, 64, n_pad_d * sizeof (double)) == 0 && p)
         { memset (p, 0, n_pad_d * sizeof (double)) ; st->r2_f64 = (double *) p ; }
     }
     if (!st->az_prev)
     {
         void *p = NULL ;
-        if (posix_memalign (&p, 64, nz_pad_d * sizeof (double)) == 0 && p)
+        if (ng_posix_memalign (&p, 64, nz_pad_d * sizeof (double)) == 0 && p)
         { memset (p, 0, nz_pad_d * sizeof (double)) ; st->az_prev = (double *) p ; }
     }
     if (!st->az_scale)
     {
         void *p = NULL ;
-        if (posix_memalign (&p, 64, nz_pad_d * sizeof (double)) == 0 && p)
+        if (ng_posix_memalign (&p, 64, nz_pad_d * sizeof (double)) == 0 && p)
             st->az_scale = (double *) p ;
     }
     if (!st->cs_perm)
     {
         void *p = NULL ;
-        if (posix_memalign (&p, 64, n_pad_d * sizeof (double)) == 0 && p)
+        if (ng_posix_memalign (&p, 64, n_pad_d * sizeof (double)) == 0 && p)
             st->cs_perm = (double *) p ;
     }
     if (is_fp32 && !st->az_scaled_f32)
     {
         void *p = NULL ;
-        if (posix_memalign (&p, 64, nz_pad_f * sizeof (float)) == 0 && p)
+        if (ng_posix_memalign (&p, 64, nz_pad_f * sizeof (float)) == 0 && p)
             st->az_scaled_f32 = (float *) p ;
     }
     if (!is_fp32 && !st->az_scaled)
     {
         void *p = NULL ;
-        if (posix_memalign (&p, 64, nz_pad_d * sizeof (double)) == 0 && p)
+        if (ng_posix_memalign (&p, 64, nz_pad_d * sizeof (double)) == 0 && p)
             st->az_scaled = (double *) p ;
     }
     if (!st->p_in)
@@ -7320,7 +7362,7 @@ void klu_jit_post_std_refactor
         if (raw_lu > 20000000LL) return ;
 
         void *st_raw = NULL ;
-        if (posix_memalign (&st_raw, 64, sizeof (KluJitState)) != 0 || !st_raw)
+        if (ng_posix_memalign (&st_raw, 64, sizeof (KluJitState)) != 0 || !st_raw)
             return ;
         memset (st_raw, 0, sizeof (KluJitState)) ;
         st = (KluJitState *) st_raw ;
@@ -8873,4 +8915,6 @@ int klu_jit_try_smp_solve_delta
     return 1 ;
 }
 
+#else
+typedef int klu_jit_x64_empty_tu_guard_ ;
 #endif /* KLU_JIT_X64_AVAILABLE */

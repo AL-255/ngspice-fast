@@ -336,7 +336,11 @@ static uint64_t spe_fnv1a_file(const char *path)
 static bool spe_file_exists(const char *path)
 {
     struct stat st;
+#ifdef S_ISREG
     return (path && stat(path, &st) == 0 && S_ISREG(st.st_mode));
+#else
+    return (path && stat(path, &st) == 0 && ((st.st_mode & _S_IFREG) != 0));
+#endif
 }
 
 /* Scan a Verilog-A file for `module <name> (` declarations and register them as OSDI */

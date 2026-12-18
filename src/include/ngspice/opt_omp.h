@@ -32,8 +32,11 @@ int    ngspice_topo_clamp_load_threads(int nt, int n_eqns);
 void   ngspice_apple_init_qos(void);
 int    ngspice_apple_large_cores(void);
 
-/* Portable high-resolution ARM64 cntvct_el0 timer (Linux & macOS; falls back to seconds()) */
+/* Portable high-resolution ARM64 cntvct_el0 timer (Linux/macOS/WinARM64; falls back to seconds()) */
 double ngspice_arm64_wtime(void);
+
+/* Portable monotonic wall-clock timer in seconds (QPC on Windows, clock_gettime on POSIX) */
+double ngspice_mono_now_sec(void);
 
 /* Unified adaptive spin-wait / CPU relax primitive (x86 pause, ARM64 isb, fallback yield) */
 static inline void

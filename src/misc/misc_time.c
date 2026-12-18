@@ -25,10 +25,6 @@ Copyright 1990 Regents of the University of California.  All rights reserved.
 #include <sys/sysctl.h>
 #include <stdlib.h>
 #endif
-#ifdef HAVE_LIBHWLOC
-#include <hwloc.h>
-#endif
-
 #if defined(HAS_WINGUI) || defined(__MINGW32__) || defined(_MSC_VER)
 #define WIN32_LEAN_AND_MEAN
 
@@ -65,6 +61,10 @@ int gettimeofday(struct timeval * tp, void * unused)
     return 0;
 }
 #endif
+#endif
+
+#ifdef HAVE_LIBHWLOC
+#include <hwloc.h>
 #endif
 
 #include "misc_time.h"
@@ -107,6 +107,28 @@ ngspice_arm64_wtime(void)
     return seconds();
 }
 #endif
+
+double
+ngspice_mono_now_sec(void)
+{
+#if defined(_WIN32)
+    static double s_qpc_inv_freq = 0.0;
+    LARGE_INTEGER cnt;
+    if (s_qpc_inv_freq == 0.0) {
+        LARGE_INTEGER freq;
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0)
+            s_qpc_inv_freq = 1.0 / (double)freq.QuadPart;
+        else
+            s_qpc_inv_freq = 1.0e-9;
+    }
+    QueryPerformanceCounter(&cnt);
+    return (double)cnt.QuadPart * s_qpc_inv_freq;
+#elif defined(HAVE_CLOCK_GETTIME)
+    return mono_now_sec();
+#else
+    return seconds();
+#endif
+}
 
 /* Return the date. Return value is static data. */
 
@@ -882,6 +904,200 @@ ngspice_apple_large_cores(void)
 }
 #endif /* __APPLE__ */
 
+#if defined(_WIN32) && NGSPICE_OPT_TOPOLOGY_AFFINITY
+static int s_win32_hetero_rank_ok = 0;
+static int s_win32_rebound_nt = 0;
+
+static int
+opt_win32_affinity_disabled(void)
+{
+    const char *e;
+    e = getenv("NGSPICE_NO_ARM64_REBIND");
+    if (e && e[0] && strcmp(e, "0") != 0)
+        return 1;
+    e = getenv("NGSPICE_NO_CCD_REBIND");
+    if (e && e[0] && strcmp(e, "0") != 0)
+        return 1;
+    e = getenv("NGSPICE_AFFINITY_MODE");
+    if (e && (strcmp(e, "off") == 0 || strcmp(e, "0") == 0))
+        return 1;
+    return 0;
+}
+
+static void
+opt_topo_probe_win32(OptPlatformTopology *t)
+{
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    int have_mask = (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) != 0);
+    int n_avail = 0;
+    int avail[OPT_TOPO_MAX_CPUS];
+    int eff[OPT_TOPO_MAX_CPUS];
+    int l3_id[OPT_TOPO_MAX_CPUS];
+    int l3_kb[OPT_TOPO_MAX_CPUS];
+
+    if (have_mask && proc_mask != 0) {
+        for (int c = 0; c < 64 && n_avail < OPT_TOPO_MAX_CPUS; c++) {
+            if (proc_mask & ((DWORD_PTR)1u << c)) {
+                avail[n_avail] = c;
+                eff[n_avail] = 0;
+                l3_id[n_avail] = 0;
+                l3_kb[n_avail] = 0;
+                n_avail++;
+            }
+        }
+    } else {
+        int np = (int)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        if (np < 1) np = 1;
+        if (np > OPT_TOPO_MAX_CPUS) np = OPT_TOPO_MAX_CPUS;
+        for (int c = 0; c < np; c++) {
+            avail[c] = c;
+            eff[c] = 0;
+            l3_id[c] = 0;
+            l3_kb[c] = 0;
+        }
+        n_avail = np;
+    }
+
+    if (n_avail <= 0)
+        return;
+
+    int max_eff = 0, min_eff = 1000000;
+    int n_l3_total = 0;
+    int have_eff = 0;
+
+#ifdef HAVE_LIBHWLOC
+    {
+        hwloc_topology_t htopo;
+        if (hwloc_topology_init(&htopo) == 0) {
+            if (hwloc_topology_load(htopo) == 0) {
+                int npkg = hwloc_get_nbobjs_by_type(htopo, HWLOC_OBJ_PACKAGE);
+                int nnode = hwloc_get_nbobjs_by_type(htopo, HWLOC_OBJ_NUMANODE);
+                int nl3 = hwloc_get_nbobjs_by_type(htopo, HWLOC_OBJ_L3CACHE);
+                if (npkg > 0)
+                    t->sockets = npkg;
+                if (nnode > 0) {
+                    t->active_numa.numa_nodes = nnode;
+                    t->active_numa.cores_per_node = (n_avail + nnode - 1) / nnode;
+                    if (t->sockets > 0 && nnode >= t->sockets)
+                        t->active_numa.nps_mode = nnode / t->sockets;
+                }
+                n_l3_total = nl3;
+                for (int k = 0; k < nl3; k++) {
+                    hwloc_obj_t obj = hwloc_get_obj_by_type(htopo, HWLOC_OBJ_L3CACHE, (unsigned)k);
+                    if (!obj || !obj->cpuset) continue;
+                    int kb = (int)(obj->attr->cache.size >> 10);
+                    for (int i = 0; i < n_avail; i++) {
+                        if (hwloc_bitmap_isset(obj->cpuset, (unsigned)avail[i])) {
+                            l3_id[i] = k;
+                            l3_kb[i] = kb;
+                        }
+                    }
+                }
+                int nkinds = hwloc_cpukinds_get_nr(htopo, 0);
+                if (nkinds > 0) {
+                    hwloc_bitmap_t kset = hwloc_bitmap_alloc();
+                    if (kset) {
+                        for (int k = 0; k < nkinds; k++) {
+                            int keff = 0;
+                            if (hwloc_cpukinds_get_info(htopo, (unsigned)k, kset, &keff, NULL, NULL, 0) == 0) {
+                                if (keff < 0) keff = 0;
+                                have_eff = 1;
+                                for (int i = 0; i < n_avail; i++) {
+                                    if (hwloc_bitmap_isset(kset, (unsigned)avail[i]))
+                                        eff[i] = keff;
+                                }
+                            }
+                        }
+                        hwloc_bitmap_free(kset);
+                    }
+                }
+            }
+            hwloc_topology_destroy(htopo);
+        }
+    }
+#endif
+
+    for (int i = 0; i < n_avail; i++) {
+        if (eff[i] > max_eff) max_eff = eff[i];
+        if (eff[i] < min_eff) min_eff = eff[i];
+    }
+
+    int is_hybrid = (have_eff && max_eff > min_eff) ? 1 : 0;
+    int big_cnt = 0;
+    int l3_big_cnt[OPT_TOPO_MAX_CLUSTERS];
+    memset(l3_big_cnt, 0, sizeof(l3_big_cnt));
+
+    for (int i = 0; i < n_avail; i++) {
+        int c = avail[i];
+        int is_big = (!is_hybrid || eff[i] == max_eff);
+        if (is_big) {
+            big_cnt++;
+            int lid = (l3_id[i] >= 0 && l3_id[i] < OPT_TOPO_MAX_CLUSTERS) ? l3_id[i] : 0;
+            l3_big_cnt[lid]++;
+        }
+        if (c >= 0 && c < OPT_TOPO_MAX_CPUS) {
+            if (t->platform_id == PLAT_N1X)
+                t->cpu_arch[c] = is_big ? OPT_ARCH_CORTEX_X925 : OPT_ARCH_CORTEX_A725;
+            else
+                t->cpu_arch[c] = opt_default_compile_arch();
+        }
+    }
+
+    int primary_big = 0;
+    int n_clusters = (n_l3_total > 0 && n_l3_total <= OPT_TOPO_MAX_CLUSTERS) ? n_l3_total : 1;
+    for (int k = 0; k < n_clusters; k++) {
+        if (l3_big_cnt[k] > primary_big)
+            primary_big = l3_big_cnt[k];
+    }
+    if (primary_big <= 0)
+        primary_big = big_cnt > 0 ? big_cnt : n_avail;
+
+    /* Rank CPUs: highest efficiency tier first, then largest L3 big cluster, then L3 ID, then CPU ID */
+    int ord[OPT_TOPO_MAX_CPUS];
+    for (int i = 0; i < n_avail; i++)
+        ord[i] = i;
+    for (int a = 0; a < n_avail; a++) {
+        for (int b = a + 1; b < n_avail; b++) {
+            int ia = ord[a], ib = ord[b];
+            int swap = 0;
+            if (eff[ib] != eff[ia]) {
+                swap = (eff[ib] > eff[ia]);
+            } else if (l3_kb[ib] != l3_kb[ia]) {
+                swap = (l3_kb[ib] > l3_kb[ia]);
+            } else {
+                int la = (l3_id[ia] >= 0 && l3_id[ia] < OPT_TOPO_MAX_CLUSTERS) ? l3_id[ia] : 0;
+                int lb = (l3_id[ib] >= 0 && l3_id[ib] < OPT_TOPO_MAX_CLUSTERS) ? l3_id[ib] : 0;
+                if (l3_big_cnt[lb] != l3_big_cnt[la])
+                    swap = (l3_big_cnt[lb] > l3_big_cnt[la]);
+                else if (la != lb)
+                    swap = (lb < la);
+                else
+                    swap = (avail[ib] < avail[ia]);
+            }
+            if (swap) {
+                ord[a] = ib;
+                ord[b] = ia;
+            }
+        }
+    }
+
+    t->total_phys_cores = n_avail;
+    t->is_hybrid = is_hybrid;
+    t->big_core_count = big_cnt > 0 ? big_cnt : n_avail;
+    t->super_core_count = t->big_core_count;
+    t->primary_llc_big_cores = primary_big;
+    t->n_ranked_cpus = n_avail;
+    for (int i = 0; i < n_avail; i++)
+        t->ranked_cpus[i] = avail[ord[i]];
+    t->runtime_probed = 1;
+
+    const char *env_places = getenv("OMP_PLACES");
+    int explicit_places = (env_places && env_places[0] != '\0');
+    if (is_hybrid && !explicit_places && !opt_win32_affinity_disabled())
+        s_win32_hetero_rank_ok = 1;
+}
+#endif /* _WIN32 && NGSPICE_OPT_TOPOLOGY_AFFINITY */
+
 const OptPlatformTopology *
 ngspice_get_topo(void)
 {
@@ -894,6 +1110,8 @@ ngspice_get_topo(void)
     opt_topo_probe_linux(&tmp);
 #elif defined(__APPLE__) && NGSPICE_OPT_TOPOLOGY_AFFINITY
     opt_topo_probe_apple(&tmp);
+#elif defined(_WIN32) && NGSPICE_OPT_TOPOLOGY_AFFINITY
+    opt_topo_probe_win32(&tmp);
 #endif
     s_topo = tmp;
     __atomic_store_n(&s_topo_ready, 1, __ATOMIC_RELEASE);
@@ -906,6 +1124,10 @@ ngspice_current_cpu_arch(void)
     const OptPlatformTopology *t = ngspice_get_topo();
 #if defined(__linux__)
     int c = sched_getcpu();
+    if (c >= 0 && c < OPT_TOPO_MAX_CPUS)
+        return t->cpu_arch[c];
+#elif defined(_WIN32)
+    int c = (int)GetCurrentProcessorNumber();
     if (c >= 0 && c < OPT_TOPO_MAX_CPUS)
         return t->cpu_arch[c];
 #endif
@@ -1020,6 +1242,44 @@ ngspice_ensure_big_first(void)
         }
     }
     s_linux_rebound_nt = max_t;
+}
+#elif defined(_WIN32) && defined(USE_OMP) && NGSPICE_OPT_TOPOLOGY_AFFINITY
+void
+ngspice_heal_thread_affinity(void)
+{
+    if (!s_win32_hetero_rank_ok)
+        return;
+    const OptPlatformTopology *t = ngspice_get_topo();
+    int tid = omp_get_thread_num();
+    if (tid >= 0 && tid < t->n_ranked_cpus) {
+        int want = t->ranked_cpus[tid];
+        if (want >= 0 && want < 64 &&
+            __builtin_expect((int)GetCurrentProcessorNumber() != want, 0)) {
+            (void)SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1u << want);
+        }
+    }
+}
+
+void
+ngspice_ensure_big_first(void)
+{
+    const OptPlatformTopology *t = ngspice_get_topo();
+    if (!s_win32_hetero_rank_ok || t->n_ranked_cpus <= 1 || omp_in_parallel())
+        return;
+    int max_t = omp_get_max_threads();
+    if (max_t <= 1 || max_t == s_win32_rebound_nt)
+        return;
+    int n_bind = (max_t < t->n_ranked_cpus) ? max_t : t->n_ranked_cpus;
+    #pragma omp parallel num_threads(max_t)
+    {
+        int tid = omp_get_thread_num();
+        if (tid < n_bind) {
+            int want = t->ranked_cpus[tid];
+            if (want >= 0 && want < 64)
+                (void)SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1u << want);
+        }
+    }
+    s_win32_rebound_nt = max_t;
 }
 #else
 void
